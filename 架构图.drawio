@@ -1,0 +1,1726 @@
+<mxfile host="Electron" pages="8">
+  <diagram name="00-模块架构总览" id="EB3_O46IBpyXMVAinqQt">
+    <mxGraphModel dx="2475" dy="1447" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1600" pageHeight="1200" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="ov-title" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=30;fontColor=#303030;fontStyle=1;" value="mooncake-store 模块架构总览（supercache-snapshot-930：vsegment 实现）" vertex="1">
+          <mxGeometry height="48" width="1520" x="40" y="18" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-zone-ctl" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f9fff8;strokeColor=#82b366;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="330" width="1520" x="40" y="90" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-h1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=19;fontColor=#303030;fontStyle=1;" value="① 控制面：ETCD · CVM 多 Master 路由 · SubMaster · vsegment 域 · HA" vertex="1">
+          <mxGeometry height="30" width="1490" x="55" y="96" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-c1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="ETCD 元数据&lt;br&gt;cluster_meta · ring_slots/{rank}&lt;br&gt;quota snapshot（CAS）· 路由 views" vertex="1">
+          <mxGeometry height="85" width="280" x="65" y="150" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-c2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="CvmController（活动控制职责）&lt;br&gt;RingSlotsView · WatchLoop&lt;br&gt;slot_migrator · slot_owner_heartbeat&lt;br&gt;epoch CAS 收尾迁移" vertex="1">
+          <mxGeometry height="85" width="320" x="405" y="150" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-c3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Master SubMaster 进程 × M&lt;br&gt;master_service · master_admin_service&lt;br&gt;PartitionRouter · metadata_store&lt;br&gt;PutStart 优先 vsegment 快速路径" vertex="1">
+          <mxGeometry height="85" width="340" x="785" y="150" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-c4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="HA 与恢复&lt;br&gt;hot_standby_service · standby_controller&lt;br&gt;snapshot provider · oplog_applier&lt;br&gt;master_service_supervisor" vertex="1">
+          <mxGeometry height="85" width="300" x="1195" y="150" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-vlabel" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=13;fontColor=#666666;" value="vsegment 域（mooncake-store/src/vsegment + include/vsegment）" vertex="1">
+          <mxGeometry height="20" width="600" x="65" y="242" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-v1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="PartitionQuotaPlanner&lt;br&gt;PSegmentGeometry → 静态配额&lt;br&gt;PartitionPhysicalQuotaSnapshot" vertex="1">
+          <mxGeometry height="90" width="260" x="65" y="268" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-v2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="VSegmentService（每 SubMaster）&lt;br&gt;分区管理器注册表&lt;br&gt;AddPartition / RemovePartition" vertex="1">
+          <mxGeometry height="90" width="260" x="365" y="268" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-v3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="VSegmentManager（每分区）&lt;br&gt;StartPut / CommitPut / AbortPut / Release&lt;br&gt;route_epoch fencing · 生命周期状态机" vertex="1">
+          <mxGeometry height="90" width="260" x="665" y="268" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-v4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="LogicalRangeAllocator&lt;br&gt;free_ranges + reservations&lt;br&gt;两阶段逻辑分配" vertex="1">
+          <mxGeometry height="90" width="260" x="965" y="268" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-v5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="PartitionQuotaAllocator&lt;br&gt;分区静态物理配额&lt;br&gt;PSegmentExtent 分配 / 释放" vertex="1">
+          <mxGeometry height="90" width="260" x="1265" y="268" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-zone-data" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fbfff9;strokeColor=#82b366;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="280" width="1520" x="40" y="450" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-h2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=19;fontColor=#303030;fontStyle=1;" value="② 接入与 Client 数据面：绑定 · 客户端路由 · 传输编排" vertex="1">
+          <mxGeometry height="30" width="1490" x="55" y="458" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-d1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="语言绑定 / 接入&lt;br&gt;Python · Rust · Go · C ABI（store_c）" vertex="1">
+          <mxGeometry height="85" width="245" x="65" y="510" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-d2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="Client 数据面&lt;br&gt;client_service · real_client · dummy_client&lt;br&gt;PartitionRouter（客户端 rank 路由）· kv_hash_map" vertex="1">
+          <mxGeometry height="85" width="245" x="350" y="510" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-d3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="传输编排&lt;br&gt;transfer_task · gather_read · batch_read_fanout&lt;br&gt;vsegment_transfer（条带拆分）" vertex="1">
+          <mxGeometry height="85" width="245" x="635" y="510" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-d4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="本地缓冲 / 热缓存&lt;br&gt;client_buffer · aligned_client_buffer&lt;br&gt;mmap_arena · local_hot_cache" vertex="1">
+          <mxGeometry height="85" width="260" x="920" y="510" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-d5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="权重与 KV 事件&lt;br&gt;weight_store_manager&lt;br&gt;kv_event / ZMQ 发布" vertex="1">
+          <mxGeometry height="85" width="270" x="1225" y="510" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-zone-store" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fbff;strokeColor=#6c8ebf;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="330" width="1520" x="40" y="760" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-h3" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=19;fontColor=#303030;fontStyle=1;" value="③ 数据传输引擎与分层存储后端" vertex="1">
+          <mxGeometry height="30" width="1490" x="55" y="768" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-te" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine：零拷贝 RDMA / 多 NIC / P2P 直传（Master 不承载数据流）" vertex="1">
+          <mxGeometry height="60" width="1430" x="65" y="815" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-s2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="内存段&lt;br&gt;DRAM / HugePage segment" vertex="1">
+          <mxGeometry height="85" width="270" x="65" y="900" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-s3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="local_ssd 卸载&lt;br&gt;ssd_prefetcher · uring_file" vertex="1">
+          <mxGeometry height="85" width="270" x="365" y="900" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-s4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="设备后端&lt;br&gt;nvme_kv · nof（NVMe-oF / SPDK）" vertex="1">
+          <mxGeometry height="85" width="270" x="665" y="900" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-s5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="DFS / 文件后端&lt;br&gt;file_storage · posix_file · hf3fs（实验）" vertex="1">
+          <mxGeometry height="85" width="270" x="965" y="900" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-s6" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="对象存储 / 扩展&lt;br&gt;OSS / S3 卸载 · engram" vertex="1">
+          <mxGeometry height="85" width="270" x="1265" y="900" as="geometry" />
+        </mxCell>
+        <mxCell id="ov-note" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=14;fontColor=#303030;" value="关键不变式：member_count 为硬性要求，物理资源不足显式报错不降级；Put 热路径持久化为 aligned OpLog 的 O(1) VSEGMENT_RESERVE / RELEASE 记录（MC_VSEGMENT_OPLOG_MODE=aligned 默认）；slot / owner 迁移只交接元数据、分配权与在途请求，物理条带地址不变，route_epoch 拦截旧写入。" vertex="1">
+          <mxGeometry height="60" width="1520" x="40" y="1105" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-1" edge="1" parent="1" source="ov-c1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;" target="ov-c2" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-2" edge="1" parent="1" source="ov-c2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#b85450;fontFamily=PingFang SC;fontSize=13;" target="ov-c3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-3" edge="1" parent="1" source="ov-c3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="ov-c4" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-4" edge="1" parent="1" source="ov-v1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;" target="ov-c1" value="发布 CAS snapshot">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-5" edge="1" parent="1" source="ov-c1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;exitX=0.9;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="ov-v2" value="加载 quota snapshot">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-6" edge="1" parent="1" source="ov-v2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="ov-v3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-7" edge="1" parent="1" source="ov-v3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="ov-v4" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-8" edge="1" parent="1" source="ov-v3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;exitX=0.8;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" target="ov-v5" value="">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="873" y="400" />
+              <mxPoint x="1395" y="400" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="ove-9" edge="1" parent="1" source="ov-d2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#b85450;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" target="ov-v3" value="RPC：PutStart / CommitPut / GetReplicaList">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="472" y="440" />
+              <mxPoint x="795" y="440" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="ove-10" edge="1" parent="1" source="ov-d1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="ov-d2" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-11" edge="1" parent="1" source="ov-d2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="ov-d3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-12" edge="1" parent="1" source="ov-d3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="ov-d4" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-13" edge="1" parent="1" source="ov-d4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="ov-d5" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-14" edge="1" parent="1" source="ov-d3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.47;entryY=0;entryDx=0;entryDy=0;" target="ov-te" value="vsegment IO 子请求（条带拆分）">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-15" edge="1" parent="1" source="ov-te" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="ov-s2" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-16" edge="1" parent="1" source="ov-te" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="ov-s3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-17" edge="1" parent="1" source="ov-te" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="ov-s4" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-18" edge="1" parent="1" source="ov-te" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="ov-s5" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ove-19" edge="1" parent="1" source="ov-te" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="ov-s6" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="01-vsegment-Put调用流程" id="vOlNlgT5T78tIcNqWbDm">
+    <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1600" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="pf-title" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=30;fontColor=#303030;fontStyle=1;" value="vsegment Put 调用与传输流程（当前代码实现）" vertex="1">
+          <mxGeometry height="48" width="1520" x="40" y="18" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-zone1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fffafa;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="235" width="1520" x="40" y="90" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-zone2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fbfff9;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="222" width="1520" x="40" y="342" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-zone3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fbff;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="240" width="1520" x="40" y="582" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-h1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="① 路由与分区归属：key → slot → owner SubMaster" vertex="1">
+          <mxGeometry height="34" width="1500" x="50" y="98" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-h2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="② Put 分配（控制面）：先定位分区，再做逻辑预留" vertex="1">
+          <mxGeometry height="34" width="1500" x="50" y="350" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-h3" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="③ 数据面：Store 按条带 + Client Slice 拆分；TE 执行 P2P 传输" vertex="1">
+          <mxGeometry height="34" width="1500" x="50" y="590" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-p1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Client&lt;br&gt;key → kv hash → slot&lt;br&gt;（kv_hash_map · tenant 隔离）" vertex="1">
+          <mxGeometry height="95" width="245" x="70" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-p2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="PartitionRouter（客户端）&lt;br&gt;rank 路由表（ring_slots/）&lt;br&gt;空表回退本地建环" vertex="1">
+          <mxGeometry height="95" width="245" x="350" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-p3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="ETCD ring_slots/{rank}&lt;br&gt;slot → primary submaster&lt;br&gt;CvmController 维护 + epoch" vertex="1">
+          <mxGeometry height="95" width="245" x="635" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-p4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="owner SubMaster&lt;br&gt;PartitionRoute：kActive / kMigrating&lt;br&gt;route_epoch 校验" vertex="1">
+          <mxGeometry height="95" width="260" x="920" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-p5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="VSegmentService&lt;br&gt;分区管理器注册表&lt;br&gt;CheckVSegmentServiceability" vertex="1">
+          <mxGeometry height="95" width="275" x="1205" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-q1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="master_service::PutStart&lt;br&gt;优先 vsegment 快速路径" vertex="1">
+          <mxGeometry height="86" width="245" x="70" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-q2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="StartPutReplicasOwned&lt;br&gt;逐副本独立逻辑预留&lt;br&gt;失败立即 AbortPutOwned 回滚" vertex="1">
+          <mxGeometry height="86" width="245" x="350" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-q3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="VSegmentManager::StartPut&lt;br&gt;选有空闲的 vsegment&lt;br&gt;LogicalRangeAllocator::Reserve" vertex="1">
+          <mxGeometry height="86" width="245" x="635" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-q4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="PartitionQuotaAllocator&lt;br&gt;Create 时静态物理配额&lt;br&gt;坏端点 excluded 跳过" vertex="1">
+          <mxGeometry height="86" width="260" x="920" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-q5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="VSegmentView&lt;br&gt;members · stripe_size · checksum&lt;br&gt;ROUND_ROBIN 条带映射" vertex="1">
+          <mxGeometry height="86" width="275" x="1205" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-r1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Client / Client TE&lt;br&gt;Put / Get 传输请求" vertex="1">
+          <mxGeometry height="92" width="245" x="70" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-r2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="vsegment_transfer&lt;br&gt;ResolveTransfer：按条带与&lt;br&gt;Client Slice 双重切分" vertex="1">
+          <mxGeometry height="92" width="245" x="350" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-r3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="TransferSubRequest&lt;br&gt;segment_id + 物理偏移 + 长度&lt;br&gt;保持逻辑顺序" vertex="1">
+          <mxGeometry height="92" width="245" x="635" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-r4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;psegment 条带并行读写&lt;br&gt;聚合多设备带宽" vertex="1">
+          <mxGeometry height="92" width="260" x="920" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-r5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="目标 Store × N&lt;br&gt;mem / nof segment 条带&lt;br&gt;NvmeTransport / GDS / XDS" vertex="1">
+          <mxGeometry height="92" width="275" x="1205" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-1" edge="1" parent="1" source="pf-p1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="pf-p2" value="hash(tenant, key)">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-2" edge="1" parent="1" source="pf-p3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;" target="pf-p2" value="读 rank 表">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-3" edge="1" parent="1" source="pf-p2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="pf-p4" value="ResolveSubmaster">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-4" edge="1" parent="1" source="pf-p4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="pf-p5" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-5" edge="1" parent="1" source="pf-p5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;exitX=0.3;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="pf-q1" value="vsegment 路径可用">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1288" y="330" />
+              <mxPoint x="192.5" y="330" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="pfe-6" edge="1" parent="1" source="pf-q1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="pf-q2" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-7" edge="1" parent="1" source="pf-q2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="pf-q3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-8" edge="1" parent="1" source="pf-q3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="pf-q4" value="物理 extent">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-9" edge="1" parent="1" source="pf-q3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="pf-q5" value="视图">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-10" edge="1" parent="1" source="pf-q3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#b85450;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="pf-r2" value="">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1580" y="455" />
+              <mxPoint x="1580" y="573" />
+              <mxPoint x="472" y="573" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="pfe-11" edge="1" parent="1" source="pf-r1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="pf-r2" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-12" edge="1" parent="1" source="pf-r2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="pf-r3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-13" edge="1" parent="1" source="pf-r3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="pf-r4" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pfe-14" edge="1" parent="1" source="pf-r4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="pf-r5" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="pf-note" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=14;fontColor=#303030;" value="与设计稿差异：布局参数全部由 VSegmentProfile 配置（member_count / stripe_size / io_alignment…），不写死 16MB / 256MB；CVM 由共进程选主角色改为 CvmController + etcd ring_slots/{rank} 持久化归属；副本语义保持逐副本独立预留，未引入 RAID 纠删。" vertex="1">
+          <mxGeometry height="40" width="1420" x="90" y="770" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="02-配额生命周期与恢复" id="AzSPi89tSTq0wo5uNdEa">
+    <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1600" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="lc-title" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=30;fontColor=#303030;fontStyle=1;" value="配额规划、生命周期与恢复数据流" vertex="1">
+          <mxGeometry height="48" width="1520" x="40" y="18" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-zone1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fffafa;strokeColor=#b85450;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="300" width="1520" x="40" y="95" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-zone2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fbff;strokeColor=#6c8ebf;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="365" width="1520" x="40" y="420" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-h1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=20;fontColor=#303030;fontStyle=1;" value="① 静态配额规划与发布（集群级，不可变快照）" vertex="1">
+          <mxGeometry height="30" width="1490" x="55" y="105" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-h2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=20;fontColor=#303030;fontStyle=1;" value="② vsegment 生命周期、两阶段分配与恢复" vertex="1">
+          <mxGeometry height="30" width="1490" x="55" y="430" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-t1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="PSegmentGeometry&lt;br&gt;capacity · base_offset · medium&lt;br&gt;failure_domain · healthy" vertex="1">
+          <mxGeometry height="95" width="245" x="75" y="155" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-t2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="VSegmentProfile&lt;br&gt;member_count（硬性要求）&lt;br&gt;stripe_size · member_extent_size&lt;br&gt;io_alignment · required_medium" vertex="1">
+          <mxGeometry height="95" width="255" x="380" y="155" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-t3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="PartitionQuotaPlanner&lt;br&gt;按分区静态切分 psegment 空间&lt;br&gt;tools/vsegment_quota_planner" vertex="1">
+          <mxGeometry height="95" width="255" x="685" y="155" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-t4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="PartitionPhysicalQuotaSnapshot&lt;br&gt;config_generation · policy_digest&lt;br&gt;全集群一个 CAS 值发布（ETCD）" vertex="1">
+          <mxGeometry height="95" width="255" x="1000" y="155" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-t5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="各 SubMaster 加载&lt;br&gt;BuildPartitionConfig&lt;br&gt;→ 构造 VSegmentService" vertex="1">
+          <mxGeometry height="95" width="245" x="1305" y="155" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-u1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Create / RequestCreate&lt;br&gt;CreationCoordinator 单飞&lt;br&gt;PREPARING" vertex="1">
+          <mxGeometry height="95" width="245" x="75" y="480" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-u2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="PartitionQuotaAllocator&lt;br&gt;Allocate(extents)&lt;br&gt;成员数不足 → 显式失败" vertex="1">
+          <mxGeometry height="95" width="255" x="380" y="480" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-u3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="ValidateView + checksum&lt;br&gt;PREPARING → ACTIVE&lt;br&gt;DRAINING → RETIRED" vertex="1">
+          <mxGeometry height="95" width="255" x="685" y="480" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-u7" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="恢复链路&lt;br&gt;Restore(PartitionVSegmentSnapshot)&lt;br&gt;→ ReplayVSegmentState（checkpoint + delta）&lt;br&gt;→ ReconcileObjectReferences&lt;br&gt;（以 ObjectMetadata 重建已提交占用）&lt;br&gt;&lt;br&gt;aligned 模式：&lt;br&gt;从 OpLog 重放 PendingReservation&lt;br&gt;reconcile 失败 → degraded fail-closed&lt;br&gt;（拒绝新分配，读路径不受影响）" vertex="1">
+          <mxGeometry height="225" width="550" x="1000" y="480" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-u4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="StartPut&lt;br&gt;LogicalRangeAllocator::Reserve&lt;br&gt;(operation_id, length)" vertex="1">
+          <mxGeometry height="95" width="245" x="75" y="610" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-u5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="CommitPut / AbortPut&lt;br&gt;allocation_id 落 ObjectMetadata&lt;br&gt;（对象元数据为权威）" vertex="1">
+          <mxGeometry height="95" width="255" x="380" y="610" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-u6" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="ReleaseObject / 驱逐&lt;br&gt;free_ranges 归并与合并" vertex="1">
+          <mxGeometry height="95" width="255" x="685" y="610" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-1" edge="1" parent="1" source="lc-t1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="lc-t3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-2" edge="1" parent="1" source="lc-t2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#d6b656;fontFamily=PingFang SC;fontSize=13;" target="lc-t3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-3" edge="1" parent="1" source="lc-t3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="lc-t4" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-4" edge="1" parent="1" source="lc-t4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;" target="lc-t5" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-5" edge="1" parent="1" source="lc-u1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="lc-u2" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-6" edge="1" parent="1" source="lc-u2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="lc-u3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-7" edge="1" parent="1" source="lc-u3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="lc-u4" value="ACTIVE 后承载 Put">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="812" y="592" />
+              <mxPoint x="197" y="592" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="lce-8" edge="1" parent="1" source="lc-u4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="lc-u5" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-9" edge="1" parent="1" source="lc-u5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="lc-u6" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lce-10" edge="1" parent="1" source="lc-u6" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#d6b656;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.7;entryDx=0;entryDy=0;" target="lc-u7" value="重启 / 接管">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lc-note" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=14;fontColor=#303030;" value="开发计划（vsegment开发计划.md）迭代 1–9 已完成：领域核心、配置校验、原子 extent 分配、reservation 生命周期、条带 / Slice 展开、单飞创建、Snapshot 恢复与代次校验；近期性能工作将 Put 热路径持久化从全量快照压缩为 O(1) aligned OpLog 记录（commits 343ba6fc → e15da9dc → a056d25d）。" vertex="1">
+          <mxGeometry height="40" width="1480" x="60" y="800" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="03-多Master控制面与部署" id="1t3I9f3WC7p-vW7Bf_g6">
+    <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1600" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="dp-title" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=30;fontColor=#303030;fontStyle=1;" value="多 Master 控制面与部署视图（CVM / OpLog / Store × N）" vertex="1">
+          <mxGeometry height="48" width="1520" x="40" y="18" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-zone1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f9fff8;strokeColor=#82b366;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="325" width="1520" x="40" y="90" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-h1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=20;fontColor=#303030;fontStyle=1;" value="① 控制面：CvmController 维护 ring slot 归属；SubMaster 持有分区管理器" vertex="1">
+          <mxGeometry height="30" width="1490" x="55" y="96" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-boundary" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=none;strokeColor=#82b366;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="195" width="1095" x="400" y="150" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-w1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="ETCD&lt;br&gt;cluster_meta（成员 · submaster_count）&lt;br&gt;ring_slots/{rank}（归属 + epoch）&lt;br&gt;quota snapshot（CAS）" vertex="1">
+          <mxGeometry height="180" width="290" x="65" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-w2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="CvmController（共进程活动职责）&lt;br&gt;RingSlotsView · WatchLoop&lt;br&gt;slot_owner_heartbeat&lt;br&gt;slot_migrator · epoch CAS&lt;br&gt;cvm_http_server&lt;br&gt;inter_master_rpc · etcd_view_store" vertex="1">
+          <mxGeometry height="180" width="310" x="420" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-w3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="Master SubMaster 进程 × M&lt;br&gt;master_service · master_admin_service&lt;br&gt;VSegmentService（分区管理器注册表）&lt;br&gt;PartitionRouter · rpc_service" vertex="1">
+          <mxGeometry height="180" width="360" x="780" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-w4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="vsegment 持久化&lt;br&gt;OrderedOpLogWriter&lt;br&gt;VSegmentStateCommitter&lt;br&gt;checkpoint + delta；aligned：&lt;br&gt;O(1) VSEGMENT_RESERVE / RELEASE&lt;br&gt;（MC_VSEGMENT_OPLOG_MODE&lt;br&gt;=aligned 默认）" vertex="1">
+          <mxGeometry height="180" width="290" x="1190" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-boundary-label" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=12;fontColor=#3d6f33;" value="SubMaster 进程组 × M（CvmController 职责位于其中一台）" vertex="1">
+          <mxGeometry height="20" width="500" x="410" y="342" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-zone2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fbff;strokeColor=#6c8ebf;fontFamily=PingFang SC;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="360" width="1520" x="40" y="440" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-h2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=20;fontColor=#303030;fontStyle=1;" value="② 接入与数据面：Client 路由；Store 编排；TE 执行" vertex="1">
+          <mxGeometry height="30" width="1490" x="55" y="446" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-x1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=15;align=center;verticalAlign=middle;spacing=5;" value="Client Nodes&lt;br&gt;Python / Rust / Go / C ABI&lt;br&gt;PartitionRouter（rank 路由表）&lt;br&gt;Client TE" vertex="1">
+          <mxGeometry height="180" width="275" x="65" y="530" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-store0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=19;align=center;verticalAlign=top;spacingTop=6;spacing=5;fontStyle=1;" value="Mooncake Store-0" vertex="1">
+          <mxGeometry height="242" width="345" x="390" y="505" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-task0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="vsegment transfer&lt;br&gt;ResolveTransfer 拆分" vertex="1">
+          <mxGeometry height="75" width="145" x="408" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-te0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#777777;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;physical transfer items" vertex="1">
+          <mxGeometry height="75" width="145" x="568" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-ps0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="physical segment / 分区静态条带（PSegmentExtent）" vertex="1">
+          <mxGeometry height="58" width="305" x="408" y="645" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-store1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=19;align=center;verticalAlign=top;spacingTop=6;spacing=5;fontStyle=1;" value="Mooncake Store-1" vertex="1">
+          <mxGeometry height="242" width="345" x="770" y="505" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-task1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="vsegment transfer&lt;br&gt;ResolveTransfer 拆分" vertex="1">
+          <mxGeometry height="75" width="145" x="788" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-te1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#777777;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;physical transfer items" vertex="1">
+          <mxGeometry height="75" width="145" x="948" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-ps1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="physical segment / 分区静态条带（PSegmentExtent）" vertex="1">
+          <mxGeometry height="58" width="305" x="788" y="645" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-store2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=19;align=center;verticalAlign=top;spacingTop=6;spacing=5;fontStyle=1;" value="Mooncake Store-N" vertex="1">
+          <mxGeometry height="242" width="345" x="1150" y="505" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-task2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="vsegment transfer&lt;br&gt;ResolveTransfer 拆分" vertex="1">
+          <mxGeometry height="75" width="145" x="1168" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-te2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#777777;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;physical transfer items" vertex="1">
+          <mxGeometry height="75" width="145" x="1328" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="dp-ps2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="physical segment / 分区静态条带（PSegmentExtent）" vertex="1">
+          <mxGeometry height="58" width="305" x="1168" y="645" as="geometry" />
+        </mxCell>
+        <mxCell id="dpe-1" edge="1" parent="1" source="dp-w1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;" target="dp-w2" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dpe-2" edge="1" parent="1" source="dp-w2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#b85450;fontFamily=PingFang SC;fontSize=13;" target="dp-w3" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dpe-3" edge="1" parent="1" source="dp-w3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="dp-w4" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dpe-4" edge="1" parent="1" source="dp-w4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="dp-w1" value="OpLog / snapshot 持久化">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1335" y="138" />
+              <mxPoint x="210" y="138" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="dpe-5" edge="1" parent="1" source="dp-x1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="dp-store0" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dpe-6" edge="1" parent="1" source="dp-w3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;exitX=0.95;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="dp-store1" value="RPC：PutStart / Commit / Get">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1122" y="392" />
+              <mxPoint x="942" y="392" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="dp-legend" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=14;fontColor=#303030;" value="部署基数：SubMaster × M（其中一台承担 CvmController 职责）；Client × N；Store × N。slot 迁移（kMigrating → kActive + epoch CAS）仅交接元数据、分配权与在途请求；物理条带地址不变，route_epoch 拦截过期写入。" vertex="1">
+          <mxGeometry height="35" width="1480" x="60" y="815" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="00-架构设计总览" id="DZ1uEzbqJJnJ5j85aGXl">
+    <mxGraphModel dx="6224" dy="3639" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="p5QOiRPqixllUPyeV6C2-1" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="602" width="510" x="453.9" y="108" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-2" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="540" width="372.85" x="51.049999999999955" y="108" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;horizontal=1;verticalAlign=top;" value="ETCD" vertex="1">
+          <mxGeometry height="158" width="470" x="56.09999999999985" y="1221" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="&lt;b&gt;&lt;font style=&quot;font-size: 13px;&quot;&gt;client&lt;/font&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry height="158" width="380" x="1080" y="91.33999999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;horizontal=1;verticalAlign=top;" value="ETCD" vertex="1">
+          <mxGeometry height="509" width="100" x="473.9" y="131" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-6" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;gradientColor=#b3b3b3;" value="segment&lt;div&gt;views&lt;/div&gt;" vertex="1">
+          <mxGeometry height="57.5" width="80" x="483.9" y="560" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-7" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;gradientColor=#97d077;" value="SubMaster&lt;br&gt;Partition views" vertex="1">
+          <mxGeometry height="57.5" width="80" x="483.2800000000001" y="257.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-8" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="mooncake store" vertex="1">
+          <mxGeometry height="304.32" width="341.5" x="583.9" y="381.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-9" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="nof segment" vertex="1">
+          <mxGeometry height="30" width="100" x="596.4" y="514" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-10" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="mem segment" vertex="1">
+          <mxGeometry height="30" width="100" x="702.8999999999999" y="474" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-11" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="mem segment" vertex="1">
+          <mxGeometry height="30" width="100" x="809.3999999999999" y="474" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-12" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="nof segment" vertex="1">
+          <mxGeometry height="30" width="100" x="702.8999999999999" y="514" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-13" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="nof segment" vertex="1">
+          <mxGeometry height="30" width="100" x="809.3999999999999" y="513" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-14" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="Partition vsegment&lt;br&gt;views" vertex="1">
+          <mxGeometry height="57.5" width="80" x="484.9" y="465" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-15" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fillColor=#f8cecc;gradientColor=#ea6b66;strokeColor=#b85450;" value="CVM 活动角色 × 1（由 SubMaster 选主）" vertex="1">
+          <mxGeometry height="95" width="341.5" x="584.4" y="278" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-16" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="mem segment" vertex="1">
+          <mxGeometry height="30" width="100" x="596.9" y="474" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-17" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="SubMaster 进程 × M（KV PT owner）" vertex="1">
+          <mxGeometry height="95" width="341.5" x="583.9" y="174" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-18" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="kv meta" vertex="1">
+          <mxGeometry height="22.5" width="100" x="599.9" y="199" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-19" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="oplog" vertex="1">
+          <mxGeometry height="22.5" width="100" x="802.8999999999999" y="199" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-20" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M" vertex="1">
+          <mxGeometry height="30" width="60" x="919.8999999999999" y="205" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-21" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="1" vertex="1">
+          <mxGeometry height="30" width="60" x="919.8999999999999" y="304" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-22" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="N" vertex="1">
+          <mxGeometry height="30" width="60" x="921.8999999999999" y="544" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-23" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;" value="SubMaster × M；CVM 选主 × 1（共进程）" vertex="1">
+          <mxGeometry height="30" width="341.5" x="583.9" y="131" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-24" parent="1" style="rounded=1;whiteSpace=wrap;html=1;horizontal=1;verticalAlign=top;" value="ETCD" vertex="1">
+          <mxGeometry height="95" width="341.5" x="63.89999999999998" y="271.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-25" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;gradientColor=#b3b3b3;" value="segment&lt;div&gt;view&lt;/div&gt;" vertex="1">
+          <mxGeometry height="57.5" width="80" x="94.89999999999998" y="301.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-26" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;gradientColor=#b3b3b3;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;HA&lt;/span&gt;&lt;/div&gt;&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;master&amp;nbsp; node&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="57.5" width="80" x="296.9" y="301.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-27" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="mooncake store" vertex="1">
+          <mxGeometry height="258.5" width="341.5" x="63.89999999999998" y="381.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-28" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="nof segment" vertex="1">
+          <mxGeometry height="30" width="311.75" x="74.09999999999997" y="473" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-29" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;verticalAlign=top;" value="Transport Engine" vertex="1">
+          <mxGeometry height="113" width="150" x="74.09999999999997" y="513.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-30" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="mem segment" vertex="1">
+          <mxGeometry height="30" width="311.75" x="74.59999999999997" y="433" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-31" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="Master" vertex="1">
+          <mxGeometry height="85" width="341.5" x="65.14999999999998" y="174" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-32" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="kv meta" vertex="1">
+          <mxGeometry height="40" width="70" x="192.26999999999998" y="204" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-33" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="oplog" vertex="1">
+          <mxGeometry height="40" width="70" x="296.9" y="204" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-34" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;" value="standby * k" vertex="1">
+          <mxGeometry height="30" width="341.5" x="65.14999999999998" y="131" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-35" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;fontStyle=1" value="AS IS" vertex="1">
+          <mxGeometry height="30" width="60" x="207.48000000000002" y="101" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-36" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;fontStyle=1" value="TO BE" vertex="1">
+          <mxGeometry height="30" width="60" x="675.9799999999998" y="103" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-37" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="Partition vsegment views" vertex="1">
+          <mxGeometry height="31" width="100" x="802.8999999999999" y="231" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-38" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;fontSize=10;" value="Partition vsegment Manager" vertex="1">
+          <mxGeometry height="41" width="100" x="599.9" y="225" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-39" parent="1" style="rounded=0;whiteSpace=wrap;html=1;dashed=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="segment&lt;div&gt;meta&lt;/div&gt;" vertex="1">
+          <mxGeometry height="40" width="70" x="83.89999999999998" y="202" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-40" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;gradientColor=#b3b3b3;" value="CVM&lt;br&gt;选主状态" vertex="1">
+          <mxGeometry height="57.5" width="80" x="484.9" y="156" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-41" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#ffcd28;strokeColor=#d79b00;gradientColor=#ffa500;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;KV PT&amp;nbsp; view&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="57.5" width="80" x="483.2800000000001" y="361" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-42" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;verticalAlign=top;" value="Offloading Service" vertex="1">
+          <mxGeometry height="113" width="150" x="235.8499999999999" y="513.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-43" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="NvmeTransport" vertex="1">
+          <mxGeometry height="30" width="100" x="98.59999999999997" y="541" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-44" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="GDS" vertex="1">
+          <mxGeometry height="30" width="100" x="98.59999999999997" y="580" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-45" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;verticalAlign=top;" value="Transport Engine" vertex="1">
+          <mxGeometry height="113" width="150" x="597.4" y="554.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-46" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;verticalAlign=top;" value="Offloading Service" vertex="1">
+          <mxGeometry height="66.5" width="150" x="759.1499999999999" y="554.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-47" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="NvmeTransport" vertex="1">
+          <mxGeometry height="22.5" width="100" x="622.4" y="610" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-48" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="GDS" vertex="1">
+          <mxGeometry height="20.57" width="42" x="621.9" y="641.43" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-49" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#a20025;strokeColor=#6F0000;fontColor=#ffffff;" value="XDS" vertex="1">
+          <mxGeometry height="21.63" width="46.63" x="675.27" y="641.37" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-50" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="local ssd offloading" vertex="1">
+          <mxGeometry height="30" width="70" x="761.1499999999999" y="582" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-51" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#0050ef;strokeColor=#001DBC;fontColor=#ffffff;" value="io pattern&lt;div&gt;Service&lt;/div&gt;" vertex="1">
+          <mxGeometry height="40" width="150" x="759.1499999999999" y="627.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-52" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#0050ef;strokeColor=#001DBC;fontColor=#FFFFFF;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent;&quot;&gt;io pattern&lt;/span&gt;&lt;/div&gt;&lt;div&gt;&lt;span style=&quot;background-color: transparent;&quot;&gt;manager&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="57.5" width="80" x="711.8999999999999" y="199" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-53" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="local ssd promotion" vertex="1">
+          <mxGeometry height="30" width="70" x="836.3999999999999" y="582" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-54" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="local ssd offloading" vertex="1">
+          <mxGeometry height="40" width="70" x="237.8499999999999" y="569" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-55" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="local ssd promotion" vertex="1">
+          <mxGeometry height="40" width="70" x="313.0999999999999" y="569" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-56" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#b1ddf0;strokeColor=#10739e;" value="tier" vertex="1">
+          <mxGeometry height="30" width="35" x="767.8999999999999" y="632.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-57" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#b1ddf0;strokeColor=#10739e;" value="local" vertex="1">
+          <mxGeometry height="30" width="35" x="867.1499999999999" y="632.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-58" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;" value="Partition vsegment view (read-only)" vertex="1">
+          <mxGeometry height="22.5" width="311.75" x="596.4" y="404.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-59" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;fontSize=20;fontStyle=1" value="原型视图模型" vertex="1">
+          <mxGeometry height="30" width="132.85" x="1199" y="42.29" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-60" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="vsegment" vertex="1">
+          <mxGeometry height="51.78" width="102.86" x="1090" y="366.9199999999999" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-61" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps0" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1101" y="390.8936585365853" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-62" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps3" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1127.9285714285716" y="391.1800000000001" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-63" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps6" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1154.8571428571431" y="391.1800000000001" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-64" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="vsegment" vertex="1">
+          <mxGeometry height="51.78" width="102.86" x="1215" y="367.0599999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-65" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps1" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1226" y="391.0336585365854" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-66" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps4" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1252.9285714285716" y="391.32" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-67" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps7" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1279.8571428571431" y="391.32" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-68" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="vsegment" vertex="1">
+          <mxGeometry height="51.78" width="102.86" x="1347.1399999999999" y="365.9199999999999" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-69" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps2" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1358.1399999999999" y="389.8936585365853" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-70" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps5" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1385.0685714285714" y="390.1800000000001" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-71" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps8" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1411.997142857143" y="390.1800000000001" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-72" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=bottom;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="physical&lt;br&gt;segment" vertex="1">
+          <mxGeometry height="56" width="102.86" x="1218.5700000000002" y="451.63999999999993" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-73" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=bottom;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="physical&lt;br&gt;segment" vertex="1">
+          <mxGeometry height="56" width="102.86" x="1347.1399999999999" y="450.56" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-74" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=bottom;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="physical&lt;br&gt;segment" vertex="1">
+          <mxGeometry height="56" width="102.86" x="1090" y="451.63999999999993" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-75" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-76" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-61">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-76" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps0" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1101" y="457.9249593495936" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-77" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps1" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1127.9285714285716" y="458.211300813008" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-78" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps2" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1154.8571428571431" y="458.211300813008" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-79" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps3" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1226" y="458.50495934959355" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-80" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps4" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1252.9285714285716" y="458.7913008130079" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-81" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps5" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1279.8571428571431" y="458.7913008130079" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-82" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps6" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1358.1399999999999" y="458.2149593495936" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-83" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps7" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1385.0685714285714" y="458.50130081300796" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-84" parent="1" style="rounded=0;whiteSpace=wrap;html=1;container=0;fillColor=#f5f5f5;gradientColor=#b3b3b3;strokeColor=#666666;" value="ps8" vertex="1">
+          <mxGeometry height="21.6260162601626" width="26.99999999999999" x="1411.997142857143" y="458.50130081300796" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-85" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-79" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-62">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1110" y="476.34" as="sourcePoint" />
+            <mxPoint x="1110" y="430.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-86" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-82" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-63">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1282" y="476.34" as="sourcePoint" />
+            <mxPoint x="1180" y="430.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-87" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-77" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-65">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1110" y="476.34" as="sourcePoint" />
+            <mxPoint x="1110" y="430.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-88" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-80" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-66">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1200" y="466.34" as="sourcePoint" />
+            <mxPoint x="1299" y="420.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-89" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-81" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-70">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1260" y="475.34" as="sourcePoint" />
+            <mxPoint x="1260" y="430.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-90" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-84" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-71">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1330" y="497.34" as="sourcePoint" />
+            <mxPoint x="1436" y="450.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-91" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-83" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-67">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1420" y="487.34" as="sourcePoint" />
+            <mxPoint x="1420" y="440.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-92" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-78" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;strokeColor=#d79b00;strokeWidth=2;" target="p5QOiRPqixllUPyeV6C2-69">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-93" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=middle;container=0;" value="SSD/Mem Server" vertex="1">
+          <mxGeometry height="30" width="360" x="1090" y="516.42" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-94" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;verticalAlign=top;fontSize=11;" value="SubMaster 0" vertex="1">
+          <mxGeometry height="51.78" width="100" x="1152.4300000000003" y="278.34" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-95" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;verticalAlign=top;fontSize=11;" value="SubMaster 1" vertex="1">
+          <mxGeometry height="51.78" width="100" x="1280.4300000000003" y="278.34" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-96" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=middle;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="vs0" vertex="1">
+          <mxGeometry height="22.5" width="35" x="1163.29" y="303.86999999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-97" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=middle;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="vs1" vertex="1">
+          <mxGeometry height="22.5" width="35" x="1205.29" y="303.86999999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-98" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=middle;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="vs2" vertex="1">
+          <mxGeometry height="22.5" width="35" x="1312.4299999999998" y="303.86999999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-99" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-60" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-96">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1110" y="476.34" as="sourcePoint" />
+            <mxPoint x="1110" y="430.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-100" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-64" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-98">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1150" y="380.34" as="sourcePoint" />
+            <mxPoint x="1177" y="340.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-101" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-68" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-97">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1316" y="400.34" as="sourcePoint" />
+            <mxPoint x="1260" y="360.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-102" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-94" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-110">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1150" y="381.34" as="sourcePoint" />
+            <mxPoint x="1190" y="340.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-103" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-95" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-111">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1256" y="306.34" as="sourcePoint" />
+            <mxPoint x="1180" y="260.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-104" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-95" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-113">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1448" y="306.34" as="sourcePoint" />
+            <mxPoint x="1340" y="260.34" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-105" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-94" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;endArrow=none;endFill=0;strokeColor=#d79b00;strokeWidth=2;" target="p5QOiRPqixllUPyeV6C2-112">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1383" y="296.34" as="sourcePoint" />
+            <mxPoint x="1370" y="250.33999999999995" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-106" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;verticalAlign=top;fontSize=9;container=0;" value="KV PT0" vertex="1">
+          <mxGeometry height="53.90625" width="71.64179104477613" x="1090" y="182.93374999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-107" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;verticalAlign=top;fontSize=9;container=0;" value="KV PT1" vertex="1">
+          <mxGeometry height="53.90625" width="71.64179104477613" x="1185.6955223880595" y="182.13687499999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-108" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;verticalAlign=top;fontSize=9;container=0;" value="KV PT2" vertex="1">
+          <mxGeometry height="53.90625" width="71.64179104477613" x="1281.6417910447763" y="182.33999999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-109" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;verticalAlign=top;fontSize=9;container=0;" value="KV PT3" vertex="1">
+          <mxGeometry height="53.90625" width="71.64179104477613" x="1378.3582089552237" y="182.33999999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-110" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;verticalAlign=middle;fontSize=8;container=0;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;SM0&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="25.93984962406015" width="37.61194029850746" x="1107.0149253731342" y="206.27984962405995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-111" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;verticalAlign=middle;fontSize=8;container=0;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;SM1&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="25.93984962406015" width="37.61194029850746" x="1202.7104477611942" y="206.27984962405995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-112" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;verticalAlign=middle;fontSize=8;container=0;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;SM0&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="25.93984962406015" width="37.61194029850746" x="1298.6567164179105" y="206.27984962405995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-113" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;verticalAlign=middle;fontSize=8;container=0;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;SM1&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="25.93984962406015" width="37.61194029850746" x="1395.373134328358" y="206.27984962405995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-114" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-115" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-106">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-115" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;verticalAlign=middle;fontSize=9;container=0;fontStyle=1" value="Key Partition&lt;div&gt;Hash Function&lt;/div&gt;" vertex="1">
+          <mxGeometry height="30" width="71.64" x="1229.6100000000001" y="121.83999999999995" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-116" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-115" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-107">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1359" y="140.33999999999995" as="sourcePoint" />
+            <mxPoint x="1220" y="185.33999999999995" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-117" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-115" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-108">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1320" y="150.33999999999995" as="sourcePoint" />
+            <mxPoint x="1280" y="195.33999999999995" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-118" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-115" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;endArrow=none;endFill=0;" target="p5QOiRPqixllUPyeV6C2-109">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1340" y="150.33999999999995" as="sourcePoint" />
+            <mxPoint x="1392" y="194.33999999999995" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-119" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=top;rounded=0;fontSize=13;" value="&lt;b&gt;名词解释&lt;/b&gt;&lt;div&gt;&lt;b&gt;KV PT&lt;/b&gt;：稳定的 KV 分区；活动 CVM 发布其 SubMaster 归属。&lt;/div&gt;&lt;div&gt;&lt;b&gt;CVM&lt;/b&gt;：由 SubMaster 选主产生的共进程活动角色，管全局分区归属与 owner 切换。&lt;/div&gt;&lt;div&gt;&lt;b&gt;SubMaster&lt;/b&gt;：Partition vsegment Manager 组装所属 PT 的 vsegment，管理空闲空间。&lt;/div&gt;&lt;div&gt;&lt;b&gt;psegment / ps&lt;/b&gt;：Store 物理 segment；ps 为条带引用，局部编号 i mod P；默认 16 MB。&lt;/div&gt;&lt;div&gt;&lt;b&gt;vsegment&lt;/b&gt;：由一个 PT 的多个跨节点物理条带拼接，默认逻辑容量 256 MB。&lt;/div&gt;&lt;div&gt;&lt;b&gt;Partition vsegment views&lt;/b&gt;：owner SubMaster 发布，Store 加载只读副本。&lt;/div&gt;&lt;div&gt;&lt;b&gt;数据路径&lt;/b&gt;：SubMaster 选空闲 vsegment；Store 提交物理传输项给 TE。&lt;/div&gt;&lt;div&gt;&lt;b&gt;目标&lt;/b&gt;：并行利用多设备带宽，降低 P99/P999 波动，收益需实测。&lt;/div&gt;" vertex="1">
+          <mxGeometry height="304.32" width="907.8" x="50" y="730" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-120" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;fontSize=21;fontStyle=1" value="KV PT owner 组装跨节点 vsegment（16 MB / 256 MB）" vertex="1">
+          <mxGeometry height="30" width="680" x="163.89999999999998" y="42.29" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-121" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="SubMaster Nodes" vertex="1">
+          <mxGeometry height="74.78" width="220" x="56.09999999999985" y="1124.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-122" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="Mooncake store Nodes" vertex="1">
+          <mxGeometry height="74.78" width="230" x="296.0999999999999" y="1124.5" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-123" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-125" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.15;entryY=0.05;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-147">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-124" connectable="0" parent="p5QOiRPqixllUPyeV6C2-123" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.2952" y="-1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-125" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="M1" vertex="1">
+          <mxGeometry height="30" width="60" x="66.09999999999985" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-126" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-128" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-147">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="126.09999999999985" y="1240" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-127" connectable="0" parent="p5QOiRPqixllUPyeV6C2-126" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.3357" y="-1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-128" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="M2" vertex="1">
+          <mxGeometry height="30" width="60" x="136.0999999999999" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-129" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-131" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.85;entryY=0.05;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-147">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="126.09999999999985" y="1240" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-130" connectable="0" parent="p5QOiRPqixllUPyeV6C2-129" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.3456" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-131" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="M3" vertex="1">
+          <mxGeometry height="30" width="60" x="206.0999999999999" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-132" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-134" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.15;entryY=0.05;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-151">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-133" connectable="0" parent="p5QOiRPqixllUPyeV6C2-132" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.3407" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-134" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="S1" vertex="1">
+          <mxGeometry height="30" width="37.61" x="306.0999999999999" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-135" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-137" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.313;entryY=-0.004;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-151">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-136" connectable="0" parent="p5QOiRPqixllUPyeV6C2-135" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.4023" y="-1" as="geometry">
+            <mxPoint x="-3" y="1" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-137" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="S2" vertex="1">
+          <mxGeometry height="30" width="37.61" x="350.0999999999999" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-138" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-140" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-151">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-139" connectable="0" parent="p5QOiRPqixllUPyeV6C2-138" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.3573" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-140" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="S3" vertex="1">
+          <mxGeometry height="30" width="37.61" x="393.71000000000004" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-141" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-143" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.678;entryY=0.004;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-151">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-142" connectable="0" parent="p5QOiRPqixllUPyeV6C2-141" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.3084" y="-1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-143" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="S4" vertex="1">
+          <mxGeometry height="30" width="37.61" x="436.0999999999999" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-144" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-146" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.85;entryY=0.05;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-151">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-145" connectable="0" parent="p5QOiRPqixllUPyeV6C2-144" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="心跳" vertex="1">
+          <mxGeometry relative="1" x="-0.3682" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-146" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="S5" vertex="1">
+          <mxGeometry height="30" width="37.61" x="478.0999999999999" y="1160" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-147" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;gradientColor=#b3b3b3;" value="CVM&lt;br&gt;选主状态" vertex="1">
+          <mxGeometry height="57.5" width="80" x="126.09999999999985" y="1249.78" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-148" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;gradientColor=#97d077;" value="SubMaster&lt;br&gt;Partition views" vertex="1">
+          <mxGeometry height="57.5" width="80" x="186.0999999999999" y="1315.31" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-149" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#ffcd28;strokeColor=#d79b00;gradientColor=#ffa500;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;KV PT&amp;nbsp; view&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="51.78" width="80" x="250.0999999999999" y="1249.78" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-150" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="Partition vsegment&lt;br&gt;views" vertex="1">
+          <mxGeometry height="57.5" width="80" x="313.71000000000004" y="1315.31" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-151" parent="1" style="shape=datastore;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;gradientColor=#b3b3b3;" value="segment&lt;div&gt;views&lt;/div&gt;" vertex="1">
+          <mxGeometry height="57.5" width="80" x="374.0999999999999" y="1250" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-152" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-154" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;startArrow=classic;startFill=1;" target="p5QOiRPqixllUPyeV6C2-168">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-153" connectable="0" parent="p5QOiRPqixllUPyeV6C2-152" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="http api" vertex="1">
+          <mxGeometry relative="1" x="-0.1295" y="1" as="geometry">
+            <mxPoint x="-2" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-154" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=bottom;fillColor=#f8cecc;gradientColor=#ea6b66;strokeColor=#b85450;" value="CVM 活动角色：SubMaster Partition views / 资源视图" vertex="1">
+          <mxGeometry height="74.78" width="470" x="56.09999999999985" y="1418.83" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-155" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-147" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.233;entryY=-0.007;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-154">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="164.69999999999982" y="1307.28" as="sourcePoint" />
+            <mxPoint x="167.5" y="1420.44" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-156" connectable="0" parent="p5QOiRPqixllUPyeV6C2-155" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="定时&lt;div&gt;拉取&lt;/div&gt;" vertex="1">
+          <mxGeometry relative="1" x="-0.1985" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-157" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-151" style="rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.75;entryY=0;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-154">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="413.4000000000001" y="1307.5" as="sourcePoint" />
+            <mxPoint x="414.8000000000002" y="1419.22" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-158" connectable="0" parent="p5QOiRPqixllUPyeV6C2-157" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="定时&lt;div&gt;拉取&lt;/div&gt;" vertex="1">
+          <mxGeometry relative="1" x="-0.2805" y="-1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-159" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-161" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-148">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-160" connectable="0" parent="p5QOiRPqixllUPyeV6C2-159" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="推送&lt;div&gt;发布&lt;/div&gt;" vertex="1">
+          <mxGeometry relative="1" x="-0.0138" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-161" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;" value="SubMaster&lt;br&gt;Partition views" vertex="1">
+          <mxGeometry height="40" width="100" x="136.0999999999999" y="1426" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-162" edge="1" parent="1" source="p5QOiRPqixllUPyeV6C2-164" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-149">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-163" connectable="0" parent="p5QOiRPqixllUPyeV6C2-162" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="推送发布" vertex="1">
+          <mxGeometry relative="1" x="-0.4718" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-164" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;" value="SubMaster Partition view service" vertex="1">
+          <mxGeometry height="40" width="80" x="250.0999999999999" y="1426.25" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-168" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;fillColor=#76608a;strokeColor=#432D57;fontColor=#ffffff;" value="CVM Dashboard Monitor UI" vertex="1">
+          <mxGeometry height="40" width="470" x="56.09999999999985" y="1535.3600000000001" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-169" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;fontSize=20;fontStyle=1" value="视图模型数据流图" vertex="1">
+          <mxGeometry height="30" width="191.61" x="194.30000000000018" y="1083" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-170" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;" value="SubMaster&lt;br&gt;Partition views" vertex="1">
+          <mxGeometry height="46" width="144.75" x="602.4" y="315" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-171" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;" value="SubMaster Partition view service" vertex="1">
+          <mxGeometry height="46" width="144.75" x="763.15" y="315" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-173" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="部署实例" vertex="1">
+          <mxGeometry height="53.91" width="10" x="944.8999999999999" y="119.05000000000001" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-174" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="411.6179243540357" width="380" x="1088.8600000000001" y="701.38" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-175" connectable="0" parent="p5QOiRPqixllUPyeV6C2-174" style="group" value="" vertex="1">
+          <mxGeometry height="168.46207564596423" width="355.171650055371" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-176" parent="p5QOiRPqixllUPyeV6C2-175" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontSize=17;" value="mooncake store" vertex="1">
+          <mxGeometry height="65.89764602893882" width="129.68239587512616" x="0.002500786547014896" y="-8.423103782298211" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-177" parent="p5QOiRPqixllUPyeV6C2-175" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontSize=17;" value="mooncake store" vertex="1">
+          <mxGeometry height="65.89764602893882" width="129.68239587512616" x="250.05290829968266" y="-8.423103782298211" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-178" parent="p5QOiRPqixllUPyeV6C2-175" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontSize=17;" value="mooncake store" vertex="1">
+          <mxGeometry height="65.89764602893882" width="129.68239587512616" y="102.5644296170254" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-179" parent="p5QOiRPqixllUPyeV6C2-175" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontSize=17;" value="mooncake store" vertex="1">
+          <mxGeometry height="65.89764602893882" width="129.68239587512616" x="250.0566960407099" y="97.43620813617412" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-180" parent="p5QOiRPqixllUPyeV6C2-175" style="verticalLabelPosition=bottom;verticalAlign=top;html=1;shape=mxgraph.flowchart.summing_junction;" value="" vertex="1">
+          <mxGeometry height="12.634655673447318" width="15.14950166112957" x="180.95238095238096" y="77.91370998625845" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-181" edge="1" parent="p5QOiRPqixllUPyeV6C2-175" style="shape=flexArrow;endArrow=classic;startArrow=classic;html=1;rounded=0;width=3;startSize=2;endWidth=8;endSize=2;startWidth=8;" value="">
+          <mxGeometry height="100" relative="1" width="100" as="geometry">
+            <mxPoint x="130.45404208194907" y="107.39457322430219" as="sourcePoint" />
+            <mxPoint x="172.53599114064232" y="84.23103782298212" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-182" connectable="0" parent="p5QOiRPqixllUPyeV6C2-181" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="TE@UB" vertex="1">
+          <mxGeometry relative="1" x="0.0044" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-183" edge="1" parent="p5QOiRPqixllUPyeV6C2-175" style="shape=flexArrow;endArrow=classic;startArrow=classic;html=1;rounded=0;width=3;startSize=2;endWidth=8;endSize=2;startWidth=8;" value="">
+          <mxGeometry height="100" relative="1" width="100" as="geometry">
+            <mxPoint x="201.99335548172758" y="84.23103782298212" as="sourcePoint" />
+            <mxPoint x="248.28349944629016" y="109.50034916987674" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-184" connectable="0" parent="p5QOiRPqixllUPyeV6C2-183" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="TE@UB" vertex="1">
+          <mxGeometry relative="1" x="0.0044" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-185" edge="1" parent="p5QOiRPqixllUPyeV6C2-174" source="p5QOiRPqixllUPyeV6C2-179" style="endArrow=none;dashed=1;html=1;rounded=0;exitX=0;exitY=1;exitDx=0;exitDy=0;entryX=0.045;entryY=0.011;entryDx=0;entryDy=0;entryPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-188" value="">
+          <mxGeometry height="50" relative="1" width="50" as="geometry">
+            <mxPoint x="8.41638981173865" y="261.11621725124456" as="sourcePoint" />
+            <mxPoint x="50.498338870431894" y="219.0006983397535" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-186" edge="1" parent="p5QOiRPqixllUPyeV6C2-174" source="p5QOiRPqixllUPyeV6C2-179" style="endArrow=none;dashed=1;html=1;rounded=0;exitX=0.999;exitY=0.928;exitDx=0;exitDy=0;entryX=1;entryY=0.14;entryDx=0;entryDy=0;entryPerimeter=0;exitPerimeter=0;" target="p5QOiRPqixllUPyeV6C2-188" value="">
+          <mxGeometry height="50" relative="1" width="50" as="geometry">
+            <mxPoint x="374.52934662236987" y="168.46207564596423" as="sourcePoint" />
+            <mxPoint x="235.6589147286822" y="213.1045256921448" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-187" connectable="0" parent="p5QOiRPqixllUPyeV6C2-174" style="group" value="" vertex="1">
+          <mxGeometry height="206.17" width="380" y="205.44792435403576" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-188" parent="p5QOiRPqixllUPyeV6C2-187" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontSize=17;" value="mooncake store" vertex="1">
+          <mxGeometry height="206.17" width="380" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-189" parent="p5QOiRPqixllUPyeV6C2-187" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;fillColor=#fad9d5;strokeColor=#ae4132;" value="GPU/HBM" vertex="1">
+          <mxGeometry height="50.54" width="348.48" x="19.81" y="29.46" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-190" parent="p5QOiRPqixllUPyeV6C2-187" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;fillColor=#fad7ac;strokeColor=#b46504;" value="CPU/DRAM/SSD" vertex="1">
+          <mxGeometry height="50.53862269378927" width="348.4834123222749" x="19.81042654028436" y="135.46381180869986" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-191" parent="p5QOiRPqixllUPyeV6C2-187" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Distributed KVCache Pool" vertex="1">
+          <mxGeometry height="25.269311346894636" width="270.14218009478674" x="58.98104265402844" y="160.73695050798574" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-192" edge="1" parent="p5QOiRPqixllUPyeV6C2-187" style="endArrow=none;dashed=1;html=1;dashPattern=1 3;strokeWidth=2;rounded=0;" value="">
+          <mxGeometry height="50" relative="1" width="50" as="geometry">
+            <mxPoint y="115.45915613525256" as="sourcePoint" />
+            <mxPoint x="380" y="115.45915613525256" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-193" edge="1" parent="p5QOiRPqixllUPyeV6C2-187" style="shape=flexArrow;endArrow=classic;startArrow=classic;html=1;rounded=0;width=3;endSize=3;endWidth=9;startSize=3;startWidth=9;" value="">
+          <mxGeometry height="100" relative="1" width="100" as="geometry">
+            <mxPoint x="187.8944847435848" y="86.54" as="sourcePoint" />
+            <mxPoint x="188.5" y="135.4620756459642" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-194" parent="p5QOiRPqixllUPyeV6C2-187" style="rounded=0;whiteSpace=wrap;html=1;" value="Paged KVCache" vertex="1">
+          <mxGeometry height="12.634655673447318" width="180.09478672985784" x="99.9516587677725" y="65.4582928972088" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-195" connectable="0" parent="p5QOiRPqixllUPyeV6C2-187" style="group" value="" vertex="1">
+          <mxGeometry height="12.634655673447318" width="75.6398104265403" x="199.9052132701422" y="39.241291928543994" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-196" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-197" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="10.805687203791472" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-198" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="21.611374407582943" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-199" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="32.417061611374415" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-200" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="43.222748815165886" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-201" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="54.02843601895736" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-202" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="10.805687203791472" y="6.317327836723659" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-203" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="21.611374407582943" y="6.317327836723659" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-204" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="32.417061611374415" y="6.317327836723659" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-205" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="43.222748815165886" y="6.317327836723659" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-206" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="54.02843601895736" y="6.317327836723659" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-207" parent="p5QOiRPqixllUPyeV6C2-195" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="6.317327836723659" width="10.805687203791472" x="64.83412322274883" y="6.317327836723659" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-208" edge="1" parent="p5QOiRPqixllUPyeV6C2-187" source="p5QOiRPqixllUPyeV6C2-194" style="endArrow=none;dashed=1;html=1;strokeWidth=2;rounded=0;entryX=0;entryY=1;entryDx=0;entryDy=0;exitX=0;exitY=0;exitDx=0;exitDy=0;" target="p5QOiRPqixllUPyeV6C2-202" value="">
+          <mxGeometry height="50" relative="1" width="50" as="geometry">
+            <mxPoint x="73.83886255924172" y="156.74553828478733" as="sourcePoint" />
+            <mxPoint x="163.88625592417063" y="114.63001937329628" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-209" edge="1" parent="p5QOiRPqixllUPyeV6C2-187" source="p5QOiRPqixllUPyeV6C2-194" style="endArrow=none;dashed=1;html=1;strokeWidth=2;rounded=0;entryX=0;entryY=1;entryDx=0;entryDy=0;exitX=1;exitY=0;exitDx=0;exitDy=0;" target="p5QOiRPqixllUPyeV6C2-203" value="">
+          <mxGeometry height="50" relative="1" width="50" as="geometry">
+            <mxPoint x="109.85781990521329" y="67.4606381924263" as="sourcePoint" />
+            <mxPoint x="221.5165876777251" y="55.66829289720881" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-210" edge="1" parent="p5QOiRPqixllUPyeV6C2-174" style="shape=flexArrow;endArrow=classic;startArrow=classic;html=1;rounded=0;width=3;startSize=2;endWidth=8;endSize=2;startWidth=8;" value="">
+          <mxGeometry height="100" relative="1" width="100" as="geometry">
+            <mxPoint x="130.45404208194907" y="50.53862269378928" as="sourcePoint" />
+            <mxPoint x="172.53599114064232" y="75.8079340406839" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-211" connectable="0" parent="p5QOiRPqixllUPyeV6C2-210" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="TE@UB" vertex="1">
+          <mxGeometry relative="1" x="0.0044" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-212" edge="1" parent="p5QOiRPqixllUPyeV6C2-174" style="shape=flexArrow;endArrow=classic;startArrow=classic;html=1;rounded=0;width=3;startSize=2;endWidth=8;endSize=2;startWidth=8;" value="">
+          <mxGeometry height="100" relative="1" width="100" as="geometry">
+            <mxPoint x="206.2015503875969" y="75.8079340406839" as="sourcePoint" />
+            <mxPoint x="248.28349944629016" y="50.53862269378928" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-213" connectable="0" parent="p5QOiRPqixllUPyeV6C2-212" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="TE@UB" vertex="1">
+          <mxGeometry relative="1" x="0.0044" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-214" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="473.93" width="320" x="641.05" y="1103" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-215" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=bottom;" value="mooncake store" vertex="1">
+          <mxGeometry height="153.9911426146665" width="90" y="319.93885738533345" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-216" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;psegment&lt;/span&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="70" x="10.809999999999945" y="403.1138191953092" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-217" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;psegment&lt;/span&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="70" x="10.36999999999989" y="431.79862303745693" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-218" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#0050ef;strokeColor=#001DBC;fontColor=#ffffff;verticalAlign=top;" value="io pattern&lt;div&gt;service&lt;/div&gt;" vertex="1">
+          <mxGeometry height="60.23991629055279" width="70" x="10.810000000000173" y="334.0161671102881" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-219" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#b1ddf0;strokeColor=#10739e;" value="tier proc" vertex="1">
+          <mxGeometry height="21.563878987771474" width="62.93" x="14.350000000000136" y="369.0997481001428" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-220" edge="1" parent="p5QOiRPqixllUPyeV6C2-214" source="p5QOiRPqixllUPyeV6C2-247" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-215">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="160.01" y="301.6657780735254" />
+              <mxPoint x="45" y="301.6657780735254" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-221" connectable="0" parent="p5QOiRPqixllUPyeV6C2-220" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="tier io rpc" vertex="1">
+          <mxGeometry relative="1" x="-0.0557" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-222" edge="1" parent="p5QOiRPqixllUPyeV6C2-214" source="p5QOiRPqixllUPyeV6C2-247" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;" target="p5QOiRPqixllUPyeV6C2-229">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="160.02999999999997" y="301.6840602939474" />
+              <mxPoint x="275" y="301.6840602939474" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-223" connectable="0" parent="p5QOiRPqixllUPyeV6C2-222" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="tier io rpc" vertex="1">
+          <mxGeometry relative="1" x="-0.1183" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-224" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=bottom;" value="mooncake store" vertex="1">
+          <mxGeometry height="153.9911426146665" width="90" x="115" y="319.93885738533345" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-225" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;psegment&lt;/span&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="70" x="125.80999999999995" y="403.1138191953092" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-226" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;psegment&lt;/span&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="70" x="125.36999999999989" y="431.79862303745693" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-227" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#0050ef;strokeColor=#001DBC;fontColor=#ffffff;verticalAlign=top;" value="io pattern&lt;div&gt;service&lt;/div&gt;" vertex="1">
+          <mxGeometry height="60.23991629055279" width="70" x="125.81000000000017" y="334.0161671102881" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-228" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#b1ddf0;strokeColor=#10739e;" value="tier proc" vertex="1">
+          <mxGeometry height="21.563878987771474" width="62.93" x="129.35000000000014" y="369.0997481001428" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-229" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=bottom;" value="mooncake store" vertex="1">
+          <mxGeometry height="153.9911426146665" width="90" x="230" y="319.93885738533345" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-230" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;psegment&lt;/span&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="70" x="240.80999999999995" y="403.1138191953092" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-231" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;psegment&lt;/span&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="70" x="240.3699999999999" y="431.79862303745693" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-232" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#0050ef;strokeColor=#001DBC;fontColor=#ffffff;verticalAlign=top;" value="io pattern&lt;div&gt;service&lt;/div&gt;" vertex="1">
+          <mxGeometry height="60.23991629055279" width="70" x="240.81000000000017" y="334.0161671102881" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-233" parent="p5QOiRPqixllUPyeV6C2-214" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#b1ddf0;strokeColor=#10739e;" value="tier proc" vertex="1">
+          <mxGeometry height="21.563878987771474" width="62.93" x="244.35000000000014" y="369.0997481001428" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-234" edge="1" parent="p5QOiRPqixllUPyeV6C2-214" source="p5QOiRPqixllUPyeV6C2-247" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-224">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="165.30999999999995" y="319.93885738533345" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-235" connectable="0" parent="p5QOiRPqixllUPyeV6C2-214" style="group" value="" vertex="1">
+          <mxGeometry height="289.87374590132316" width="280.81" x="20" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-236" edge="1" parent="p5QOiRPqixllUPyeV6C2-235" source="p5QOiRPqixllUPyeV6C2-237" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-247">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-237" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="SGlang/vLLM" vertex="1">
+          <mxGeometry height="173.68109400918104" width="263.5840615625" x="8.7753125" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-238" edge="1" parent="p5QOiRPqixllUPyeV6C2-235" source="p5QOiRPqixllUPyeV6C2-240" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.75;exitY=0;exitDx=0;exitDy=0;entryX=0.75;entryY=1;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-245">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-239" connectable="0" parent="p5QOiRPqixllUPyeV6C2-238" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="get" vertex="1">
+          <mxGeometry relative="1" x="-0.1809" y="-1" as="geometry">
+            <mxPoint x="-4" y="-4" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-240" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;" value="mooncake store" vertex="1">
+          <mxGeometry height="97.91096918248839" width="244.2344975" x="18.349178437500072" y="69.78972926172065" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-241" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#0050ef;strokeColor=#001DBC;fontColor=#ffffff;verticalAlign=top;" value="io pattern service" vertex="1">
+          <mxGeometry height="36.56444084403811" width="191.565071875" x="48.860940000000056" y="96.13705608918717" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-242" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#b1ddf0;strokeColor=#10739e;" value="local proc" vertex="1">
+          <mxGeometry height="11.545222196505033" width="169.50393624999998" x="61.4271875" y="116.58571963121548" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-243" edge="1" parent="p5QOiRPqixllUPyeV6C2-235" source="p5QOiRPqixllUPyeV6C2-245" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.25;exitY=1;exitDx=0;exitDy=0;entryX=0.25;entryY=0;entryDx=0;entryDy=0;" target="p5QOiRPqixllUPyeV6C2-240">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-244" connectable="0" parent="p5QOiRPqixllUPyeV6C2-243" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="put" vertex="1">
+          <mxGeometry relative="1" x="-0.279" as="geometry">
+            <mxPoint x="-1" y="10" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-245" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;" value="model" vertex="1">
+          <mxGeometry height="20.567497974771438" width="218.0066839488636" x="35.63973508522718" y="27.423330633028584" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-246" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffcd28;gradientColor=#ffa500;strokeColor=#d79b00;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;KV PT view&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="191.5610830965909" x="48.86253551136369" y="141.76579700096852" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-247" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;gradientColor=#97d077;strokeColor=#82b366;verticalAlign=top;fontSize=11;" value="&lt;div&gt;&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;SubMaster&amp;nbsp;&lt;/span&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="97.91043147012304" width="280.81" y="191.96331443120008" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-248" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="&lt;span style=&quot;background-color: transparent; color: light-dark(rgb(0, 0, 0), rgb(255, 255, 255));&quot;&gt;segment view&lt;/span&gt;" vertex="1">
+          <mxGeometry height="20.567497974771438" width="254.4338038920454" x="12.591775681818302" y="258.61114897967053" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-249" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#0050ef;strokeColor=#001DBC;fontColor=#ffffff;verticalAlign=top;" value="io pattern manager" vertex="1">
+          <mxGeometry height="36.56444084403811" width="254.43141062499998" x="12.59257343749992" y="212.09203911584305" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-250" parent="p5QOiRPqixllUPyeV6C2-235" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#b1ddf0;strokeColor=#10739e;" value="io pattern strategy processor" vertex="1">
+          <mxGeometry height="11.545222196505033" width="169.50393624999998" x="57.302790625000156" y="235.1459190680091" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-251" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;fontSize=17;fontStyle=1" value="mooncake&amp;nbsp; p2p 数据直通模型" vertex="1">
+          <mxGeometry height="30" width="254.43" x="1151.6400000000003" y="635.29" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-252" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;fontSize=17;fontStyle=1" value="io pattern 控制面架构数据流图" vertex="1">
+          <mxGeometry height="30" width="254.43" x="673.8300000000002" y="1063" as="geometry" />
+        </mxCell>
+        <mxCell id="p5QOiRPqixllUPyeV6C2-253" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;gradientColor=#7ea6e0;strokeColor=#6c8ebf;" value="vsegment IO task: split stripes / submit TE" vertex="1">
+          <mxGeometry height="30" width="311.75" x="596.4" y="435.87" as="geometry" />
+        </mxCell>
+        <mxCell id="review-pt-stripe-note" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=11;fontColor=#303030;" value="ps = 按 KV PT 预分配的物理 segment 条带" vertex="1">
+          <mxGeometry height="24" width="380" x="1080" y="544" as="geometry" />
+        </mxCell>
+        <mxCell id="review-migration-note" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=10;fontColor=#303030;" value="示例：PT0 → vs0、vs1；owner 迁移不改变物理条带地址" vertex="1">
+          <mxGeometry height="35" width="400" x="1070" y="570" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="01-整体架构调用流程" id="6nFuR2ApKzLhlT-j-qmb">
+    <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1600" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="flow-title" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=30;fontColor=#303030;fontStyle=1;" value="Mooncake vsegment 调用与传输流程" vertex="1">
+          <mxGeometry height="48" width="1520" x="40" y="18" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-zone1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fffafa;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;fontSize=17;align=center;verticalAlign=middle;spacing=5;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="235" width="1520" x="40" y="90" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-zone2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fbfff9;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=17;align=center;verticalAlign=middle;spacing=5;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="222" width="1520" x="40" y="342" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-zone3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fbff;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=17;align=center;verticalAlign=middle;spacing=5;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="240" width="1520" x="40" y="582" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-h1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="① 分区归属与 vsegment 视图" vertex="1">
+          <mxGeometry height="34" width="1500" x="50" y="98" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-h2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="② Put 分配：先定位 KV PT，再选空闲 vsegment" vertex="1">
+          <mxGeometry height="34" width="1500" x="50" y="350" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-h3" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="③ Store 编排物理条带传输；TE 负责 P2P 数据传输" vertex="1">
+          <mxGeometry height="34" width="1500" x="50" y="590" as="geometry" />
+        </mxCell>
+        <mxCell id="f-resource" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Store 物理 segment&lt;br&gt;16 MB 条带 i mod P → KV PT" vertex="1">
+          <mxGeometry height="95" width="245" x="70" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="f-etcd" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="ETCD&lt;br&gt;资源 / 分区归属 / vsegment views" vertex="1">
+          <mxGeometry height="95" width="245" x="350" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="f-cvm" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="活动 CVM 角色&lt;br&gt;SubMaster Partition views" vertex="1">
+          <mxGeometry height="95" width="245" x="630" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="f-sm" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="owner SubMaster&lt;br&gt;Partition vsegment Manager" vertex="1">
+          <mxGeometry height="95" width="260" x="910" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="f-vview" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Partition vsegment views&lt;br&gt;SubMaster 发布；Store 加载" vertex="1">
+          <mxGeometry height="95" width="275" x="1205" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="f-client" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Client&lt;br&gt;Key Partition Hash" vertex="1">
+          <mxGeometry height="86" width="245" x="70" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="f-pt" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="KV PT → 所属 SubMaster&lt;br&gt;管理权可迁移" vertex="1">
+          <mxGeometry height="86" width="245" x="350" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="f-choose" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="SubMaster&lt;br&gt;Put：选择空闲 vsegment / 分配逻辑空间" vertex="1">
+          <mxGeometry height="86" width="245" x="630" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="f-vs" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="KV PT 挂载的多个 vsegment&lt;br&gt;跨设备条带资源" vertex="1">
+          <mxGeometry height="86" width="260" x="910" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="f-physical" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="目标 Store 的物理 segment&lt;br&gt;预分配条带" vertex="1">
+          <mxGeometry height="86" width="275" x="1205" y="412" as="geometry" />
+        </mxCell>
+        <mxCell id="f-client-te" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Client / Client TE&lt;br&gt;Put / Get" vertex="1">
+          <mxGeometry height="92" width="245" x="70" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="f-store-task" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Mooncake Store&lt;br&gt;vsegment IO task：拆分条带 / 提交" vertex="1">
+          <mxGeometry height="92" width="245" x="350" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="f-te" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;执行物理传输项" vertex="1">
+          <mxGeometry height="92" width="245" x="630" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="f-targets" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="目标 Store × N&lt;br&gt;物理 segment / TE endpoint" vertex="1">
+          <mxGeometry height="92" width="260" x="910" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="f-device" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="NvmeTransport / GDS / XDS&lt;br&gt;SSD → GPU/NPU" vertex="1">
+          <mxGeometry height="92" width="275" x="1205" y="654" as="geometry" />
+        </mxCell>
+        <mxCell id="fe1" edge="1" parent="1" source="f-resource" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;" target="f-etcd" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe2" edge="1" parent="1" source="f-etcd" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;" target="f-cvm" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe3" edge="1" parent="1" source="f-cvm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#b85450;fontFamily=PingFang SC;fontSize=13;" target="f-sm" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe4" edge="1" parent="1" source="f-sm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="f-vview" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe5" edge="1" parent="1" source="f-client" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#d6b656;fontFamily=PingFang SC;fontSize=13;" target="f-pt" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe6" edge="1" parent="1" source="f-pt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="f-choose" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe7" edge="1" parent="1" source="f-choose" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="f-vs" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe8" edge="1" parent="1" source="f-vs" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="f-physical" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe9" edge="1" parent="1" source="f-client-te" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="f-store-task" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe10" edge="1" parent="1" source="f-store-task" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="f-te" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe11" edge="1" parent="1" source="f-te" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="f-targets" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fe12" edge="1" parent="1" source="f-targets" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="f-device" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-note" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=14;fontColor=#303030;" value="活动 CVM 由 SubMaster 选主且共进程部署；统一调度 KV PT owner 切换。物理条带地址不因 owner 切换而改变。" vertex="1">
+          <mxGeometry height="31" width="1420" x="90" y="770" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="02-核心模块数据流" id="cwNdbH6YypJbRe32MqAb">
+    <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1600" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="core-title2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=30;fontColor=#303030;fontStyle=1;" value="KV PT → vsegment → 物理条带：管理与数据映射" vertex="1">
+          <mxGeometry height="50" width="1520" x="40" y="18" as="geometry" />
+        </mxCell>
+        <mxCell id="core-zone1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fffafa;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;fontSize=17;align=center;verticalAlign=middle;spacing=5;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="300" width="1520" x="40" y="95" as="geometry" />
+        </mxCell>
+        <mxCell id="core-zone2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fbff;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=17;align=center;verticalAlign=middle;spacing=5;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="365" width="1520" x="40" y="420" as="geometry" />
+        </mxCell>
+        <mxCell id="core-h1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="① 资源预分配与 per-KV PT vsegment 组装" vertex="1">
+          <mxGeometry height="34" width="1490" x="55" y="105" as="geometry" />
+        </mxCell>
+        <mxCell id="core-h2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#303030;fontStyle=1;" value="② Put：单个 KV 的空间分配与物理传输定位" vertex="1">
+          <mxGeometry height="34" width="1490" x="55" y="430" as="geometry" />
+        </mxCell>
+        <mxCell id="c-store" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Store × N&lt;br&gt;物理 segment / 16 MB 条带" vertex="1">
+          <mxGeometry height="95" width="245" x="75" y="185" as="geometry" />
+        </mxCell>
+        <mxCell id="c-cvm" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="活动 CVM 角色&lt;br&gt;SubMaster Partition views" vertex="1">
+          <mxGeometry height="95" width="245" x="380" y="185" as="geometry" />
+        </mxCell>
+        <mxCell id="c-owner" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="owner SubMaster&lt;br&gt;Partition vsegment Manager" vertex="1">
+          <mxGeometry height="95" width="255" x="685" y="185" as="geometry" />
+        </mxCell>
+        <mxCell id="c-map" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Partition vsegment views&lt;br&gt;条带引用与逻辑地址映射" vertex="1">
+          <mxGeometry height="95" width="245" x="1000" y="185" as="geometry" />
+        </mxCell>
+        <mxCell id="c-etcd" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="ETCD + Store 缓存&lt;br&gt;持久化 / 加载同一映射" vertex="1">
+          <mxGeometry height="95" width="245" x="1305" y="185" as="geometry" />
+        </mxCell>
+        <mxCell id="c-key" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#777777;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="key" vertex="1">
+          <mxGeometry height="80" width="150" x="75" y="535" as="geometry" />
+        </mxCell>
+        <mxCell id="c-pt" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="KV PT&lt;br&gt;稳定分区 ID" vertex="1">
+          <mxGeometry height="80" width="205" x="275" y="535" as="geometry" />
+        </mxCell>
+        <mxCell id="c-meta" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="SubMaster&lt;br&gt;KV meta / 分配计划" vertex="1">
+          <mxGeometry height="80" width="225" x="530" y="535" as="geometry" />
+        </mxCell>
+        <mxCell id="c-pool" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="该 KV PT 的 vsegment 池&lt;br&gt;选有空闲空间者" vertex="1">
+          <mxGeometry height="80" width="245" x="805" y="535" as="geometry" />
+        </mxCell>
+        <mxCell id="c-ref" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="预分配条带引用&lt;br&gt;segment ID + 物理范围" vertex="1">
+          <mxGeometry height="80" width="215" x="1100" y="535" as="geometry" />
+        </mxCell>
+        <mxCell id="c-target" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="目标 Store&lt;br&gt;TE 物理传输项" vertex="1">
+          <mxGeometry height="80" width="185" x="1365" y="535" as="geometry" />
+        </mxCell>
+        <mxCell id="ce1" edge="1" parent="1" source="c-store" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#b85450;fontFamily=PingFang SC;fontSize=13;" target="c-cvm" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce2" edge="1" parent="1" source="c-cvm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="c-owner" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce3" edge="1" parent="1" source="c-owner" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="c-map" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce4" edge="1" parent="1" source="c-map" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;" target="c-etcd" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce5" edge="1" parent="1" source="c-key" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#d6b656;fontFamily=PingFang SC;fontSize=13;" target="c-pt" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce6" edge="1" parent="1" source="c-pt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="c-meta" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce7" edge="1" parent="1" source="c-meta" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="c-pool" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce8" edge="1" parent="1" source="c-pool" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="c-ref" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ce9" edge="1" parent="1" source="c-ref" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#666666;fontFamily=PingFang SC;fontSize=13;" target="c-target" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c-note1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=17;fontColor=#303030;" value="一个 KV PT 可关联多个 vsegment；默认按条带编号 i mod P 归属 PT 并跨节点组装；Get 使用已提交映射。" vertex="1">
+          <mxGeometry height="35" width="1400" x="100" y="655" as="geometry" />
+        </mxCell>
+        <mxCell id="c-note2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=17;fontColor=#303030;" value="迁移 KV PT owner 不重新解释逻辑地址，也不搬迁数据面 segment；必须交接元数据、分配权和在途请求。" vertex="1">
+          <mxGeometry height="35" width="1400" x="100" y="705" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="03-模块组件部署视图" id="kPdcJzlrKnh6EZ789TrH">
+    <mxGraphModel dx="2054" dy="1201" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1600" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="deploy-title2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=30;fontColor=#303030;fontStyle=1;" value="Mooncake vsegment 组件部署与职责分层" vertex="1">
+          <mxGeometry height="48" width="1520" x="40" y="18" as="geometry" />
+        </mxCell>
+        <mxCell id="deploy-control" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f9fff8;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=17;align=center;verticalAlign=middle;spacing=5;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="325" width="1520" x="40" y="90" as="geometry" />
+        </mxCell>
+        <mxCell id="deploy-data" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fbff;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=17;align=center;verticalAlign=middle;spacing=5;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="360" width="1520" x="40" y="440" as="geometry" />
+        </mxCell>
+        <mxCell id="d-process-boundary" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=none;strokeColor=#82b366;strokeWidth=1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry height="215" width="765" x="350" y="158" as="geometry" />
+        </mxCell>
+        <mxCell id="deploy-h1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=20;fontColor=#303030;fontStyle=1;" value="① 控制面：CVM 由 SubMaster 选主；Partition vsegment Manager 管所属 PT" vertex="1">
+          <mxGeometry height="34" width="1490" x="55" y="96" as="geometry" />
+        </mxCell>
+        <mxCell id="deploy-h2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=20;fontColor=#303030;fontStyle=1;" value="② 接入与数据面：Store 编排；TE 执行" vertex="1">
+          <mxGeometry height="34" width="1490" x="55" y="445" as="geometry" />
+        </mxCell>
+        <mxCell id="d-etcd" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="ETCD&lt;br&gt;选主 / SubMaster Partition views&lt;br&gt;segment resource view&lt;br&gt;Partition vsegment views&lt;br&gt;(owner SubMaster 发布)" vertex="1">
+          <mxGeometry height="180" width="265" x="65" y="165" as="geometry" />
+        </mxCell>
+        <mxCell id="d-cvm" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="活动 CVM 角色 × 1&lt;br&gt;由 SubMaster 选主、共进程&lt;br&gt;SubMaster Partition view service&lt;br&gt;统一调度 KV PT owner 切换" vertex="1">
+          <mxGeometry height="180" width="310" x="365" y="165" as="geometry" />
+        </mxCell>
+        <mxCell id="d-sm" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="SubMaster 进程 × M&lt;br&gt;KV meta / oplog&lt;br&gt;Partition vsegment Manager / views&lt;br&gt;io pattern manager" vertex="1">
+          <mxGeometry height="180" width="390" x="710" y="165" as="geometry" />
+        </mxCell>
+        <mxCell id="d-resource" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Store segment resource facts&lt;br&gt;16 MB 条带 i mod P → KV PT&lt;br&gt;跨物理节点 / RAID3 或 RAID5" vertex="1">
+          <mxGeometry height="180" width="365" x="1135" y="165" as="geometry" />
+        </mxCell>
+        <mxCell id="d-client" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=16;align=center;verticalAlign=middle;spacing=5;" value="Client Nodes&lt;br&gt;KV PT view / Store Client&lt;br&gt;Client TE" vertex="1">
+          <mxGeometry height="180" width="275" x="65" y="530" as="geometry" />
+        </mxCell>
+        <mxCell id="d-store0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=19;align=center;verticalAlign=top;spacingTop=6;spacing=5;fontStyle=1;" value="Mooncake Store-0" vertex="1">
+          <mxGeometry height="242" width="345" x="390" y="505" as="geometry" />
+        </mxCell>
+        <mxCell id="d-task0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Store vsegment IO task&lt;br&gt;per-PT mapping cache" vertex="1">
+          <mxGeometry height="75" width="145" x="408" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="d-te0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#777777;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;physical transfer items" vertex="1">
+          <mxGeometry height="75" width="145" x="568" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="d-ps0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="physical segment / KV PT preallocated stripes" vertex="1">
+          <mxGeometry height="58" width="305" x="408" y="645" as="geometry" />
+        </mxCell>
+        <mxCell id="d-store1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=19;align=center;verticalAlign=top;spacingTop=6;spacing=5;fontStyle=1;" value="Mooncake Store-1" vertex="1">
+          <mxGeometry height="242" width="345" x="770" y="505" as="geometry" />
+        </mxCell>
+        <mxCell id="d-task1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Store vsegment IO task&lt;br&gt;per-PT mapping cache" vertex="1">
+          <mxGeometry height="75" width="145" x="788" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="d-te1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#777777;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;physical transfer items" vertex="1">
+          <mxGeometry height="75" width="145" x="948" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="d-ps1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="physical segment / KV PT preallocated stripes" vertex="1">
+          <mxGeometry height="58" width="305" x="788" y="645" as="geometry" />
+        </mxCell>
+        <mxCell id="d-store2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=19;align=center;verticalAlign=top;spacingTop=6;spacing=5;fontStyle=1;" value="Mooncake Store-N" vertex="1">
+          <mxGeometry height="242" width="345" x="1150" y="505" as="geometry" />
+        </mxCell>
+        <mxCell id="d-task2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Store vsegment IO task&lt;br&gt;per-PT mapping cache" vertex="1">
+          <mxGeometry height="75" width="145" x="1168" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="d-te2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#777777;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="Transfer Engine&lt;br&gt;physical transfer items" vertex="1">
+          <mxGeometry height="75" width="145" x="1328" y="555" as="geometry" />
+        </mxCell>
+        <mxCell id="d-ps2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#242424;fontFamily=PingFang SC;fontSize=14;align=center;verticalAlign=middle;spacing=5;" value="physical segment / KV PT preallocated stripes" vertex="1">
+          <mxGeometry height="58" width="305" x="1168" y="645" as="geometry" />
+        </mxCell>
+        <mxCell id="de1" edge="1" parent="1" source="d-etcd" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#9673a6;fontFamily=PingFang SC;fontSize=13;dashed=1;dashPattern=6 4;" target="d-cvm" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="de2" edge="1" parent="1" source="d-cvm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#b85450;fontFamily=PingFang SC;fontSize=13;" target="d-sm" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="de3" edge="1" parent="1" source="d-resource" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="d-sm" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="de5" edge="1" parent="1" source="d-client" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#6c8ebf;fontFamily=PingFang SC;fontSize=13;" target="d-store0" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="de6" edge="1" parent="1" source="d-sm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;exitX=0.95;exitY=1;exitDx=0;exitDy=0;entryX=0.95;entryY=0;entryDx=0;entryDy=0;" target="d-store1" value="">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1080" y="390" />
+              <mxPoint x="1235" y="390" />
+              <mxPoint x="1235" y="490" />
+              <mxPoint x="1080" y="490" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="de4" edge="1" parent="1" source="d-sm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeWidth=2;strokeColor=#82b366;fontFamily=PingFang SC;fontSize=13;" target="d-etcd" value="">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="905" y="145" />
+              <mxPoint x="195" y="145" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="d-publish" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=#f9fff8;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=13;fontColor=#303030;" value="Partition vsegment views 发布" vertex="1">
+          <mxGeometry height="23" width="225" x="510" y="132" as="geometry" />
+        </mxCell>
+        <mxCell id="d-legend" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontFamily=PingFang SC;fontSize=15;fontColor=#303030;" value="部署基数：SubMaster 进程 × M（其中活动 CVM 角色 × 1）；Store × N。KV PT owner 切换不搬迁物理条带。" vertex="1">
+          <mxGeometry height="30" width="1450" x="75" y="760" as="geometry" />
+        </mxCell>
+        <mxCell id="d-process-label" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=#f9fff8;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=12;fontColor=#3d6f33;" value="SubMaster 进程组（活动 CVM 角色位于其中一个进程）" vertex="1">
+          <mxGeometry height="20" width="485" x="380" y="350" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
