@@ -6,9 +6,14 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <future>
+#include <memory>
+#include <thread>
 #include <utility>
 
 namespace mooncake::kvtest {
@@ -104,8 +109,27 @@ bool NotifyRpcServer::Start(std::string *error) {
 
 void NotifyRpcServer::Stop() {
     if (!impl_ || !impl_->started) return;
-    impl_->server.stop();
     impl_->started = false;
+    // coro_rpc_server::stop() has no bounded-wait contract: with peer clients
+    // parked on idle keep-alive RPC connections it can wait indefinitely,
+    // stalling the whole shutdown sequence (and with it the pod). Run it on a
+    // detached thread and only wait a bounded time; on timeout, intentionally
+    // leak the Impl so the still-running stop() never touches freed memory
+    // (the process is exiting anyway).
+    auto server = &impl_->server;
+    auto done = std::make_shared<std::promise<void>>();
+    auto finished = done->get_future();
+    std::thread([server, done]() {
+        server->stop();
+        done->set_value();
+    }).detach();
+    if (finished.wait_for(std::chrono::seconds(5)) ==
+        std::future_status::ready) {
+        return;
+    }
+    LOG(WARNING) << "NotifyRpcServer::Stop exceeded 5s; leaking RPC server "
+                    "for process exit";
+    (void)impl_.release();
 }
 
 struct NotifyRpcClient::Impl {

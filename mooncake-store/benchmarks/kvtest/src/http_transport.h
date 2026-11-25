@@ -44,6 +44,7 @@ class HttpServer {
     struct ConnectionEntry {
         std::thread thread;
         std::shared_ptr<std::atomic<bool>> done;
+        std::shared_ptr<asio::ip::tcp::socket> socket;
     };
     std::mutex connections_mutex_;
     std::vector<ConnectionEntry> connections_;
@@ -65,6 +66,10 @@ class NotifyHttpClient {
     bool Send(const std::string &peer, const std::string &method,
               const std::string &path, const std::string &body,
               std::string *error);
+
+    // Close every idle keep-alive connection (used during shutdown so peers
+    // waiting on our keep-alive readers observe EOF and can exit promptly).
+    void CloseIdle();
 
     uint64_t Created() const;
     uint64_t Reused() const;
