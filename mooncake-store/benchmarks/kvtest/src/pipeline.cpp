@@ -190,7 +190,8 @@ std::vector<std::string> PipelineWriter::KeysFor(uint64_t sequence,
                                                  bool warmup) const {
     std::vector<std::string> keys;
     keys.reserve(static_cast<size_t>(config_.BatchSize()));
-    const std::string prefix = warmup ? "mooncake_kvtest_warmup_" : "mooncake_kvtest_";
+    const std::string prefix =
+        warmup ? config_.warmup_key_prefix : config_.key_prefix;
     for (int i = 0; i < config_.BatchSize(); ++i) {
         if (config_.key_pool_size == 0) {
             keys.push_back(prefix + std::to_string(config_.instance_id) + "_" +

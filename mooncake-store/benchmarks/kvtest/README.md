@@ -79,6 +79,12 @@ must contain at least `num_threads * batch_keys_count` keys and be divisible
 by that value; key sizes remain stable when multiple `data_sizes` are
 configured.
 
+Pipeline keys are built as `{key_prefix}{instance_id}_...` (bounded pools use the
+pool index instead of the sequence suffix), and warmup batches use
+`warmup_key_prefix`, so concurrent rank/recall runs can be isolated by giving
+each role its own namespace. When unset, the defaults are `mc_bench` and
+`mc_warmup`.
+
 ## Operations
 
 | Mooncake operation | Compatible aliases | SDK call |

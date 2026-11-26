@@ -182,6 +182,50 @@ TEST(PipelineWriterTest, WarmupIsSeparatedFromMeasured) {
     metrics.Stop();
 }
 
+TEST(PipelineWriterTest, KeyPrefixesSeparateWarmupFromMeasured) {
+    FakeStore store;
+    Config config = WriterConfig("prefix");
+    config.key_prefix = "ns_rank_";
+    config.warmup_key_prefix = "ns_rank_warmup_";
+    config.warmup_duration = 0.01;
+    config.duration = 0.01;
+    MetricsCollector metrics(0, 3000, config.output_dir);
+    metrics.Start();
+    Capture capture;
+    NotifySender sender(2, 64, NotifySender::Overflow::kDrop, true,
+                        CaptureSend(&capture), nullptr);
+    PipelineWriter writer(config, store, metrics, &sender);
+    std::string error;
+    ASSERT_TRUE(writer.Prepare(&error)) << error;
+    ASSERT_TRUE(writer.Start(&error)) << error;
+    sender.Drain();
+
+    bool saw_warmup = false;
+    bool saw_measured = false;
+    {
+        std::lock_guard<std::mutex> lock(capture.mutex);
+        ASSERT_FALSE(capture.batches.empty());
+        for (const auto &batch : capture.batches) {
+            const std::string &expected =
+                batch.warmup ? config.warmup_key_prefix : config.key_prefix;
+            for (const auto &key : batch.keys) {
+                EXPECT_EQ(key.rfind(expected, 0), 0u) << key;
+            }
+            saw_warmup = saw_warmup || batch.warmup;
+            saw_measured = saw_measured || !batch.warmup;
+        }
+    }
+    ASSERT_FALSE(store.data.empty());
+    for (const auto &entry : store.data) {
+        EXPECT_TRUE(entry.first.rfind(config.key_prefix, 0) == 0 ||
+                    entry.first.rfind(config.warmup_key_prefix, 0) == 0)
+            << entry.first;
+    }
+    EXPECT_TRUE(saw_warmup);
+    EXPECT_TRUE(saw_measured);
+    metrics.Stop();
+}
+
 TEST(PipelineWriterTest, KeyWrapDeletesBeforePut) {
     FakeStore store;
     store.fail_existing_put = true;
