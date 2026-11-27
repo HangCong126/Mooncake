@@ -2,12 +2,16 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本与日期 | 1.0，2026-11-25 |
-| 分支与基线 | `sy-supercache-snapshot-1113@c577344da08aee9ac2c02aa83a6151b57df0b61c` |
-| 架构性质 | 当前代码实现的静态分析，不包含 XMFS 接入改造 |
+| 文档版本与日期 | V2（2.0），2026-11-27 |
+| 分支与基线 | `sy-supercache-snapshot-1113@b3212a9868f11bcf6507821b82caa1b997510be2` |
+| 架构性质 | 保留当前实现分析，增加 V2 目标架构；新增能力均待实现，不包含 XMFS 接入 |
 | 配套文档 | [需求分析说明书](requirements-specification.md)、[功能设计说明书](functional-design.md) |
 
 ## 1 架构概述
+
+**阅读约定：**未标记 V2 的原有分析描述当前代码；标记“V2 新增设计／待实现”的小节和图
+描述目标能力。源码引用保留 V1 的 `c577344d`，`b3212a98` 的新增内容是原说明书。
+当前代码没有集群唯一主 CVM，也没有下面的独立三类心跳、rank 共享快照及 Store 健康决策闭环。
 
 当前系统采用“各进程持有控制组件、etcd 保存共享控制状态、多个 SubMaster 分担元数据、
 客户端直接访问数据节点”的结构。CVM 并非额外部署的一台中心化元数据服务器，
@@ -17,45 +21,34 @@ Supervisor 选择节点当前运行方式。处于 serving 阶段时，`WrappedM
 承担所属分区的元数据服务；处于 Standby 阶段时，控制器维护指定来源的回放。
 开启环互备后，一个 serving SubMaster 还可通过独立运行时跟随其他 rank 的来源流。
 
-![架构图 1 CVM 与 SubMaster 组件及控制数据通道](assets/architecture-1.svg)
+![架构图 1 V2 目标组件及独立控制数据通道（待实现）](assets/architecture-1.svg)
 
 <details>
 <summary>展开组件图 Mermaid 图源</summary>
 
 ```mermaid
 flowchart TB
-    CLIENT[客户端 SDK] --> ROUTER[PartitionRouter 与 RPC 连接池]
-    ROUTER --> A[SubMaster A 的对象元数据服务]
-    ROUTER --> B[SubMaster B 的对象元数据服务]
-    CLIENT --> STORE[Store 与 Segments：对象字节]
     subgraph PA[Master A 进程]
-        SA[Supervisor] --> CA[CvmController]
-        SA --> A
-        A --> AA[allocator 与 VSegmentService]
-        A --> WA[OrderedOpLogWriter]
-        SA --> HA[StandbyController 或环互备运行时]
+        CA[CVM A：leader] -->|已提交任务| A[SubMaster A：服务自己的 rank]
     end
     subgraph PB[Master B 进程]
-        SB[Supervisor] --> CB[CvmController]
-        SB --> B
-        B --> WB[OrderedOpLogWriter]
-        SB --> HB[StandbyController 或环互备运行时]
+        CB[CVM B：follower] --> B[SubMaster B：服务与 rank 备份]
     end
-    CA <--> ETCD[etcd：成员、归属、资源视图、迁移意图、OpLog]
-    CB <--> ETCD
-    ROUTER --> ETCD
-    WA --> ETCD
-    WB --> ETCD
-    ETCD --> HA
-    ETCD --> HB
-    A <-->|InterMaster RPC 元数据交接与定向调用| B
-    STORE -->|挂载、存活与资源上报| A
-    STORE -->|挂载、存活与资源上报| B
+    CA <-->|CVM lease、任期与决策| E[etcd：控制记录与来源日志]
+    CB <-->|独立 CVM lease 与 watch| E
+    A <-->|独立服务 lease 与 oplog| E
+    B <-->|独立服务 lease 与 rank 回放| E
+    STORE[Store：PSegments 与对象字节] -->|独立 Store lease 与物理 UB 计数| E
+    A -->|已提交状态快照| SNAP[共享持久化快照存储]
+    SNAP -->|快照与日志恢复| B
+    E -->|路由与健康 watch| SDK[客户端：本地路由与健康缓存]
+    SDK -->|元数据请求| A
+    SDK -->|健康副本读写| STORE
 ```
 
 </details>
 
-图中的双角色运行时是可选能力；默认关闭环互备时，不能把每个 serving SubMaster 都视为其他节点的热备。
+图是 V2 目标；当前双角色运行时仍是可选能力，默认关闭环互备时，不能把每个 serving SubMaster 都视为热备。
 对象数据传输不经过 CVM 控制记录，元数据恢复也不能替代已失效 Store 上对象字节的副本恢复。
 
 ## 2 部署入口与模块职责
@@ -86,6 +79,21 @@ producer view 保护和恢复条件直接套用到本分支。
 | `OrderedOpLogWriter` | 预留、入队、成批、连续提交、durable waiter/callback | 把 PutEnd 成功自动变成持久化成功 |
 | `HotStandbyService` | 按来源读取/回放、追平、导出恢复上下文 | 为 CVM 分区流自动提供完整快照与裁剪 |
 | `VSegmentService` | 分区布局、quota 内分配和 epoch 检查 | 从缺失的历史自动推断全部活跃 extents |
+
+### 2.3 V2 职责划分（新增设计／待实现）
+
+| 角色/组件 | V2 职责与边界 |
+| --- | --- |
+| CVM leader | 唯一决定初始化、归属、备份、迁移、接管和健康变化；不承担普通对象 RPC |
+| CVM follower | 独立保活、观察控制状态、参与下一轮选举；管理变更重定向主 CVM，不自行 CAS 争抢 rank |
+| SubMaster 服务运行时 | 独立服务 lease；执行当前任务，验证 owner 代次和就绪门；一个进程可有多个 serving/backup rank |
+| rank 备份运行时 | 每 rank 隔离物化状态和恢复游标；同一来源可共享读取，不能共享 rank 的就绪或删除状态 |
+| 快照与恢复协调器 | 维护已提交镜像、快照发布、来源目录、恢复 pin 和裁剪边界；复用现有 snapshot 框架 |
+| Store 心跳上报器 | 独立向 etcd 上报 lease 与物理 UB 健康事实，不决定集群 VSegment 状态 |
+| 健康视图消费者 | SubMaster/SDK 通过 watch 建本地缓存、依赖索引和描述符失效门；不逐请求访问 etcd |
+
+`SlotOwnerHeartbeat` 是本机归属/就绪的 reconcile 循环，继续保留，不能用它代替 SubMaster 的服务保活。
+Master 挂载关系在 V2 绑定 SubMaster 服务身份；不能继续用 CVM lease 表示数据面仍可服务。
 
 ## 3 分区与路由模型
 
@@ -162,6 +170,21 @@ flowchart TD
 allocator 还可能使用自己的状态代次；其语义按 VSegment/PSegment 实现处理。
 控制视图 revision 推进，只说明路由观察版本改变，不证明对象数据或日志已经持久化。
 
+### 3.5 V2 身份与 fencing（新增设计／待实现）
+
+| 维度 | 推进条件与用途 |
+| --- | --- |
+| `leader_term` | 每次成功获得 CVM leadership 原子递增，持久保存；控制写比较有效 leader 记录、租约身份和任期 |
+| 角色 `incarnation` | 每次注册新进程生成，CVM/SubMaster/Store 各自持有；拒绝旧进程覆盖新注册 |
+| rank `owner_epoch` | owner 或 owner incarnation 改变时推进；服务准入、rank 日志归属和安装使用；备份替换不推进 |
+| 归属 CAS `epoch` | 归属记录任意修改均可推进，包括备份变化；用于并发更新，不替代 `owner_epoch` |
+| source producer token | 每 SubMaster 来源流的合法 producer incarnation 与服务 lease；约束该来源的日志与 prefix 发布 |
+| `health_epoch` | 主 CVM 每次发布有效健康变化时推进；缓存拒绝旧事件，故障恢复也生成新版本 |
+
+来源流仍跨 rank。producer token 防同一来源的旧进程继续写；rank owner token 防已迁出的 rank 操作
+混入仍合法服务其他 rank 的来源流。按触及的 rank 验证日志归属与封存边界，不能因同一批次其他 rank
+合法就放过旧 owner 条目，也不能用 `view_version=0` 作为该验证的证明。详见功能设计 F17。
+
 ## 4 成员与角色控制
 
 ### 4.1 初始化与分配
@@ -186,28 +209,38 @@ bootstrap 使用按键创建保护并发；缺失 rank 有修补路径。若无�
 
 ### 4.2 进程服务生命周期
 
-![架构图 3 进程服务阶段转换](assets/architecture-3.svg)
+![架构图 3 V2 独立 CVM 与 rank 生命周期（待实现）](assets/architecture-3.svg)
 
 <details>
 <summary>展开服务阶段图 Mermaid 图源</summary>
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Registered
-    Registered --> Standby
-    Standby --> Restoring: 控制器决定 Primary
-    Restoring --> Listening: 适用的恢复路径成功
-    Restoring --> Failed: 恢复失败
-    Listening --> Serving: 激活服务并启动分区运行时
-    Serving --> Stopping: 降级、退出或 Writer 终止
-    Stopping --> Standby: 仍保留成员控制职责
-    Stopping --> [*]: 进程退出
-    Failed --> [*]
+    state CVM {
+        [*] --> Candidate
+        Candidate --> Leader: 租约与事务赢得新任期
+        Candidate --> Follower: 已有有效主
+        Follower --> Candidate: 主 lease 过期
+        Leader --> Follower: 失去控制租约
+    }
+    state Rank {
+        [*] --> Unassigned
+        Unassigned --> BackupSyncing: 主 CVM 指派备份
+        BackupSyncing --> BackupReady: 基线与日志连续
+        BackupReady --> Restoring: 主 CVM 提交接管任务
+        Unassigned --> Restoring: 初始化或共享快照恢复
+        Restoring --> Serving: 恢复与持久化检查点通过
+        Restoring --> RecoveryBlocked: 材料不完整
+        RecoveryBlocked --> Restoring: 补齐材料后重试
+        Serving --> Fenced: 服务 lease 或 owner 失效
+        Fenced --> Restoring: 新代任务重新授权恢复
+    }
 ```
 
 </details>
 
-图中的 Listening/Serving 表示进程阶段，并不意味着全部所属 slot 已 Ready。
+上图表示 V2 两套独立生命周期：CVM 换主不自动改变本机 SubMaster 角色；rank 的恢复失败
+不应拖停本机其他已就绪 rank。当前实现中的 Listening/Serving 是进程阶段，并不意味着全部 slot 已 Ready。
 服务可能已监听、但部分 slot 尚待导入，客户端会收到 `SLOT_MIGRATING`。
 
 有上游时，Supervisor 通过 `PromoteStandbyAndExport` 进行最后追平并恢复上下文；
@@ -230,6 +263,18 @@ stateDiagram-v2
 上述数值是调度或默认配置，不是端到端故障切换 SLA。
 成员 keepalive 返回错误、缓存无法刷新、角色改变、RPC 停止和旧 Writer 停止之间仍需建立完整隔离证明；
 固定版本代码没有把所有环节收敛成可直接声明的租约失效后严格停写协议。
+
+### 4.4 V2 选主与无主行为（新增设计／待实现）
+
+启动时先注册 CVM 并参与选举，再启动独立 SubMaster 服务注册和恢复。候选排序沿用
+`create_revision/master_id`，只决定优先尝试顺序；真正赢家由 etcd 事务确定。
+事务比较 leader 不存在及旧持久任期，将新 leader 记录绑定有效 CVM lease 并推进任期；失败者观察主。
+同一轮只有一个成功者，排序优先者不可达时其他候选仍能获得 leadership。
+
+所有修改归属、任务和健康的事务都验证 leader 身份与 term；leader 续租失效后立即撤销本地控制准入。
+SubMaster 的服务准入与日志 producer 使用其自身 lease/owner token，不随正常 CVM 换主重启。
+无主时暂停新初始化、迁移、接管及故障决策；已提交故障门继续生效。
+主 CVM 执行耗时迁移、快照时不占用任何保活线程。
 
 ## 5 分区服务与资源架构
 
@@ -265,6 +310,21 @@ VSegment quota planner 从资源事实规划分区配额。数字 partition 复�
 
 不存在 quota 时可维持普通 KV 路径；已经有物理 quota 但缺恢复状态时，
 正常导入路径会返回 `PERSISTENT_FAIL`，避免把仍有对象的 extents 当空闲空间重新分配。[A8]
+
+### 5.4 V2 Store 与 VSegment 健康（新增设计／待实现）
+
+Store 的 lease 心跳包含 `store_id/incarnation/heartbeat_seq` 与物理 UB 的有效总数/故障数及清单版本。
+正常运行时只有主 CVM可发布故障决策：lease 过期，或 `ub_stats_valid && total > 0 && failed == total`。
+部分 UB 故障交由传输层选路处理；非法、未知或 0/0 统计不当作全部故障，也不能当作健康恢复证据。
+
+通过持久化 PSegment 注册建立 `Store incarnation -> PSegment -> VSegment` 反向依赖。
+条带化 VSegment 任一成员 PSegment 故障即标整个 VSegment 不可用，不能只排除坏条带继续分配。
+主 CVM 发布带健康版本的根故障及受影响关系；依赖展开期间消费者按根故障本地门控，不能等全量
+VSegment 扇出完成才停止写。恢复时主 CVM验证全部成员依赖，避免一个 Store 恢复误清另一个故障。
+
+SubMaster 在分配和完成写入前检查健康；SDK watch 健康视图、使缓存描述符失效，Get 优先选择
+健康副本，无可用副本立即返回不可用。已在途 I/O 仍按传输完成/超时处理，不宣称事件发布瞬间
+撤销所有已发出的 DMA。Store 恢复经过 RECOVERING 和注册/布局校验；故障标记不直接回收 extent。
 
 ## 6 元数据同步与持久化架构
 
@@ -306,6 +366,38 @@ Writer 接收记录并异步组批。`OpLogBatchStorage` 通过 KV 事务同时�
 源集合变化会触发重新绑定；来源流含多个 rank 时，所跟随的流范围可能大于最终负责的 rank。
 分区流路径当前没有现成 batch snapshot/compaction，会从来源起点重放。[A11]
 
+### 6.4 V2 rank 备份与恢复目录（新增设计／待实现）
+
+每 rank 默认一个备份。主 CVM基于存活 SubMaster 的稳定 id 构建成员哈希环，从 owner 顺时针
+选择不同成员，优先不同 host_id；没有跨主机候选时允许同主机并标记降级，没有其他成员时标记无备份。
+S/G、key 路由和既有 rank owner 不因备份选择改变。配对写入控制记录，follow 运行时按记录执行。
+
+每 rank 保留独立物化空间和每来源的扫描游标；游标经过所有记录，按固定 S/G 过滤对象，
+按 partition 过滤 VSegment，保留被引用的共享 Segment 状态。跨来源删除/覆盖严格按 rank 的
+来源区间和切换边界排列，不能比较不同来源的 seq 大小来猜时间顺序。
+
+恢复目录记录 `rank/owner_epoch/catalog_revision`、可信基线、依序的
+`source_id/producer_incarnation/start_cursor/end_cursor` 和当前区间。
+同名 SubMaster 重启保留物理来源布局，目录用 producer incarnation 区分生产者区间。
+新 owner 服务前必须将接收的存量固化成可独立恢复的共享基线，或保留完整前代来源链并 pin 住日志。
+V2 选择在 Ready 前发布接管检查点：这样接管者随即再次故障也不依赖上一个进程的内存导出。
+
+### 6.5 V2 快照与共同裁剪（新增设计／待实现）
+
+SubMaster 为所管理的 rank 定期构建快照，复用 `BatchOpLogSnapshotCapture`、writer、manifest
+和对象存储；输入是按来源连续回放的 durable 镜像，不直接采样领先 prefix 的在线 kvmeta。
+rank 快照保存对象、必要 Segment、VSegment 布局/allocator 状态以及恢复目录位置向量。
+各来源序号独立，不能把最大 seq 当作整体快照位置。
+
+共享存储写 chunks/manifest 并校验完成后，用维护 lease、owner_epoch 与目录 revision CAS
+发布快照指针；普通快照不因 CVM 换主重做，仍须验证有效 owner 与当前源区间。
+现有单流 manifest 不能无扩展地冒充多来源 rank 快照；新增 rank 目录封装并复用底层 artifact 格式。
+旧的最新/回退指针在新快照未完成时继续有效。
+
+裁剪按 source 独立计算全部依赖者的共同安全位置：每个涉及 rank 都有能接到保留日志的可信快照，
+且备份重建/恢复任务 pin、回退快照和未完成迁移不再依赖待删除范围，才推进 compaction floor。
+快照发布成功、快照保留清理、oplog 裁剪是三个不同动作。
+
 ## 7 迁移和故障恢复架构
 
 ### 7.1 健康迁移
@@ -343,6 +435,47 @@ VSegment 状态安装和必要提交也参与 Ready 门控。
 客户端成功写入必不丢失、任何失效 owner 必定立即停写、任意节点必能完整接管所有历史。
 源码对 CVM producer fencing 的生产就绪限制有直接注释，应作为当前部署评审边界。[A1]
 
+### 7.4 V2 接管与健康迁移闭环（新增设计／待实现）
+
+主 CVM先确认旧 SubMaster 服务 lease 失效或提交健康迁移的源写屏障，封存旧 owner 的日志边界，
+持久化接管目标、恢复目录版本和任务。优先校验备份基线及剩余日志；不成立时从共享快照加载，
+按来源链补齐日志。两条路径都在私有 staging 空间校验后安装，避免部分恢复覆盖正在服务的其他 rank。
+
+恢复失败保持该 rank 不可服务，禁止沿用当前部分路径的“冷重建后 Ready”。目标完成对象与
+allocator 安装、最新健康门和接管检查点发布，提交带任务/owner/任期证据的 ACK 后，主 CVM
+提交 Ready。源清理仍需要对应安装 ACK；只有内存导入成功不能清理最后一份可恢复历史。
+新主 CVM保留 task_id，按已持久化阶段重新授权，旧任期 ACK 先拒绝，再由新任期执行者重发。
+
+![架构图 4 V2 rank 备份、快照及接管（待实现）](assets/architecture-4.svg)
+
+<details>
+<summary>展开 V2 恢复架构 Mermaid 图源</summary>
+
+```mermaid
+flowchart TB
+    LIVE[owner 在线 kvmeta] -->|异步记录| LOG[每 SubMaster 来源 oplog]
+    LOG -->|连续 durable prefix| IMAGE[按 rank 过滤的已提交镜像]
+    IMAGE --> BACKUP[备 SubMaster 的 rank 状态]
+    IMAGE -->|周期 capture| SNAP[共享快照与校验 manifest]
+    CATALOG[rank 来源链与位置向量] --> CHECK{备份和保留日志可补齐}
+    BACKUP --> CHECK
+    LOG --> CHECK
+    CHECK -->|可以| STAGE[私有 staging 连续恢复]
+    CHECK -->|不可以| LOAD[加载可信共享快照]
+    SNAP --> LOAD
+    LOAD --> STAGE
+    CATALOG --> STAGE
+    STAGE --> VALID{对象、allocator、健康门完整}
+    VALID -->|否| BLOCK[保持 rank 不可服务]
+    VALID -->|是| CP[发布接管检查点]
+    CP --> READY[主 CVM 提交 Ready]
+```
+
+</details>
+
+元数据完整的范围止于封存的 durable 边界。未入日志或未 durable 的成功 PutEnd 属于原有异步
+RPO 窗口；snapshot 不能补回从未持久化的变化。恢复失败与对象不存在必须分别返回。
+
 ## 8 配置与运维视图
 
 | 配置/参数 | 固定版本默认或语义 |
@@ -362,6 +495,21 @@ VSegment 状态安装和必要提交也参与 Ready 门控。
 本机 ready/expected、Standby 覆盖与同步状态、Writer prefix/终止状态、资源挂载和恢复错误。
 HTTP `/health` 仅返回当前接口存活；`/ring_slots` 是更接近共享控制状态的读取入口，
 但各个范围读取也不是一份全局原子快照。
+
+### 8.1 V2 配置、观测与升级（新增设计／待实现）
+
+独立配置三类 lease TTL/上报周期，保活周期须小于对应 TTL，复用现有合理值作为初始建议，
+不把 TTL 写成切换 SLA。V2 默认每 rank 一备，快照沿用现有周期配置，但共享存储必须对接管者
+可访问；仅故障主机可读的 local-file 目录不符合该配置要求。
+
+管理视图增加 CVM leader/term、三类 lease、rank owner/backup 状态、每来源 durable/scanned
+位置、快照年龄、恢复 pin、缺口原因和 Store/PSegment/VSegment 健康版本。SDK/SubMaster
+在 watch 中断或 compact 后先按 revision 重建快照再续 watch，缓存未知时拒绝受影响的新请求。
+
+升级不能让 V1 自主抢 rank 与 V2 主决策并存：先补持久化基线/历史目录与协议能力，再停旧的控制
+写入者，撤销旧控制权限后启用 V2；旧版无 term 的修改请求拒绝。已有数据缺乏可信恢复基线时
+不能自动宣布升级完成，也不能把历史配对记录直接标为 BackupReady。
+本次只更新说明书，以上配置键、接口和发布门均待代码实现与验收。
 
 ## 9 源码定位
 
@@ -388,3 +536,8 @@ HTTP `/health` 仅返回当前接口存活；`/ring_slots` 是更接近共享控
 5. `src/ha/oplog/*`、`src/hot_standby_service.cpp`：后台提交与跟随恢复。
 
 上述简写路径位于 `mooncake-store/` 下。功能级入口与异常分支见配套功能设计说明书。
+
+V2 复用依据还包括现有 `src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp` 的
+租约/条件更新组织，以及 `include/ha/snapshot/batch_oplog/capture.h`、
+`include/ha/snapshot/batch_oplog/metadata.h` 和对象存储后端。前者当前不等于 CVM 已唯一选主，
+后者当前不等于 partitioned streams 已支持快照。接口细节与状态定义见功能设计 F16–F19。
