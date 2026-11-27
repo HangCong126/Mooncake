@@ -90,7 +90,11 @@ static uint64_t TransferTraceMinBytes() {
         }
         return static_cast<uint64_t>(parsed);
     }();
-    return value;
+    return mooncake::logging::ShouldSampleHiFreqLog(
+               mooncake::logging::CurrentTraceId()) &&
+                   mooncake::logging::ShouldLog(google::INFO)
+               ? value
+               : 0;
 }
 
 static int64_t ElapsedUs(std::chrono::steady_clock::time_point begin,
@@ -549,7 +553,8 @@ FilereadWorkerPool::FilereadWorkerPool(std::shared_ptr<StorageBackend>& backend)
     : shutdown_(false) {
     static const auto config = FilereadWorkerPoolConfig::FromEnvironment();
     const int num_workers = config.worker_count;
-    VLOG(1) << "Creating FilereadWorkerPool with " << num_workers << " workers";
+    MC_VLOG(1) << "Creating FilereadWorkerPool with " << num_workers
+               << " workers";
 
     // Start worker threads
     workers_.reserve(num_workers);
@@ -574,7 +579,7 @@ FilereadWorkerPool::~FilereadWorkerPool() {
         }
     }
 
-    VLOG(1) << "FilereadWorkerPool destroyed";
+    MC_VLOG(1) << "FilereadWorkerPool destroyed";
 }
 
 void FilereadWorkerPool::submitTask(FilereadTask task) {
@@ -592,7 +597,7 @@ void FilereadWorkerPool::submitTask(FilereadTask task) {
 }
 
 void FilereadWorkerPool::workerThread() {
-    VLOG(2) << "FilereadWorkerPool worker thread started";
+    MC_VLOG(2) << "FilereadWorkerPool worker thread started";
 
     while (true) {
         FilereadTask task("", 0, {}, nullptr);
@@ -627,8 +632,8 @@ void FilereadWorkerPool::workerThread() {
                 auto load_result = backend_->LoadObject(
                     task.file_path, task.slices, task.object_size);
                 if (load_result) {
-                    VLOG(2) << "Fileread task completed successfully with "
-                            << task.file_path;
+                    MC_VLOG(2) << "Fileread task completed successfully with "
+                               << task.file_path;
                     task.state->set_completed(ErrorCode::OK);
                 } else {
                     LOG(ERROR)
@@ -643,7 +648,7 @@ void FilereadWorkerPool::workerThread() {
         }
     }
 
-    VLOG(2) << "FilereadWorkerPool worker thread exiting";
+    MC_VLOG(2) << "FilereadWorkerPool worker thread exiting";
 }
 
 // ============================================================================
@@ -661,7 +666,7 @@ NofWorkerPool::NofWorkerPool(std::shared_ptr<NVMeoFInitiator> initiator,
       queue_mutex_(std::make_unique<std::mutex[]>(worker_count_)),
       queue_cv_(std::make_unique<std::condition_variable[]>(worker_count_)),
       shutdown_(false) {
-    VLOG(1) << "Creating NofWorkerPool with " << worker_count_ << " workers";
+    MC_VLOG(1) << "Creating NofWorkerPool with " << worker_count_ << " workers";
 
     // Start worker threads
     workers_.reserve(worker_count_);
@@ -685,7 +690,7 @@ NofWorkerPool::~NofWorkerPool() {
         }
     }
 
-    VLOG(1) << "NofWorkerPool destroyed";
+    MC_VLOG(1) << "NofWorkerPool destroyed";
 }
 
 void NofWorkerPool::submitTask(NofTask task) {
@@ -853,7 +858,7 @@ static void IsolateNofLane(NVMeoFInitiator& initiator, NofSegmentHandle* lane,
 
 void NofWorkerPool::workerThread(int work_idx) {
     bindToSocket(numa_socket_id_);
-    VLOG(2) << "NofWorkerPool worker thread started";
+    MC_VLOG(2) << "NofWorkerPool worker thread started";
 
     // No longer a stack-variable address: the worker and the task share
     // ownership.
@@ -1260,7 +1265,7 @@ void NofWorkerPool::workerThread(int work_idx) {
     // seg_to_qos will automatically clean up NofQos objects using
     // unique_ptr
 
-    VLOG(2) << "NofWorkerPool worker thread exiting";
+    MC_VLOG(2) << "NofWorkerPool worker thread exiting";
 }
 
 // ============================================================================
@@ -1303,8 +1308,8 @@ static bool IsInlineHostMemcpyEnabled() {
 
 MemcpyWorkerPool::MemcpyWorkerPool() : shutdown_(false) {
     const int worker_count = GetMemcpyWorkerCount();
-    VLOG(1) << "Creating MemcpyWorkerPool with " << worker_count
-            << " workers; tune with MC_STORE_MEMCPY_WORKERS";
+    MC_VLOG(1) << "Creating MemcpyWorkerPool with " << worker_count
+               << " workers; tune with MC_STORE_MEMCPY_WORKERS";
 
     // Start worker threads
     workers_.reserve(worker_count);
@@ -1328,7 +1333,7 @@ MemcpyWorkerPool::~MemcpyWorkerPool() {
         }
     }
 
-    VLOG(1) << "MemcpyWorkerPool destroyed";
+    MC_VLOG(1) << "MemcpyWorkerPool destroyed";
 }
 
 void MemcpyWorkerPool::submitTask(MemcpyTask task) {
@@ -1349,7 +1354,7 @@ void MemcpyWorkerPool::submitTask(MemcpyTask task) {
 }
 
 void MemcpyWorkerPool::workerThread() {
-    VLOG(2) << "MemcpyWorkerPool worker thread started";
+    MC_VLOG(2) << "MemcpyWorkerPool worker thread started";
 
     while (true) {
         MemcpyTask task({}, nullptr);
@@ -1487,9 +1492,9 @@ void MemcpyWorkerPool::workerThread() {
                     breakdown_log ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
 
-                VLOG(2) << "Memcpy task completed with "
-                        << task.operations.size() << " operations"
-                        << (ok ? "" : " (with GPU copy failure)");
+                MC_VLOG(2) << "Memcpy task completed with "
+                           << task.operations.size() << " operations"
+                           << (ok ? "" : " (with GPU copy failure)");
                 task.state->set_completed(ok ? ErrorCode::OK
                                              : ErrorCode::TRANSFER_FAIL);
                 if (breakdown_log) {
@@ -1527,7 +1532,7 @@ void MemcpyWorkerPool::workerThread() {
         }
     }
 
-    VLOG(2) << "MemcpyWorkerPool worker thread exiting";
+    MC_VLOG(2) << "MemcpyWorkerPool worker thread exiting";
 }
 
 // ============================================================================
@@ -1535,12 +1540,31 @@ void MemcpyWorkerPool::workerThread() {
 // ============================================================================
 
 TransferEngineOperationState::~TransferEngineOperationState() {
+    const auto free_start = trace_ ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
 #ifdef USE_TENT
     if (tent_engine_)
         tent_engine_->freeBatch(batch_id_);
     else
 #endif
         engine_.freeBatchID(batch_id_);
+    if (trace_) {
+        const auto free_end = std::chrono::steady_clock::now();
+        MC_LOG(INFO)
+            << "transfer_release_trace trace_id=" << trace_->trace_id
+            << " batch=0x" << std::hex << batch_id_ << std::dec
+            << " engine=" << (trace_->is_tent ? "tent" : "classic")
+            << " free_batch_us=" << ElapsedUs(free_start, free_end)
+            << " completion_trace_log_us="
+            << (trace_->observed_done == std::chrono::steady_clock::time_point{}
+                    ? -1
+                    : ElapsedUs(trace_->observed_done, trace_->trace_log_end))
+            << " observed_to_release_us="
+            << (trace_->observed_done == std::chrono::steady_clock::time_point{}
+                    ? -1
+                    : ElapsedUs(trace_->observed_done, free_start))
+            << " status_observed=" << result_.has_value();
+    }
 }
 
 bool TransferEngineOperationState::is_completed() {
@@ -1551,6 +1575,27 @@ bool TransferEngineOperationState::is_completed() {
 
     check_task_status();
     return result_.has_value();
+}
+
+void TransferEngineOperationState::log_wait_return() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!trace_ ||
+        trace_->observed_done == std::chrono::steady_clock::time_point{})
+        return;
+    ScopedReadTransferTrace::record(trace_->submit_start,
+                                    trace_->observed_done);
+    const auto now = std::chrono::steady_clock::now();
+    MC_LOG(INFO) << "transfer_wait_return_trace trace_id=" << trace_->trace_id
+                 << " batch=0x" << std::hex << batch_id_ << std::dec
+                 << " engine=" << (trace_->is_tent ? "tent" : "classic")
+                 << " return_ns="
+                 << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        now.time_since_epoch())
+                        .count()
+                 << " observed_to_return_us="
+                 << ElapsedUs(trace_->observed_done, now)
+                 << " completion_trace_log_us="
+                 << ElapsedUs(trace_->observed_done, trace_->trace_log_end);
 }
 
 void TransferEngineOperationState::check_task_status() {
@@ -1610,8 +1655,9 @@ void TransferEngineOperationState::check_task_status() {
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
 #ifndef USE_ASCEND_DIRECT
-                VLOG(1) << "Transfer failed for batch " << batch_id_ << " task "
-                        << i << " with status " << static_cast<int>(status.s);
+                MC_VLOG(1) << "Transfer failed for batch " << batch_id_
+                           << " task " << i << " with status "
+                           << static_cast<int>(status.s);
 #endif
                 failed_task_ids.push_back(i);
                 break;
@@ -1655,21 +1701,26 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
         return;  // Don't crash, just return early
     }
 
-    VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
-            << static_cast<int>(error_code);
+    MC_VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
+               << static_cast<int>(error_code);
     result_.emplace(error_code);
-    if (trace_) log_trace(error_code);
+    if (trace_) {
+        trace_->observed_done = std::chrono::steady_clock::now();
+        log_trace(error_code);
+        trace_->trace_log_end = std::chrono::steady_clock::now();
+    }
 }
 
 void TransferEngineOperationState::log_trace(ErrorCode error_code) const {
-    const auto done = std::chrono::steady_clock::now();
+    const auto done = trace_->observed_done;
     const auto wait_start =
         trace_->wait_start == std::chrono::steady_clock::time_point{}
             ? trace_->submit_end
             : trace_->wait_start;
-    const int64_t submit_us = trace_->open_segment_us + trace_->alloc_batch_us +
-                              trace_->build_requests_us +
-                              trace_->engine_submit_us;
+    const int64_t submit_us =
+        trace_->open_segment_us + trace_->alloc_batch_us +
+        trace_->build_requests_us + trace_->engine_submit_us +
+        trace_->prepare_requests_us + trace_->state_create_us;
     const int64_t wait_us = ElapsedUs(wait_start, done);
     const int64_t total_us = submit_us + ElapsedUs(trace_->submit_end, done);
     const double mbps = total_us > 0 ? static_cast<double>(trace_->bytes) /
@@ -1685,6 +1736,24 @@ void TransferEngineOperationState::log_trace(ErrorCode error_code) const {
                  << " alloc_batch_us=" << trace_->alloc_batch_us
                  << " build_requests_us=" << trace_->build_requests_us
                  << " engine_submit_us=" << trace_->engine_submit_us
+                 << " prepare_requests_us=" << trace_->prepare_requests_us
+                 << " state_create_us=" << trace_->state_create_us
+                 << " submit_start_ns="
+                 << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        trace_->submit_start.time_since_epoch())
+                        .count()
+                 << " submit_end_ns="
+                 << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        trace_->submit_end.time_since_epoch())
+                        .count()
+                 << " observed_done_ns="
+                 << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        done.time_since_epoch())
+                        .count()
+                 << " path_total_us=" << ElapsedUs(trace_->submit_start, done)
+                 << " submit_unattributed_us="
+                 << ElapsedUs(trace_->submit_start, trace_->submit_end) -
+                        submit_us
                  << " submit_us=" << submit_us << " wait_start_delay_us="
                  << ElapsedUs(trace_->submit_end, wait_start)
                  << " wait_us=" << wait_us << " polls=" << trace_->polls
@@ -1709,8 +1778,8 @@ void TransferEngineOperationState::wait_for_completion() {
 #ifdef USE_EVENT_DRIVEN_COMPLETION
     // TENT batches do not use the classic transport BatchDesc layout.
     if (!engine_.isUsingTent()) {
-        VLOG(1) << "Waiting for transfer engine completion for batch "
-                << batch_id_;
+        MC_VLOG(1) << "Waiting for transfer engine completion for batch "
+                   << batch_id_;
         // Wait directly on BatchDesc's condition variable.
         auto& batch_desc = Transport::toBatchDesc(batch_id_);
         bool completed;
@@ -1753,9 +1822,9 @@ void TransferEngineOperationState::wait_for_completion() {
             set_result_internal(error_code);
         }
         if (completed) {
-            VLOG(1) << "Transfer engine operation completed for batch "
-                    << batch_id_
-                    << " with result: " << static_cast<int>(error_code);
+            MC_VLOG(1) << "Transfer engine operation completed for batch "
+                       << batch_id_
+                       << " with result: " << static_cast<int>(error_code);
         } else {
             LOG(ERROR) << "Failed to complete transfers after "
                        << timeout_milliseconds << " milliseconds for batch "
@@ -1764,7 +1833,7 @@ void TransferEngineOperationState::wait_for_completion() {
         return;
     }
 #endif
-    VLOG(1) << "Starting transfer engine polling for batch " << batch_id_;
+    MC_VLOG(1) << "Starting transfer engine polling for batch " << batch_id_;
 
     const bool ub_transport = engine_.getTransport("ub") != nullptr;
     const auto sleep_time =
@@ -1795,9 +1864,9 @@ void TransferEngineOperationState::wait_for_completion() {
             }
             check_task_status();
             if (result_.has_value()) {
-                VLOG(1) << "Transfer engine operation completed for batch "
-                        << batch_id_ << " with result: "
-                        << static_cast<int>(result_.value());
+                MC_VLOG(1) << "Transfer engine operation completed for batch "
+                           << batch_id_ << " with result: "
+                           << static_cast<int>(result_.value());
                 break;
             }
         }
@@ -1828,7 +1897,14 @@ ErrorCode TransferFuture::wait() {
     if (!isReady()) {
         state_->wait_for_completion();
     }
-    return state_->get_result();
+    const auto result = state_->get_result();
+    if (TransferTraceMinBytes() > 0) {
+        if (auto* transfer =
+                dynamic_cast<TransferEngineOperationState*>(state_.get())) {
+            transfer->log_wait_return();
+        }
+    }
+    return result;
 }
 
 ErrorCode TransferFuture::get() { return wait(); }
@@ -1879,8 +1955,8 @@ TransferSubmitter::TransferSubmitter(
             std::make_unique<NofWorkerPool>(nof_initiator_, numa_socket_id);
     }
 
-    VLOG(1) << "TransferSubmitter initialized with memcpy_enabled="
-            << memcpy_enabled_;
+    MC_VLOG(1) << "TransferSubmitter initialized with memcpy_enabled="
+               << memcpy_enabled_;
 }
 
 std::optional<TransferFuture> TransferSubmitter::submit(
@@ -2713,15 +2789,19 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
     MemcpyTask task(std::move(operations), state, trace_id);
     memcpy_pool_->submitTask(std::move(task));
 
-    VLOG(1) << "Memcpy transfer submitted to worker pool with "
-            << operation_count << " operations";
+    MC_VLOG(1) << "Memcpy transfer submitted to worker pool with "
+               << operation_count << " operations";
 
     return TransferFuture(state);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     std::vector<TransferRequest>& requests, TransferIntent intent,
-    int64_t open_segment_us) {
+    int64_t open_segment_us, int64_t prepare_requests_us,
+    std::chrono::steady_clock::time_point path_start) {
+    const auto submit_start = TransferTraceMinBytes() > 0
+                                  ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
     const size_t batch_size = requests.size();
 
     BatchID batch_id = INVALID_BATCH_ID;
@@ -2739,6 +2819,11 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             trace->is_read = !requests.empty() &&
                              requests.front().opcode == TransferRequest::READ;
             trace->open_segment_us = open_segment_us;
+            trace->prepare_requests_us = prepare_requests_us;
+            trace->submit_start =
+                path_start == std::chrono::steady_clock::time_point{}
+                    ? submit_start
+                    : path_start;
         }
     }
     // Advances the phase clock; a no-op for batches that are not traced.
@@ -2820,6 +2905,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         engine_, batch_id, batch_size);
     if (trace) {
         trace->submit_end = std::chrono::steady_clock::now();
+        trace->state_create_us = ElapsedUs(phase_start, trace->submit_end);
         state->set_trace(std::move(trace));
     }
 
@@ -2885,7 +2971,12 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
         offset += slice.size;
         requests.emplace_back(request);
     }
-    return submitTransfer(requests, intent, open_segment_us);
+    const int64_t prepare_requests_us =
+        trace_open ? ElapsedUs(open_start, std::chrono::steady_clock::now()) -
+                         open_segment_us
+                   : 0;
+    return submitTransfer(requests, intent, open_segment_us,
+                          prepare_requests_us, open_start);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
@@ -3052,7 +3143,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     task.metric = nof_metric_;
     nof_pool_->submitTask(std::move(task));
 
-    VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_;
+    MC_VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_;
     return TransferFuture(state);
 }
 
@@ -3068,7 +3159,8 @@ std::optional<TransferFuture> TransferSubmitter::submitFileReadOperation(
     FilereadTask task(file_path, file_length, slices, state);
     fileread_pool_->submitTask(std::move(task));
 
-    VLOG(1) << "Fileread transfer submitted to worker pool with " << file_path;
+    MC_VLOG(1) << "Fileread transfer submitted to worker pool with "
+               << file_path;
 
     return TransferFuture(state);
 }

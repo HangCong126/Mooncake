@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -17,11 +18,14 @@
 #endif
 
 #include <glog/logging.h>
+#include "mooncake_logging.h"
 
 #include "tent/transport/ub/cold_resolve_scheduler.h"
 
 #include "tent/runtime/platform.h"
 #include "tent/transport/ub/endpoint.h"
+#include "tent/transport/ub/device_selection.h"
+#include "tent/transport/ub/task_trace.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -69,6 +73,18 @@ constexpr size_t kMinResolvedCandidates = 2;
 // pool creation repeatedly failing). 10ms keeps the retry cheap while staying
 // far below any user-visible timeout; the epoch bumps remain the fast path.
 constexpr uint64_t kTimedDeferNs = 10'000'000ULL;
+constexpr size_t kRouteMetadataPruneInterval = 64;
+
+bool sliceChipDiagnosticsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MC_UB_SLICE_CHIP_DIAG");
+        if (!value) return false;
+        const std::string token(value);
+        return token == "1" || token == "on" || token == "true" ||
+               token == "yes";
+    }();
+    return enabled;
+}
 
 // Idle-spin pause (yuanhao-1113, performance). Cheaper than a scheduler
 // handoff while a poller or the posting spinner is waiting for work.
@@ -87,8 +103,8 @@ inline void cpuRelax() {
 struct UbWorkers::Route {
     SegmentDescRef pin;
     BufferDesc* remote_buffer{nullptr};
-    // Decoded once per slice and reused by device ordering and the import.
-    UbBufferMetadata metadata;
+    // Shared only while the immutable segment snapshot is pinned.
+    std::shared_ptr<const UbBufferMetadata> metadata;
     // Remote device id -> its published EID, decoded once per slice so the
     // scope filter does not re-walk the metadata per candidate.
     std::unordered_map<Topology::NicID, std::string> remote_eids;
@@ -496,6 +512,8 @@ thread_local bool UbWorkers::fail_second_enqueue_for_test_ = false;
 
 Status UbWorkers::submitBatch(const std::vector<UbTask::Ptr>& tasks,
                               uint64_t device_mask) {
+    const bool trace_clocks = ubTaskTraceClocksEnabled();
+    const uint64_t submit_started_ns = trace_clocks ? steadyNowNs() : 0;
     const bool fail_second_enqueue =
         std::exchange(fail_second_enqueue_for_test_, false);
     if (!accepting_.load(std::memory_order_acquire)) {
@@ -539,6 +557,7 @@ Status UbWorkers::submitBatch(const std::vector<UbTask::Ptr>& tasks,
         }
     }
 
+    uint64_t queue_locked_ns = 0;
     bool stopped_during_submit = false;
     bool budget_exhausted = false;
     bool enqueue_failed = false;
@@ -547,6 +566,7 @@ Status UbWorkers::submitBatch(const std::vector<UbTask::Ptr>& tasks,
     std::array<size_t, PRIO_LOW + 1> inserted_counts{};
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
+        queue_locked_ns = trace_clocks ? steadyNowNs() : 0;
         if (!accepting_.load(std::memory_order_relaxed)) {
             stopped_during_submit = true;
         } else if (!businessQueueAdmits(
@@ -637,6 +657,17 @@ Status UbWorkers::submitBatch(const std::vector<UbTask::Ptr>& tasks,
             "UB business queue budget exhausted" LOC_MARK);
     }
     submit_accepted_.fetch_add(1, std::memory_order_relaxed);
+    if (trace_clocks) {
+        const uint64_t finished_ns = steadyNowNs();
+        for (const auto& task : tasks) {
+            if (!task || !task->traceEnabled()) continue;
+            for (const auto& slice : task->slices()) {
+                if (slice)
+                    slice->noteSubmitStages(submit_started_ns, queue_locked_ns,
+                                            finished_ns);
+            }
+        }
+    }
     if (need != 0) queue_cv_.notify_all();
     return Status::OK();
 }
@@ -918,18 +949,27 @@ void UbWorkers::pollingLoop(size_t poller_index) {
     // Idle-spin anchor for this poller (yuanhao-1113): the 20us sleep below is
     // the fallback only when neither a completion landed nor a post is recent.
     uint64_t last_progress_ns = 0;
+    std::vector<Completion> completions;
+    PollStats poll_stats;
+    poll_stats.enabled = mooncake::logging::HiFreqLogSampleRate() > 0 &&
+                         mooncake::logging::ShouldLog(google::INFO);
+    poll_stats.trace_clocks = ubTaskTraceClocksEnabled();
+    uint64_t idle_sleeps = 0;
+    uint64_t last_stats_ns = 0;
     while (polling_.load(std::memory_order_acquire)) {
         bool progressed = false;
         // Pass one: probe completion queues first, so a business flood cannot
         // delay probe completions (design §11.1).
         for (size_t index = poller_index; index < probe_slots_.size();
              index += poller_count) {
-            progressed = pollProbeSlot(index) || progressed;
+            progressed =
+                pollProbeSlot(index, completions, poll_stats) || progressed;
         }
         // Pass two: business queues by stride, exactly as before.
         for (size_t index = poller_index; index < business_slots_.size();
              index += poller_count) {
-            progressed = pollBusinessSlot(index) || progressed;
+            progressed =
+                pollBusinessSlot(index, completions, poll_stats) || progressed;
         }
         const uint64_t now = steadyNowNs();
         if (timeout_scans_enabled_.load(std::memory_order_acquire) &&
@@ -938,6 +978,25 @@ void UbWorkers::pollingLoop(size_t poller_index) {
             last_timeout_scan = now;
         }
         logBusinessSummary(now);
+        if (poll_stats.enabled && now - last_stats_ns >= 1'000'000'000ULL) {
+            if (last_stats_ns != 0) {
+                MC_LOG_SAMPLED(INFO)
+                    << "ub_poller_stats poller=" << poller_index
+                    << " business_jfcs=" << business_slots_.size()
+                    << " probe_jfcs=" << probe_slots_.size()
+                    << " poll_calls=" << poll_stats.calls
+                    << " empty_polls=" << poll_stats.empty
+                    << " completions=" << poll_stats.completions
+                    << " poll_us=" << poll_stats.elapsed_ns / 1000.0
+                    << " max_batch=" << poll_stats.max_batch
+                    << " idle_sleeps=" << idle_sleeps;
+            }
+            poll_stats.calls = poll_stats.empty = poll_stats.completions = 0;
+            poll_stats.elapsed_ns = 0;
+            poll_stats.max_batch = 0;
+            idle_sleeps = 0;
+            last_stats_ns = now;
+        }
         if (progressed) {
             last_progress_ns = now;
             continue;
@@ -951,6 +1010,7 @@ void UbWorkers::pollingLoop(size_t poller_index) {
             continue;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(20));
+        if (poll_stats.enabled) ++idle_sleeps;
     }
 }
 
@@ -1131,10 +1191,30 @@ void UbWorkers::logBusinessSummary(uint64_t now_ns) {
     }
 }
 
-bool UbWorkers::pollBusinessSlot(size_t slot_index) {
+uint64_t UbWorkers::notePoll(PollStats& stats, uint64_t started_ns,
+                             const std::vector<Completion>& completions) {
+    const uint64_t returned_ns =
+        stats.enabled || (!completions.empty() && stats.trace_clocks)
+            ? steadyNowNs()
+            : 0;
+    if (stats.enabled) {
+        ++stats.calls;
+        if (completions.empty()) ++stats.empty;
+        stats.completions += completions.size();
+        stats.max_batch = std::max(stats.max_batch, completions.size());
+        stats.elapsed_ns += returned_ns - started_ns;
+    }
+    return returned_ns;
+}
+
+bool UbWorkers::pollBusinessSlot(size_t slot_index,
+                                 std::vector<Completion>& completions,
+                                 PollStats& stats) {
     auto& slot = business_slots_[slot_index];
-    std::vector<Completion> completions;
+    completions.clear();
+    const uint64_t started_ns = stats.enabled ? steadyNowNs() : 0;
     auto status = slot.jfc->poll(64, completions);
+    const uint64_t cqe_seen_ns = notePoll(stats, started_ns, completions);
     if (!status.ok()) {
         if (slot.context) handleLocalDeviceFailure(slot.context);
         LOG_EVERY_N(WARNING, 1000)
@@ -1171,15 +1251,19 @@ bool UbWorkers::pollBusinessSlot(size_t slot_index) {
     const uint64_t jfc_index =
         slot.jfc ? static_cast<uint64_t>(slot.jfc->index()) : 0;
     for (const auto& completion : completions) {
-        dispatchCompletion(completion, local_nic, jfc_index);
+        dispatchCompletion(completion, local_nic, jfc_index, cqe_seen_ns);
     }
     return !completions.empty();
 }
 
-bool UbWorkers::pollProbeSlot(size_t slot_index) {
+bool UbWorkers::pollProbeSlot(size_t slot_index,
+                              std::vector<Completion>& completions,
+                              PollStats& stats) {
     auto& slot = probe_slots_[slot_index];
-    std::vector<Completion> completions;
+    completions.clear();
+    const uint64_t started_ns = stats.enabled ? steadyNowNs() : 0;
     auto status = adapter_->poll(slot.jfc, 64, completions);
+    const uint64_t cqe_seen_ns = notePoll(stats, started_ns, completions);
     if (!status.ok()) {
         // Probe JFC failures are treated exactly like business JFC failures
         // (design §11.1) and also disable the probe paths on that context.
@@ -1193,13 +1277,13 @@ bool UbWorkers::pollProbeSlot(size_t slot_index) {
     // deliberately does not participate in the business JFC recovery epoch.
     const int local_nic = slot.context ? slot.context->topologyId() : -1;
     for (const auto& completion : completions) {
-        dispatchCompletion(completion, local_nic);
+        dispatchCompletion(completion, local_nic, 0, cqe_seen_ns);
     }
     return !completions.empty();
 }
 
 bool UbWorkers::dispatchCompletion(const Completion& completion, int local_nic,
-                                   uint64_t jfc_index) {
+                                   uint64_t jfc_index, uint64_t cqe_seen_ns) {
     // Step 1: token 0 is reserved for a native marker / async event. W2 only
     // accounts for it: telling a marker from an AE needs the typed CR that
     // P0-B supplies, so the W4 classification hangs off this single call site
@@ -1256,8 +1340,20 @@ bool UbWorkers::dispatchCompletion(const Completion& completion, int local_nic,
     // Step 3: business registry. The handler reference brackets the settle
     // scope so the gate cannot dispose of the record while a poller still
     // touches reusable state (design §6.5).
-    auto record = findRecord(completion.token);
+    uint64_t locked_ns = 0;
+    const bool trace_clocks = ubTaskTraceClocksEnabled();
+    auto record =
+        findRecord(completion.token, trace_clocks ? &locked_ns : nullptr);
     if (record) {
+        if (trace_clocks && record->pending.task &&
+            record->pending.task->traceEnabled()) {
+            auto& slice = record->pending.slice;
+            slice->noteCqeSeen(cqe_seen_ns != 0 ? cqe_seen_ns : locked_ns);
+            slice->noteInflightLocked(locked_ns);
+            // The gate keeps the record registered until owners settle.
+            // Measure lookup completion, never move erase ahead of release.
+            slice->noteInflightLookup(steadyNowNs());
+        }
         // T-11 / G-04: the strict length check lives in makeWrFacts (it
         // flips a contradicting SUCCESS completion to kLengthMismatch); the
         // counter keeps the W3 D-15 observability seam so a broken provider
@@ -1401,8 +1497,17 @@ void UbWorkers::deferPending(const PendingSlice& pending, DeferReason reason,
 }
 
 Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
-    return segment_manager_->withCachedSegment(
+    // Metadata sub-phase checkpoints for traced tasks: segment descriptor
+    // resolved from cache -> buffer found -> metadata decoded -> remote
+    // devices ordered.
+    const bool traced = pending.task && pending.task->traceEnabled();
+    uint64_t segment_cache_ns = 0;
+    uint64_t find_buffer_ns = 0;
+    uint64_t decode_metadata_ns = 0;
+    uint64_t remote_order_ns = 0;
+    auto status = segment_manager_->withCachedSegment(
         pending.target_id, route.pin, [&](SegmentDesc* segment) -> Status {
+            if (traced) segment_cache_ns = steadyNowNs();
             if (!segment || segment->type != SegmentType::Memory) {
                 return Status::InvalidMetadataType(
                     "UB target is not a memory segment" LOC_MARK);
@@ -1410,6 +1515,7 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
             auto* buffer =
                 segment->findBuffer(pending.slice->spec().remote_address,
                                     pending.slice->spec().length);
+            if (traced) find_buffer_ns = steadyNowNs();
             if (!buffer) {
                 return Status::NeedsRefreshCache(
                     "UB target range is not registered" LOC_MARK);
@@ -1419,19 +1525,28 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                 return Status::NeedsRefreshCache(
                     "UB target buffer has no transport metadata" LOC_MARK);
             }
-            UbBufferMetadata metadata;
-            auto status = decodeBufferMetadata(attr->second, metadata);
-            if (!status.ok()) return status;
+            // The encoded metadata is immutable inside the pinned snapshot,
+            // so reuse the parsed form until the snapshot itself is dropped.
+            // The first slice per (snapshot, buffer) pays the JSON decode;
+            // every later slice takes a shared-lock hash lookup instead.
+            std::shared_ptr<const UbBufferMetadata> metadata =
+                cachedRouteMetadata(route.pin, *buffer);
+            if (!metadata) {
+                auto parsed = std::make_shared<UbBufferMetadata>();
+                auto status = decodeBufferMetadata(attr->second, *parsed);
+                if (traced) decode_metadata_ns = steadyNowNs();
+                if (!status.ok()) return status;
+                metadata = std::move(parsed);
+                storeRouteMetadata(route.pin, *buffer, metadata);
+            } else if (traced) {
+                decode_metadata_ns = steadyNowNs();
+            }
             route.remote_buffer = buffer;
             route.metadata = std::move(metadata);
             route.remote_eids.clear();
-            for (const auto& segment : route.metadata.segments) {
-                route.remote_eids.emplace(segment.topology_id, segment.eid);
+            for (const auto& remote : route.metadata->segments) {
+                route.remote_eids.emplace(remote.topology_id, remote.eid);
             }
-            // Remote metadata is decoded once in this function and reused by
-            // device ordering and by importRemote (yuanhao-1113).
-            route.remote_devices =
-                orderedRemoteDevices(*segment, *buffer, route.metadata);
             if (probe_topology_ != nullptr) {
                 route.adjacency =
                     probe_topology_->viewFor(segment->name, *segment);
@@ -1439,6 +1554,9 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                     probe_topology_->probePeerId(segment->name)
                         .value_or(LOCAL_SEGMENT_ID);
             }
+            route.remote_devices =
+                orderedRemoteDevices(*segment, *buffer, *route.metadata);
+            if (traced) remote_order_ns = steadyNowNs();
             if (route.remote_devices.empty() &&
                 !(route.adjacency.enforced &&
                   route.adjacency.peer_eid_unmatched)) {
@@ -1447,6 +1565,51 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
             }
             return Status::OK();
         });
+    if (traced && status.ok()) {
+        pending.slice->noteRouteStages(segment_cache_ns, find_buffer_ns,
+                                       decode_metadata_ns, remote_order_ns);
+    }
+    return status;
+}
+
+std::shared_ptr<const UbBufferMetadata> UbWorkers::cachedRouteMetadata(
+    const SegmentDescRef& pin, const BufferDesc& buffer) const {
+    std::shared_lock<std::shared_mutex> lock(route_metadata_mutex_);
+    auto it = route_metadata_cache_.find({pin.get(), &buffer});
+    if (it == route_metadata_cache_.end()) return nullptr;
+    // Weak-handle validation: serve the entry only while the snapshot it was
+    // decoded from is still the pinned object. A recycled segment address
+    // can never pass here because the weak handle resolves to the exact
+    // allocation, and that allocation is kept alive by the pin itself.
+    auto snapshot = it->second.snapshot.lock();
+    if (!snapshot || snapshot.get() != pin.get()) return nullptr;
+    return it->second.metadata;
+}
+
+void UbWorkers::storeRouteMetadata(
+    const SegmentDescRef& pin, const BufferDesc& buffer,
+    std::shared_ptr<const UbBufferMetadata> metadata) {
+    std::unique_lock<std::shared_mutex> lock(route_metadata_mutex_);
+    // Overwrite unconditionally: concurrent posters parsed the same
+    // immutable string, and this also refreshes an entry raced in after its
+    // snapshot died.
+    auto& entry = route_metadata_cache_[{pin.get(), &buffer}];
+    entry.snapshot = pin;
+    entry.metadata = std::move(metadata);
+    // Amortized prune of entries whose snapshot has expired. Entries are
+    // bounded (one per live buffer per snapshot), so a full sweep every
+    // kRouteMetadataPruneInterval inserts stays cheap.
+    if (++route_metadata_inserts_ >= kRouteMetadataPruneInterval) {
+        route_metadata_inserts_ = 0;
+        for (auto it = route_metadata_cache_.begin();
+             it != route_metadata_cache_.end();) {
+            if (it->second.snapshot.expired()) {
+                it = route_metadata_cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 std::string UbWorkers::localLocationOf(const PendingSlice& pending) const {
@@ -1959,7 +2122,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
         auto context = context_by_topology_id_.at(rail.local_id);
         EndpointResolveRequest request{context, pending.target_id,
                                        route.pin.get(), rail.remote_id,
-                                       route.metadata.generation};
+                                       route.metadata->generation};
         std::shared_ptr<UbEndpoint> candidate_endpoint;
         Status status;
         if (async_resolve) {
@@ -2352,9 +2515,9 @@ UbWorkers::ClaimDecision UbWorkers::claimPost(
 }
 
 WorkRequest UbWorkers::makeWorkRequest(const PendingSlice& pending,
-                                       uint64_t token,
+                                       const Route& route, uint64_t token,
                                        const LocalSegmentRef& local,
-                                       const ImportedSegmentRef& remote) {
+                                       const ImportedSegmentRef& remote) const {
     WorkRequest work;
     work.operation =
         pending.opcode == Request::READ ? Operation::READ : Operation::WRITE;
@@ -2365,7 +2528,49 @@ WorkRequest UbWorkers::makeWorkRequest(const PendingSlice& pending,
     work.token = token;
     work.local_segment = local.segment;
     work.remote_segment = remote.segment;
+    const auto remote_chip =
+        chipForRange(route.metadata->chip_regions,
+                     work.remote_address - route.metadata->base, work.length);
+    const auto binding = selectChipBinding(params_.electrical_network,
+                                           local.chip_id, remote_chip);
+    work.chip_affinity = params_.numa_affinity && local.context &&
+                         isBondingDevice(local.context->deviceInfo()) &&
+                         binding.valid();
+    if (work.chip_affinity) {
+        work.src_chip_id = binding.src;
+        work.dst_chip_id = binding.dst;
+    }
     return work;
+}
+
+void UbWorkers::logChipBinding(const PendingSlice& pending, const Route& route,
+                               size_t worker_index, const UbPostPath& path,
+                               const WorkRequest& work, const JettyPtr& jetty,
+                               size_t posted_count,
+                               const Status& status) const {
+    if (!pending.task->diagnosticsSampled() || !sliceChipDiagnosticsEnabled())
+        return;
+    mooncake::logging::ScopedTraceId context(pending.task->logTraceId());
+    MC_LOG(INFO)
+        << "urma_slice_chip_bindings engine=tent task=" << pending.task.get()
+        << " task_created_ns=" << pending.task->snapshot().created_ns
+        << " direction="
+        << (work.operation == Operation::READ ? "read" : "write")
+        << " worker=" << worker_index
+        << " local_device=" << path.local_topology_id
+        << " remote_nic=" << path.remote_device_id
+        << " jetty_id=" << (jetty ? jetty->id() : 0) << " token=" << work.token
+        << " slice=" << pending.slice->id()
+        << " offset=" << pending.slice->spec().request_offset
+        << " bytes=" << work.length
+        << " local_location=" << route.local_location
+        << " remote_location=" << route.remote_buffer->location
+        << " affinity_requested=" << params_.numa_affinity
+        << " has_drv_ext=" << work.chip_affinity << " src_chip_id="
+        << (work.chip_affinity ? std::to_string(work.src_chip_id) : "unbound")
+        << " dst_chip_id="
+        << (work.chip_affinity ? std::to_string(work.dst_chip_id) : "unbound")
+        << " posted=" << posted_count << " status=" << status.ToString();
 }
 
 ProbePathKey UbWorkers::probeKeyFor(const Route& route,
@@ -2470,6 +2675,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
             route.remote_buffer->location);
     }
     const uint64_t route_ready_ns = traced ? steadyNowNs() : 0;
+    if (traced) pending.slice->noteRouteMetadata(route_ready_ns);
 
     std::shared_ptr<UbEndpoint> endpoint;
     UbPostPath path;
@@ -2508,7 +2714,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
     ImportedSegmentRef remote;
     status = buffers_->importRemote(pending.target_id, path.local_topology_id,
                                     path.remote_device_id, *route.remote_buffer,
-                                    route.metadata, pending.opcode,
+                                    *route.metadata, pending.opcode,
                                     pending.slice->spec().remote_address,
                                     pending.slice->spec().length, remote);
     if (!status.ok()) {
@@ -2567,12 +2773,12 @@ void UbWorkers::processPending(const PendingSlice& pending,
                              path_version);
         return;
     }
-    postLegacy(pending, worker_index, probe_key, endpoint, path, reservation,
-               local, remote, *attempt);
+    postLegacy(pending, worker_index, route, probe_key, endpoint, path,
+               reservation, local, remote, *attempt);
 }
 
 void UbWorkers::postLegacy(const PendingSlice& pending, size_t worker_index,
-                           const ProbePathKey& probe_key,
+                           const Route& route, const ProbePathKey& probe_key,
                            const std::shared_ptr<UbEndpoint>& endpoint,
                            const UbPostPath& path,
                            const QuotaReservation& reservation,
@@ -2593,7 +2799,7 @@ void UbWorkers::postLegacy(const PendingSlice& pending, size_t worker_index,
     record->core.post_claimed.store(true, std::memory_order_release);
 
     WorkRequest work =
-        makeWorkRequest(pending, record->core.token, local, remote);
+        makeWorkRequest(pending, route, record->core.token, local, remote);
     // RM Legacy: one slice attempt is one native WR that must reference the
     // imported target positional with this Jetty; the target is never
     // substituted by a bound remote Jetty.
@@ -2647,6 +2853,8 @@ void UbWorkers::postLegacy(const PendingSlice& pending, size_t worker_index,
                 record->pending.slice->notePostReturned(steadyNowNs());
             }
         }
+        logChipBinding(pending, route, worker_index, path, work, jetty,
+                       posted_count, status);
         if (posted_count > 1) {
             // One WR can only produce one record, so more than one accepted WR
             // is a contradictory adapter result. It is counted, and it must
@@ -2690,7 +2898,6 @@ void UbWorkers::processPendingPooled(
     const ProbePathKey& probe_key, const QuotaReservation& reservation,
     const LocalSegmentRef& local, const ImportedSegmentRef& remote,
     const UbAttemptToken& attempt, const UbPathVersion& path_version) {
-    (void)route;
     const size_t length = pending.slice->spec().length;
     auto pool = pooledPoolFor(endpoint);
     if (!pool) {
@@ -2891,7 +3098,7 @@ void UbWorkers::processPendingPooled(
     // ⑨ publish + ⑩ post. The record is visible before the native call because
     // a completion may legally arrive first.
     WorkRequest work =
-        makeWorkRequest(pending, record->core.token, local, remote);
+        makeWorkRequest(pending, route, record->core.token, local, remote);
     {
         gate::HandlerRef post_handler(record->core, *this, gate_ctx_);
         {
@@ -2956,6 +3163,8 @@ void UbWorkers::processPendingPooled(
         if (record->pending.task && record->pending.task->traceEnabled()) {
             record->pending.slice->notePostReturned(steadyNowNs());
         }
+        logChipBinding(pending, route, worker_index, path, work, jetty,
+                       posted_count, status);
         if (posted_count > 1) {
             LOG_EVERY_N(WARNING, 100)
                 << "UB adapter reported an impossible posted_count "
@@ -3503,6 +3712,8 @@ void UbWorkers::onOwners(CompletionRecord& record,
                          OwnerDisposition disposition) {
     auto* business = static_cast<BusinessRecord*>(record.owner);
     if (business == nullptr) return;
+    const bool traced = ubTaskTraceClocksEnabled() && business->pending.task &&
+                        business->pending.task->traceEnabled();
     switch (disposition) {
         case OwnerDisposition::kReturn:
             // §6.8 order: release the lease/outstanding accounting first, then
@@ -3523,6 +3734,9 @@ void UbWorkers::onOwners(CompletionRecord& record,
             if (endpoint_retirer_) endpoint_retirer_(business->endpoint);
             break;
     }
+    // This closes the post-release health phase. Fault evidence may already
+    // have been reported by the gate before the owner callback.
+    if (traced) business->pending.slice->noteRailRecorded(steadyNowNs());
     // §6.8 steps 3-4: drop the target/segment/buffer references after the quota
     // accounting and before the slice may be resubmitted.
     business->local_segment.reset();
@@ -3738,10 +3952,11 @@ bool UbWorkers::pooledLaneConverged(const LaneRefKey& lane) const {
 }
 
 std::shared_ptr<UbWorkers::BusinessRecord> UbWorkers::findRecord(
-    uint64_t token) const {
+    uint64_t token, uint64_t* locked_ns) const {
     // The registry lock is only held to take a shared_ptr; every consumer works
     // on the reference outside the lock (design §5.6 rule 2).
     std::lock_guard<std::mutex> lock(records_mutex_);
+    if (locked_ns) *locked_ns = steadyNowNs();
     auto it = records_.find(token);
     return it == records_.end() ? nullptr : it->second;
 }
@@ -3753,8 +3968,16 @@ void UbWorkers::releaseOwnerResources(BusinessRecord& record,
     // credit, K slot (design §10.1).
     const size_t length =
         record.pending.slice ? record.pending.slice->spec().length : 0;
-    if (record.endpoint) record.endpoint->releaseOutstanding(length);
-    if (record.quota.valid()) (void)quota_->release(record.quota);
+    const bool traced = ubTaskTraceClocksEnabled() && record.pending.task &&
+                        record.pending.task->traceEnabled();
+    if (record.endpoint) {
+        record.endpoint->releaseOutstanding(length);
+        if (traced) record.pending.slice->noteEndpointReleased(steadyNowNs());
+    }
+    if (record.quota.valid()) {
+        (void)quota_->release(record.quota);
+        if (traced) record.pending.slice->noteQuotaReleased(steadyNowNs());
+    }
     bool pool_woken = false;
     if (record.pool && record.lease.valid()) {
         if (disposition == OwnerDisposition::kFinalize) {
@@ -3823,6 +4046,7 @@ void UbWorkers::releaseOwnerResources(BusinessRecord& record,
         if (pool_woken) bumpLocked(DeferReason::kPoolIdle);
     }
     queue_cv_.notify_all();
+    if (traced) record.pending.slice->noteResourcesReleased(steadyNowNs());
 }
 
 void UbWorkers::eraseRecord(uint64_t token, const BusinessRecord* record) {

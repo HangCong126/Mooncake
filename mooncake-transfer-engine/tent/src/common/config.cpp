@@ -364,6 +364,10 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     // MC_URMA_TRANS_MODE is owned by the RM+CTP handler above (rc|rm|rm_legacy|
     // rm_pool, lowercase) -- running both would let the last writer clobber the
     // profile the first one resolved.
+    setBoolConfig(config, "MC_UB_NUMA_AFFINITY_ENABLE",
+                  "transports/ub/numa_affinity");
+    setBoolConfig(config, "MC_UB_ELECTRICAL_NETWORK_ENABLE",
+                  "transports/ub/electrical_network");
     // Classic TE custom topology file path. Maps into TENT config so the same
     // MC_CUSTOM_TOPO_JSON works under MC_USE_TENT. Inline
     // topology/priority_matrix in MC_TENT_CONF still takes precedence.

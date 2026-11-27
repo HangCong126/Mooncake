@@ -229,6 +229,8 @@ struct UbParams {
     // trusted identities and never falls back to name-based classification.
     bool physical_only = false;
     std::vector<DeviceIdentity> device_identities;
+    bool numa_affinity = false;
+    bool electrical_network = true;
     // yuanhao-1113 carried bonding_mode/bonding_level here. This deployment
     // does not use bonding devices: the physical-device requirement above is
     // the only selection policy, and the adapter keeps its own hardcoded
@@ -330,6 +332,10 @@ struct UbParams {
         CHECK_STATUS(readBool(config, "transports/ub/physical_only",
                               parsed.physical_only, parsed.physical_only));
         CHECK_STATUS(readDeviceIdentities(config, parsed.device_identities));
+        CHECK_STATUS(readBool(config, "transports/ub/numa_affinity", false,
+                              parsed.numa_affinity));
+        CHECK_STATUS(readBool(config, "transports/ub/electrical_network", true,
+                              parsed.electrical_network));
         if (parsed.physical_only && parsed.device_identities.empty()) {
             return Status::InvalidArgument(
                 "transports/ub/physical_only requires device_identities");

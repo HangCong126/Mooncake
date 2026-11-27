@@ -1,5 +1,16 @@
 set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
+add_executable(store_diagnostics_test store_diagnostics_test.cpp)
+target_include_directories(store_diagnostics_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(store_diagnostics_test PRIVATE mooncake_common gtest
+                                                     gtest_main pthread)
+add_test(NAME store_diagnostics_test COMMAND store_diagnostics_test)
+set_tests_properties(
+  store_diagnostics_test
+  PROPERTIES ENVIRONMENT
+             "MC_HIFREQ_LOG_SAMPLE_RATE=1;MC_TRANSFER_TRACE_MIN_BYTES=1")
+
 function(add_store_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
@@ -25,23 +36,28 @@ target_include_directories(stress_bench_validation_test
 # The Store headers reachable from this test (nof_gpu_direct_report.h ->
 # types.h) include Slab.h and ylt headers, so the dependencies that carry
 # those include paths must be linked even though no symbols are used.
-target_link_libraries(stress_bench_validation_test
-                      PRIVATE cachelib_memory_allocator
-                              yalantinglibs::yalantinglibs)
+target_link_libraries(
+  stress_bench_validation_test PRIVATE cachelib_memory_allocator
+                                       yalantinglibs::yalantinglibs)
 add_test(NAME stress_bench_validation_test COMMAND stress_bench_validation_test)
-add_executable(ub_allocator_lifecycle_test
-               ub_allocator_lifecycle_test.cpp
-               ../../mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp)
-target_include_directories(ub_allocator_lifecycle_test BEFORE PRIVATE
-                           ${CMAKE_CURRENT_SOURCE_DIR}/ub_allocator_stubs
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
+add_executable(
+  ub_allocator_lifecycle_test
+  ub_allocator_lifecycle_test.cpp
+  ../../mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
+)
+target_include_directories(
+  ub_allocator_lifecycle_test BEFORE
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ub_allocator_stubs
+          ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
 target_compile_definitions(ub_allocator_lifecycle_test PRIVATE USE_CUDA)
 target_link_libraries(ub_allocator_lifecycle_test PRIVATE pthread)
 add_test(NAME ub_allocator_lifecycle_test COMMAND ub_allocator_lifecycle_test)
-add_test(NAME spdk_link_dependencies_test
-         COMMAND ${CMAKE_COMMAND}
-                 -DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/spdk_link_test
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/spdk_link_dependencies_test.cmake)
+add_test(
+  NAME spdk_link_dependencies_test
+  COMMAND
+    ${CMAKE_COMMAND}
+    -DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/spdk_link_test -P
+    ${CMAKE_CURRENT_SOURCE_DIR}/spdk_link_dependencies_test.cmake)
 
 function(add_ha_test name)
   add_executable(${name} ${ARGN})

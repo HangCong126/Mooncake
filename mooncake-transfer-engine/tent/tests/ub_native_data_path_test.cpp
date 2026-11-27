@@ -25,8 +25,10 @@
 #include "tent/transport/ub/endpoint_store.h"
 #include "tent/transport/ub/node_target_quota.h"
 #include "tent/transport/ub/quota.h"
+#include "tent/transport/ub/params.h"
 #include "tent/transport/ub/rail_monitor.h"
 #include "tent/transport/ub/topology_attrs.h"
+#include "tent/transport/ub/task_trace.h"
 #include "tent/transport/ub/ub_transport.h"
 #include "tent/transport/ub/workers.h"
 #include "ub_fake_topology.h"
@@ -36,6 +38,76 @@
 
 namespace mooncake::tent::ub {
 namespace {
+
+TEST(UbChipAffinityTest, ResolvesWholeSliceAndRejectsCrossChipRanges) {
+    const std::vector<ChipRegion> regions{{1024, 1}, {1024, 1}, {2048, 2}};
+    EXPECT_EQ(chipForRange(regions, 0, 1024), 1);
+    EXPECT_EQ(chipForRange(regions, 512, 1536), 1);
+    EXPECT_EQ(chipForRange(regions, 2048, 2048), 2);
+    EXPECT_EQ(chipForRange(regions, 1024, 2048), kUnboundChip);
+    EXPECT_EQ(chipForRange(regions, 4096, 1), kUnboundChip);
+    EXPECT_EQ(chipForRange(regions, 0, 4097), kUnboundChip);
+    EXPECT_EQ(chipForRange({}, 0, 1024), kUnboundChip);
+    EXPECT_EQ(chipForRange(regions, 0, 0), kUnboundChip);
+    EXPECT_EQ(localLocationChip("*"), kUnboundChip);
+    EXPECT_EQ(localLocationChip("cpu:0garbage"), kUnboundChip);
+}
+
+TEST(UbChipAffinityTest, ConfigurationIsOptInAndTypeChecked) {
+    Config config;
+    UbParams params;
+    ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
+    EXPECT_FALSE(params.numa_affinity);
+    EXPECT_TRUE(params.electrical_network);
+    config.set("transports/ub/numa_affinity", true);
+    config.set("transports/ub/electrical_network", false);
+    ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
+    EXPECT_TRUE(params.numa_affinity);
+    EXPECT_FALSE(params.electrical_network);
+    config.set("transports/ub/numa_affinity", "on");
+    EXPECT_FALSE(UbParams::FromConfig(config, params).ok());
+}
+
+TEST(UbChipAffinityTest, ElectricalAndOpticalUseClassicChipSemantics) {
+    const auto electrical = selectChipBinding(true, 1, 2);
+    EXPECT_TRUE(electrical.valid());
+    EXPECT_EQ(electrical.src, 2);
+    EXPECT_EQ(electrical.dst, 2);
+    const auto optical = selectChipBinding(false, 1, 2);
+    EXPECT_TRUE(optical.valid());
+    EXPECT_EQ(optical.src, 1);
+    EXPECT_EQ(optical.dst, 2);
+    EXPECT_FALSE(selectChipBinding(false, kUnboundChip, 2).valid());
+    EXPECT_FALSE(selectChipBinding(true, 1, kUnboundChip).valid());
+    EXPECT_TRUE(selectChipBinding(true, kUnboundChip, 2).valid());
+}
+
+TEST(UbChipAffinityTest, MetadataRoundTripAndOldPeerFallback) {
+    UbBufferMetadata metadata;
+    metadata.generation = 1;
+    metadata.base = 4096;
+    metadata.length = 2048;
+    UbBufferSegmentMetadata segment;
+    segment.topology_id = 0;
+    segment.device_name = "bonding_dev_0";
+    segment.eid = "eid";
+    segment.descriptor = {SegmentDescriptor::kSchemaVersion, 1, 16, "context"};
+    metadata.segments.push_back(segment);
+    metadata.chip_regions = {{1024, 1}, {1024, 2}};
+    std::string encoded;
+    ASSERT_TRUE(encodeBufferMetadata(metadata, encoded).ok());
+    UbBufferMetadata decoded;
+    ASSERT_TRUE(decodeBufferMetadata(encoded, decoded).ok());
+    EXPECT_EQ(chipForRange(decoded.chip_regions, 1024, 1024), 2);
+    auto legacy = nlohmann::json::parse(encoded);
+    legacy.erase("chip_regions");
+    ASSERT_TRUE(decodeBufferMetadata(legacy.dump(), decoded).ok());
+    EXPECT_TRUE(decoded.chip_regions.empty());
+    legacy["chip_regions"] = {{{"size", 2048}, {"chip_id", 256}}};
+    EXPECT_FALSE(decodeBufferMetadata(legacy.dump(), decoded).ok());
+    metadata.chip_regions = {{2049, 1}};
+    EXPECT_FALSE(encodeBufferMetadata(metadata, encoded).ok());
+}
 
 class FakeContext final : public Context {
    public:
@@ -1052,7 +1124,8 @@ class SingleSliceHarness {
     }
 
     UbTask::Ptr submit(uint32_t slice_max_retries,
-                       Request::OpCode opcode = Request::WRITE) {
+                       Request::OpCode opcode = Request::WRITE,
+                       bool traced = false) {
         Request request{};
         request.opcode = opcode;
         request.source = source.data();
@@ -1060,6 +1133,7 @@ class SingleSliceHarness {
         request.target_offset = reinterpret_cast<uint64_t>(target.data());
         request.length = kSliceBytes;
         auto task = UbTask::create(request);
+        if (traced) task->enableTrace();
         if (!task->addSlice(UbSliceSpec{
                 source.data(), reinterpret_cast<uint64_t>(target.data()),
                 kSliceBytes, 0, slice_max_retries})) {
@@ -1135,6 +1209,54 @@ class SingleSliceHarness {
     BufferDesc source_desc{};
     BufferDesc target_desc{};
 };
+
+// Cross-merge regression: tracing must preserve gate-owned cleanup, and a
+// cached decode must never outlive the immutable metadata snapshot it
+// describes.
+TEST(UbNativeDataPathTest,
+     TracedCompletionAndRouteCacheRespectSnapshotLifetime) {
+    SingleSliceHarness harness;
+    ASSERT_TRUE(harness.start(1000));
+    harness.source.fill('t');
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto task = harness.submit(0, Request::WRITE, true);
+        ASSERT_NE(task, nullptr);
+        ASSERT_TRUE(
+            SingleSliceHarness::waitForTerminal(task, std::chrono::seconds(2)));
+        ASSERT_TRUE(harness.waitForPending(0, std::chrono::seconds(2)));
+        EXPECT_EQ(task->transferStatus().s, COMPLETED);
+        EXPECT_EQ(harness.source, harness.target);
+        const auto slice = task->slices().front()->snapshot();
+        EXPECT_GT(slice.route_metadata_ns, 0U);
+        if (ubTaskTraceClocksEnabled()) {
+            EXPECT_GT(slice.submit_started_ns, 0U);
+            EXPECT_GT(slice.inflight_lookup_ns, 0U);
+            EXPECT_GE(slice.resources_released_ns, slice.inflight_lookup_ns);
+        }
+        EXPECT_EQ(harness.quota.activeReservationCount(), 0U);
+        EXPECT_EQ(harness.context->outstandingWrs(), 0U);
+    }
+    const auto posts = harness.adapter->postCalls();
+    ASSERT_TRUE(harness.manager
+                    ->updateLocal([](SegmentDesc& segment) {
+                        auto& buffers =
+                            std::get<MemorySegmentDesc>(segment.detail).buffers;
+                        for (auto& buffer : buffers) {
+                            buffer.transport_attrs[TransportType::UB] =
+                                "invalid metadata";
+                        }
+                        return Status::OK();
+                    })
+                    .ok());
+    auto invalid = harness.submit(0);
+    ASSERT_NE(invalid, nullptr);
+    ASSERT_TRUE(
+        SingleSliceHarness::waitForTerminal(invalid, std::chrono::seconds(2)));
+    EXPECT_EQ(invalid->transferStatus().s, FAILED);
+    EXPECT_EQ(harness.adapter->postCalls(), posts)
+        << "a new snapshot must not reuse the previous metadata decode";
+    EXPECT_EQ(harness.quota.activeReservationCount(), 0U);
+}
 
 TEST(UbNativeDataPathTest, LocalBuffersRequestProviderLocalOnlyAccess) {
     auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());

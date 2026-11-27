@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <new>
 #include <sstream>
 #include <string>
@@ -377,7 +378,7 @@ struct UbTransport::Impl {
                    std::shared_ptr<ControlService> control,
                    std::shared_ptr<Topology> topology,
                    std::shared_ptr<Config> config) {
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        std::lock_guard<std::shared_mutex> lock(lifecycle_mutex);
         if (installed.load(std::memory_order_acquire)) {
             return Status::InvalidArgument(
                 "UB transport has already been installed" LOC_MARK);
@@ -1404,7 +1405,9 @@ struct UbTransport::Impl {
         // Opt-in task tracing (yuanhao-1113). Off unless
         // MC_TRANSFER_TRACE_MIN_BYTES is set: the reporter is the only thread
         // it starts and every data-path hook is a null check.
-        if (ub::ubTaskTraceMinBytes() > 0) {
+        if (ub::ubTaskTraceMinBytes() > 0 &&
+            mooncake::logging::HiFreqLogSampleRate() > 0 &&
+            mooncake::logging::ShouldLog(google::INFO)) {
             trace_reporter =
                 std::make_shared<ub::UbTaskTraceReporter>(local_topology);
             LOG(INFO) << "UB task tracing enabled for requests of at least "
@@ -1423,7 +1426,7 @@ struct UbTransport::Impl {
     }
 
     Status uninstall() {
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        std::lock_guard<std::shared_mutex> lock(lifecycle_mutex);
         return shutdownUnlocked();
     }
 
@@ -2220,7 +2223,7 @@ struct UbTransport::Impl {
         return segment_generation.load(std::memory_order_relaxed);
     }
 
-    mutable std::mutex lifecycle_mutex;
+    mutable std::shared_mutex lifecycle_mutex;
     std::shared_ptr<ub::UrmaAdapter> adapter;
     bool adapter_initialized{false};
     // Discovery snapshot taken by the auto-import pre-pass; reused by
@@ -2367,7 +2370,7 @@ Status UbTransport::uninstall() {
 
 Status UbTransport::allocateSubBatch(SubBatchRef& batch, size_t max_size) {
     batch = nullptr;
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->installed.load(std::memory_order_acquire)) {
         return Status::InvalidArgument(
             "UB transport is not installed" LOC_MARK);
@@ -2408,7 +2411,7 @@ Status UbTransport::submitTransferTasks(
     if (!ub_batch) {
         return Status::InvalidArgument("Invalid UB sub-batch" LOC_MARK);
     }
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->installed.load(std::memory_order_acquire) || !impl_->workers) {
         return Status::InvalidArgument(
             "UB transport is not installed" LOC_MARK);
@@ -2462,9 +2465,14 @@ Status UbTransport::submitTransferTasks(
                 }
             },
             /*created_ns=*/0, task_limit);
+        const auto log_trace_id = mooncake::logging::CurrentTraceId();
+        const bool sampled =
+            mooncake::logging::ShouldSampleHiFreqLog(log_trace_id) &&
+            mooncake::logging::ShouldLog(google::INFO);
+        task->setLogContext(log_trace_id, sampled);
         // Opt-in tracing (yuanhao-1113): only traced tasks pay the per-slice
         // checkpoint stores; only the reporter formats anything.
-        if (impl_->trace_reporter &&
+        if (sampled && impl_->trace_reporter &&
             request.length >= ub::ubTaskTraceMinBytes()) {
             task->enableTrace();
         }
@@ -2518,7 +2526,7 @@ Status UbTransport::cancelTransferTask(SubBatchRef batch, int task_id) {
         static_cast<size_t>(task_id) >= ub_batch->task_list.size()) {
         return Status::InvalidArgument("Invalid UB task ID" LOC_MARK);
     }
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->workers) {
         return Status::InvalidArgument("UB workers are not running" LOC_MARK);
     }
@@ -2527,7 +2535,7 @@ Status UbTransport::cancelTransferTask(SubBatchRef batch, int task_id) {
 
 Status UbTransport::addMemoryBuffer(BufferDesc& desc,
                                     const MemoryOptions& options) {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::lock_guard<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->buffers) {
         return Status::InvalidArgument(
             "UB transport is not installed" LOC_MARK);
@@ -2541,7 +2549,7 @@ Status UbTransport::addMemoryBuffer(BufferDesc& desc,
 
 Status UbTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
                                     const MemoryOptions& options) {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::lock_guard<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->buffers) {
         return Status::InvalidArgument(
             "UB transport is not installed" LOC_MARK);
@@ -2554,7 +2562,7 @@ Status UbTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
 }
 
 Status UbTransport::removeMemoryBuffer(BufferDesc& desc) {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::lock_guard<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->buffers) return Status::OK();
     auto status = impl_->buffers->removeBuffer(desc);
     if (status.ok()) {
@@ -2564,7 +2572,7 @@ Status UbTransport::removeMemoryBuffer(BufferDesc& desc) {
 }
 
 bool UbTransport::warmupMemory(void* addr, size_t length) {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::lock_guard<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!addr || length == 0 || !impl_->adapter || impl_->contexts.empty()) {
         return false;
     }
@@ -2578,52 +2586,52 @@ bool UbTransport::warmupMemory(void* addr, size_t length) {
 }
 
 size_t UbTransport::probeLinkCount() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     return impl_->probe_manager ? impl_->probe_manager->pathCount() : 0;
 }
 
 size_t UbTransport::probeCampaignCount() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     return impl_->probe_manager ? impl_->probe_manager->campaignCount() : 0;
 }
 
 bool UbTransport::probeStopped() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     return impl_->probe_manager != nullptr &&
            impl_->probe_manager->postingStopped();
 }
 
 uint64_t UbTransport::probeGeneration() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     return impl_->probe_manager ? impl_->probe_manager->probeGeneration() : 0;
 }
 
 ub::ProbeTopologyStats UbTransport::probeTopologyStats() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->probe_topology) return ub::ProbeTopologyStats{};
     return impl_->probe_topology->stats();
 }
 
 ub::ProbeCoordinatorStats UbTransport::probeCoordinatorStats() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->probe_coordinator) return ub::ProbeCoordinatorStats{};
     return impl_->probe_coordinator->stats();
 }
 
 uint64_t UbTransport::probePublicationIdentityFailures() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     return impl_->probe_publication_identity_fail.load(
         std::memory_order_relaxed);
 }
 
 ub::ProbeStats UbTransport::probeLinkStats() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->probe_manager) return ub::ProbeStats{};
     return impl_->probe_manager->stats();
 }
 
 uint64_t UbTransport::poolGeneration() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     uint64_t generation = 0;
     for (const auto& context : impl_->contexts) {
         if (context) generation = std::max(generation, context->incarnation());
@@ -2633,7 +2641,7 @@ uint64_t UbTransport::poolGeneration() const {
 
 ub::UbPathRegistrySnapshot UbTransport::ubPathRegistryStats() const {
     ub::UbPathRegistrySnapshot snapshot;
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (impl_->path_registry) {
         snapshot = impl_->path_registry->statsSnapshot();
     }
@@ -2642,7 +2650,7 @@ ub::UbPathRegistrySnapshot UbTransport::ubPathRegistryStats() const {
 
 ub::ColdResolveStats UbTransport::ubAsyncBootstrapStats() const {
     ub::ColdResolveStats stats;
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (impl_->cold_resolver) {
         stats = impl_->cold_resolver->stats();
     }
@@ -2650,14 +2658,14 @@ ub::ColdResolveStats UbTransport::ubAsyncBootstrapStats() const {
 }
 
 double UbTransport::getEstimatedBandwidth() const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->params.enable_bandwidth_estimation || !impl_->rails)
         return -1.0;
     return impl_->rails->aggregateBandwidth();
 }
 
 Status UbTransport::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->quota || !impl_->rails || !impl_->local_topology) {
         return Status::OK();
     }

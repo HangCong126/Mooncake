@@ -456,6 +456,11 @@ struct WorkRequest {
     // it; RC posts must leave it null. The adapter never substitutes a bound
     // remote Jetty for a missing RM target.
     RemoteTargetPtr target;
+    // Optional chip hints for BONDP-capable builds. RM still carries its
+    // explicit imported target independently of these READ/WRITE hints.
+    bool chip_affinity = false;
+    uint8_t src_chip_id = 0xff;
+    uint8_t dst_chip_id = 0xff;
 };
 
 enum class CompletionCategory : uint8_t {

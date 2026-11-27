@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -426,9 +427,9 @@ class UbWorkers final : public gate::Sink {
         const ProbePathKey& probe_key, const QuotaReservation& reservation,
         const LocalSegmentRef& local, const ImportedSegmentRef& remote,
         const UbAttemptToken& attempt, const UbPathVersion& path_version);
-    // W2 tail of processPending, kept byte-for-byte for pool == nullptr.
+    // Legacy post tail; ownership and acceptance still use the common gate.
     void postLegacy(const PendingSlice& pending, size_t worker_index,
-                    const ProbePathKey& probe_key,
+                    const Route& route, const ProbePathKey& probe_key,
                     const std::shared_ptr<UbEndpoint>& endpoint,
                     const UbPostPath& path, const QuotaReservation& reservation,
                     const LocalSegmentRef& local,
@@ -475,10 +476,18 @@ class UbWorkers final : public gate::Sink {
     // answer only means "try another candidate"; tryLease stays authoritative.
     [[nodiscard]] bool poolCandidateUsable(
         const std::shared_ptr<UbEndpoint>& endpoint) const;
-    [[nodiscard]] static WorkRequest makeWorkRequest(
-        const PendingSlice& pending, uint64_t token,
-        const LocalSegmentRef& local, const ImportedSegmentRef& remote);
+    [[nodiscard]] WorkRequest makeWorkRequest(
+        const PendingSlice& pending, const Route& route, uint64_t token,
+        const LocalSegmentRef& local, const ImportedSegmentRef& remote) const;
+    void logChipBinding(const PendingSlice& pending, const Route& route,
+                        size_t worker_index, const UbPostPath& path,
+                        const WorkRequest& work, const JettyPtr& jetty,
+                        size_t posted_count, const Status& status) const;
     Status buildRoute(const PendingSlice& pending, Route& route);
+    [[nodiscard]] std::shared_ptr<const UbBufferMetadata> cachedRouteMetadata(
+        const SegmentDescRef& pin, const BufferDesc& buffer) const;
+    void storeRouteMetadata(const SegmentDescRef& pin, const BufferDesc& buffer,
+                            std::shared_ptr<const UbBufferMetadata> metadata);
     Status chooseAndResolveEndpoint(const PendingSlice& pending, Route& route,
                                     std::shared_ptr<UbEndpoint>& endpoint,
                                     UbPostPath& path,
@@ -490,9 +499,23 @@ class UbWorkers final : public gate::Sink {
     // identify the polling slot for the interface-8 reports; the fence/stop
     // drains pass the record's local NIC and no JFC index.
     bool dispatchCompletion(const Completion& completion, int local_nic = -1,
-                            uint64_t jfc_index = 0);
-    bool pollBusinessSlot(size_t slot_index);
-    bool pollProbeSlot(size_t slot_index);
+                            uint64_t jfc_index = 0, uint64_t cqe_seen_ns = 0);
+    struct PollStats {
+        bool enabled{false};
+        bool trace_clocks{false};
+        uint64_t calls{0};
+        uint64_t empty{0};
+        uint64_t completions{0};
+        uint64_t elapsed_ns{0};
+        size_t max_batch{0};
+    };
+    bool pollBusinessSlot(size_t slot_index,
+                          std::vector<Completion>& completions,
+                          PollStats& stats);
+    bool pollProbeSlot(size_t slot_index, std::vector<Completion>& completions,
+                       PollStats& stats);
+    static uint64_t notePoll(PollStats& stats, uint64_t started_ns,
+                             const std::vector<Completion>& completions);
     void handleLocalDeviceFailure(const UbContextPtr& context);
     void progressLocalDeviceFailure(const UbContextPtr& context);
     void scanTimeouts();
@@ -538,7 +561,7 @@ class UbWorkers final : public gate::Sink {
     WrFacts makeWrFacts(const Completion& completion,
                         const BusinessRecord* record = nullptr);
     [[nodiscard]] std::shared_ptr<BusinessRecord> findRecord(
-        uint64_t token) const;
+        uint64_t token, uint64_t* locked_ns = nullptr) const;
     void releaseOwnerResources(BusinessRecord& record,
                                OwnerDisposition disposition);
     void eraseRecord(uint64_t token, const BusinessRecord* record);
@@ -584,6 +607,30 @@ class UbWorkers final : public gate::Sink {
     // retrying cleanup, so a second poller must not observe a false empty
     // barrier and reactivate the context early.
     mutable std::mutex local_device_failure_mutex_;
+    // The pin owns an immutable snapshot. Weak validation prevents a cache
+    // hit on a recycled snapshot/buffer address after invalidation.
+    struct RouteMetadataKey {
+        const SegmentDesc* segment{nullptr};
+        const BufferDesc* buffer{nullptr};
+        bool operator==(const RouteMetadataKey&) const = default;
+    };
+    struct RouteMetadataKeyHash {
+        size_t operator()(const RouteMetadataKey& key) const noexcept {
+            const auto segment = std::hash<const SegmentDesc*>{}(key.segment);
+            const auto buffer = std::hash<const BufferDesc*>{}(key.buffer);
+            return segment ^ (buffer + 0x9e3779b97f4a7c15ULL + (segment << 6) +
+                              (segment >> 2));
+        }
+    };
+    struct RouteMetadataEntry {
+        std::weak_ptr<SegmentDesc> snapshot;
+        std::shared_ptr<const UbBufferMetadata> metadata;
+    };
+    mutable std::shared_mutex route_metadata_mutex_;
+    std::unordered_map<RouteMetadataKey, RouteMetadataEntry,
+                       RouteMetadataKeyHash>
+        route_metadata_cache_;
+    size_t route_metadata_inserts_{0};
     // F6a/F6a2 control-executor bookkeeping. `control_jobs_pending_` counts
     // both fence and device-retire jobs so stop() can wait for every queued job
     // before it starts its own shutdown fences.
