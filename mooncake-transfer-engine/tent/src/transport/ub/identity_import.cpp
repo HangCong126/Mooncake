@@ -3,6 +3,7 @@
 
 #include "tent/transport/ub/identity_import.h"
 
+#include <algorithm>
 #include <climits>
 #include <string>
 
@@ -165,10 +166,16 @@ Status decodeUbDeviceMetadata(const std::string& attrs_json, DeviceInfo& out) {
 }
 
 Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
-                                    std::vector<DeviceIdentity>& out) {
+                                    std::vector<DeviceIdentity>& out,
+                                    uint32_t eids_per_device) {
     out.clear();
-    // Discovery enumerates one entry per device/EID pair. Preserve every
-    // complete physical identity so selection can consider each EID.
+    if (eids_per_device == 0) {
+        return Status::InvalidArgument(
+            "UB auto-import eids_per_device must be positive" LOC_MARK);
+    }
+    std::vector<const DeviceInfo*> eligible;
+    // Discovery enumerates one entry per device/EID pair. Filter first, then
+    // choose the lowest EID indexes within each physical device.
     for (const auto& device : discovered) {
         // A device without a complete identity cannot be imported
         // automatically; skip it instead of publishing a partial record.
@@ -186,19 +193,40 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
             device.kind != DeviceKind::PHYSICAL) {
             continue;
         }
+        eligible.push_back(&device);
+    }
+    std::stable_sort(
+        eligible.begin(), eligible.end(),
+        [](const DeviceInfo* lhs, const DeviceInfo* rhs) {
+            if (lhs->native_device_path != rhs->native_device_path) {
+                return lhs->native_device_path < rhs->native_device_path;
+            }
+            if (lhs->eid_index != rhs->eid_index) {
+                return lhs->eid_index < rhs->eid_index;
+            }
+            return lhs->eid < rhs->eid;
+        });
+    std::string current_path;
+    uint32_t selected_on_device = 0;
+    for (const auto* candidate : eligible) {
+        const auto& device = *candidate;
+        if (device.native_device_path != current_path) {
+            current_path = device.native_device_path;
+            selected_on_device = 0;
+        }
+        if (selected_on_device >= eids_per_device) continue;
         DeviceIdentity identity;
         identity.native_device_name = device.native_device_name;
         identity.native_device_path = device.native_device_path;
         identity.eid = device.eid;
         identity.eid_index = device.eid_index;
         identity.transport_modes = device.capabilities.transport_modes;
-        // Every provider-visible physical device/EID pair keeps its own
-        // identity. The RM capability gate still verifies each selected
-        // device before native allocation, and device_filter remains
-        // available for explicit exclusions.
+        // The RM capability gate still verifies each selected device before
+        // native allocation; device_filter remains available for exclusions.
         identity.kind = DeviceKind::PHYSICAL;
         CHECK_STATUS(validateDeviceIdentityRecord(identity));
         out.push_back(std::move(identity));
+        ++selected_on_device;
     }
     if (out.empty()) {
         return Status::InvalidArgument(

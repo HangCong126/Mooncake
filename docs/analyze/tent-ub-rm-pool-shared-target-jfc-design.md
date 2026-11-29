@@ -22,11 +22,11 @@
 
 ## 多 EID 候选
 
-自动导入按发现顺序保留每个完整的物理设备/EID 身份，不再按 native device path 只保留最小的 EID index。bonding 与其他已知非物理设备仍被过滤；随后身份解析和物理设备选路会看到全部有效 EID。已有配置文件中非空的 `device_identities` 会被视为显式配置并优先使用，旧版自动保存的单 EID 列表需要移除后重新自动导入。
+自动导入按 `native_device_path` 分组，按 `eid_index` 升序取每个物理设备前 N 条完整 EID 身份。N 由 `transports/ub/auto_import/eids_per_device` 配置，默认 1，必须是正整数；同一 index 按 EID 字符串稳定排序。bonding 与其他已知非物理设备仍被过滤，随后身份解析和物理设备选路会看到选中的 EID。已有配置文件中非空的 `device_identities` 会被视为显式配置并优先使用；旧版自动保存的列表无法与手写列表区分，若要改变 N，需先删除该列表再重启触发自动导入。
 
 ## 验证与上线关注点
 
 - 配置默认测试覆盖 `rm_pool` 的 JFC/poller 为 1，以及显式值可覆盖；设备上限为 1 时 `rm_pool` Context 能初始化，其他模式保留原有检查。
 - 使用默认 `jetty_per_endpoint=6` 的 `rm_pool` 自环读写测试覆盖 Bootstrap、导入、发送与完成，回归原先的重复目标故障。保留 Bootstrap 对真正重复身份的拒绝测试。
-- 自动导入测试覆盖同一物理设备的多个 EID 均成为选路候选。
+- 自动导入测试覆盖每个物理设备只保留最小的 N 个 EID index，并验证默认 N=1、多设备、非法 N 和 bonding 过滤。
 - 单 JFC/单 poller 可能成为高吞吐或多设备部署的瓶颈；用显式配置扩容，并在实机压测中检查 JFC 深度、完成延迟和 poller CPU。probe JFC 仍独立创建，不能把“一个业务 JFC”误读为全进程只存在一个 native JFC。

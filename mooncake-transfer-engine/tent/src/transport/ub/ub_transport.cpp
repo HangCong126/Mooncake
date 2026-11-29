@@ -293,6 +293,10 @@ struct UbTransport::Impl {
             return Status::OK();
         }
 
+        uint32_t eids_per_device = 1;
+        CHECK_STATUS(
+            ub::UbParams::ReadAutoImportEidLimit(config, eids_per_device));
+
         auto status = adapter->initialize();
         if (!status.ok()) return status;
         adapter_initialized = true;
@@ -302,7 +306,8 @@ struct UbTransport::Impl {
         if (!status.ok()) return status;
 
         std::vector<ub::DeviceIdentity> identities;
-        status = ub::collectLocalDeviceIdentities(discovered, identities);
+        status = ub::collectLocalDeviceIdentities(discovered, identities,
+                                                  eids_per_device);
         if (!status.ok()) return status;
 
         config.set("transports/ub/device_identities",

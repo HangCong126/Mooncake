@@ -229,6 +229,9 @@ struct UbParams {
     // trusted identities and never falls back to name-based classification.
     bool physical_only = false;
     std::vector<DeviceIdentity> device_identities;
+    // Auto-import keeps this many lowest-index EIDs per physical device.
+    // Explicit device_identities remain authoritative.
+    uint32_t auto_import_eids_per_device = 1;
     // yuanhao-1113 carried bonding_mode/bonding_level here. This deployment
     // does not use bonding devices: the physical-device requirement above is
     // the only selection policy, and the adapter keeps its own hardcoded
@@ -330,6 +333,8 @@ struct UbParams {
         CHECK_STATUS(readBool(config, "transports/ub/physical_only",
                               parsed.physical_only, parsed.physical_only));
         CHECK_STATUS(readDeviceIdentities(config, parsed.device_identities));
+        CHECK_STATUS(
+            ReadAutoImportEidLimit(config, parsed.auto_import_eids_per_device));
         if (parsed.physical_only && parsed.device_identities.empty()) {
             return Status::InvalidArgument(
                 "transports/ub/physical_only requires device_identities");
@@ -841,6 +846,12 @@ struct UbParams {
 
         output = std::move(parsed);
         return Status::OK();
+    }
+
+    static Status ReadAutoImportEidLimit(const Config& config,
+                                         uint32_t& output) {
+        return readPositive(config, "transports/ub/auto_import/eids_per_device",
+                            1U, output);
     }
 
     // W3 data-path gate (D-2): the pooled admission path is entered if and

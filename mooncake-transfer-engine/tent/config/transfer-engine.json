@@ -63,6 +63,9 @@
         "ub": {
             "enable": false,
             "device_filter": [],
+            "auto_import": {
+                "eids_per_device": 1
+            },
             "worker_count": 4,
             "poller_count": 1,
             "jfc_per_context": 1,
