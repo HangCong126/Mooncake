@@ -15,6 +15,7 @@
 #ifndef TENT_TRANSPORT_UB_IDENTITY_IMPORT_H_
 #define TENT_TRANSPORT_UB_IDENTITY_IMPORT_H_
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -42,8 +43,9 @@ std::string encodeDeviceMetadata(Topology::NicID topology_id,
 Status decodeUbDeviceMetadata(const std::string& attrs_json, DeviceInfo& out);
 
 // Automatically collects local device identities from a provider discovery
-// snapshot, covering every field that manual tent-perf.json configuration
-// used to provide under transports/ub/device_identities:
+// snapshot, keeping the lowest eid_index values for each native device path
+// (up to eids_per_device). Covers every field that manual configuration
+// provides under transports/ub/device_identities:
 // native_device_name, native_device_path, eid, eid_index, transport_modes
 // and kind. Devices with incomplete identity fields are skipped; the call
 // fails closed when no complete identity exists. Collected identities are
@@ -52,7 +54,8 @@ Status decodeUbDeviceMetadata(const std::string& attrs_json, DeviceInfo& out);
 // still verifies every selected device before any native resource is
 // created.
 Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
-                                    std::vector<DeviceIdentity>& out);
+                                    std::vector<DeviceIdentity>& out,
+                                    uint32_t eids_per_device = 1);
 
 // Serializes identities into the transports/ub/device_identities JSON array
 // schema (the exact layout manual configuration and

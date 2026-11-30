@@ -295,6 +295,10 @@ struct UbTransport::Impl {
             return Status::OK();
         }
 
+        uint32_t eids_per_device = 1;
+        CHECK_STATUS(
+            ub::UbParams::ReadAutoImportEidLimit(config, eids_per_device));
+
         auto status = adapter->initialize();
         if (!status.ok()) return status;
         adapter_initialized = true;
@@ -304,7 +308,8 @@ struct UbTransport::Impl {
         if (!status.ok()) return status;
 
         std::vector<ub::DeviceIdentity> identities;
-        status = ub::collectLocalDeviceIdentities(discovered, identities);
+        status = ub::collectLocalDeviceIdentities(discovered, identities,
+                                                  eids_per_device);
         if (!status.ok()) return status;
 
         config.set("transports/ub/device_identities",
@@ -365,7 +370,9 @@ struct UbTransport::Impl {
         }
         auto context =
             std::make_shared<ub::UbContext>(local_nic, device, adapter);
-        auto status = context->initialize(params.jfc_per_context, jfc_options);
+        auto status =
+            context->initialize(params.jfc_per_context, jfc_options,
+                                runtime_mode == ub::UbRuntimeMode::kPooledRm);
         created = context;
         if (!status.ok()) return status;
         context_by_topology_id.emplace(local_nic, context);
@@ -727,7 +734,7 @@ struct UbTransport::Impl {
                 const auto scope =
                     ub::eidScopeForEid(context->deviceInfo().eid);
                 if (!scope.trusted) continue;
-                // The scope key is the subnet prefix (the first four groups)
+                // The scope key is the subnet prefix (the first three groups)
                 // and is short enough to log verbatim; truncating it would
                 // alias distinct subnets under the same label.
                 const std::string& short_scope = scope.key;

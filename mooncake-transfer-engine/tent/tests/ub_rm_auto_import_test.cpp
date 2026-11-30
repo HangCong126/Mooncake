@@ -497,6 +497,66 @@ TEST(UbAutoImportTest, CollectLocalDeviceIdentitiesCoversManualFields) {
     EXPECT_EQ(identity.kind, DeviceKind::PHYSICAL);
 }
 
+TEST(UbAutoImportTest, CollectsLowestEidIndexesPerNativeDevice) {
+    auto higher = rmCapableDevice();
+    higher.topology_name = "ub:fake0:eid3";
+    higher.eid_index = 3;
+    higher.eid = "0001:0000:0000:0003:0000:0000:0000:0000";
+    auto lower = rmCapableDevice();
+    lower.topology_name = "ub:fake0:eid1";
+    lower.eid_index = 1;
+    lower.eid = "0001:0000:0000:0001:0000:0000:0000:0000";
+    auto middle = rmCapableDevice();
+    middle.topology_name = "ub:fake0:eid2";
+    middle.eid_index = 2;
+    middle.eid = "0001:0000:0000:0002:0000:0000:0000:0000";
+    auto other = rmCapableDevice();
+    other.topology_name = "ub:fake1:eid5";
+    other.native_device_name = "fake1";
+    other.native_device_path = "/sys/class/ubcore/fake1";
+    other.eid_index = 5;
+    other.eid = "0002:0000:0000:0005:0000:0000:0000:0000";
+    std::vector<DeviceInfo> discovered{higher, other, middle, lower};
+    std::vector<DeviceIdentity> identities;
+    ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities).ok());
+    ASSERT_EQ(identities.size(), 2U);
+    EXPECT_EQ(identities[0].native_device_path, lower.native_device_path);
+    EXPECT_EQ(identities[0].eid_index, 1U);
+    EXPECT_EQ(identities[1].native_device_path, other.native_device_path);
+    EXPECT_EQ(identities[1].eid_index, 5U);
+
+    ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 2).ok());
+    ASSERT_EQ(identities.size(), 3U);
+    EXPECT_EQ(identities[0].eid_index, 1U);
+    EXPECT_EQ(identities[1].eid_index, 2U);
+    EXPECT_EQ(identities[2].eid_index, 5U);
+    ASSERT_TRUE(resolveDeviceKindIdentities(identities, discovered).ok());
+    const auto limited_candidates = physicalDevices(discovered);
+    ASSERT_EQ(limited_candidates.size(), 3U);
+    EXPECT_EQ(limited_candidates[0].topology_name, other.topology_name);
+    EXPECT_EQ(limited_candidates[1].topology_name, middle.topology_name);
+    EXPECT_EQ(limited_candidates[2].topology_name, lower.topology_name);
+
+    ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 3).ok());
+    ASSERT_EQ(identities.size(), 4U);
+    EXPECT_EQ(identities[0].eid_index, 1U);
+    EXPECT_EQ(identities[1].eid_index, 2U);
+    EXPECT_EQ(identities[2].eid_index, 3U);
+    EXPECT_EQ(identities[3].eid_index, 5U);
+
+    ASSERT_TRUE(resolveDeviceKindIdentities(identities, discovered).ok());
+    const auto candidates = physicalDevices(discovered);
+    ASSERT_EQ(candidates.size(), 4U);
+    EXPECT_EQ(candidates[0].topology_name, higher.topology_name);
+    EXPECT_EQ(candidates[1].topology_name, other.topology_name);
+    EXPECT_EQ(candidates[2].topology_name, middle.topology_name);
+    EXPECT_EQ(candidates[3].topology_name, lower.topology_name);
+
+    EXPECT_TRUE(collectLocalDeviceIdentities(discovered, identities, 0)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(identities.empty());
+}
+
 TEST(UbAutoImportTest, CollectSkipsIncompleteAndFailsClosedWhenNone) {
     auto incomplete = rmCapableDevice();
     incomplete.eid.clear();
@@ -512,6 +572,21 @@ TEST(UbAutoImportTest, CollectSkipsIncompleteAndFailsClosedWhenNone) {
         collectLocalDeviceIdentities({incomplete, complete}, identities).ok());
     ASSERT_EQ(identities.size(), 1U);
     EXPECT_EQ(identities.front().eid, complete.eid);
+}
+
+TEST(UbAutoImportTest, CollectSkipsBondingBeforeApplyingEidLimit) {
+    auto bonding = rmCapableDevice();
+    bonding.eid_index = 0;
+    bonding.kind = DeviceKind::BONDING;
+    auto physical = rmCapableDevice();
+    physical.eid_index = 1;
+    physical.eid = "0001:0000:0000:0001:0000:0000:0000:0000";
+
+    std::vector<DeviceIdentity> identities;
+    ASSERT_TRUE(
+        collectLocalDeviceIdentities({bonding, physical}, identities, 1).ok());
+    ASSERT_EQ(identities.size(), 1U);
+    EXPECT_EQ(identities.front().eid_index, 1U);
 }
 
 TEST(UbAutoImportTest, DeviceIdentitiesToJsonMatchesManualSchema) {
@@ -645,8 +720,16 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
 // ---------------------------------------------------------------------------
 
 TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
+    auto higher = rmCapableDevice();
+    higher.topology_name = "ub:fake0:eid2";
+    higher.eid_index = 2;
+    higher.eid = "0001:0000:0000:0002:0000:0000:0000:0000";
+    auto middle = rmCapableDevice();
+    middle.topology_name = "ub:fake0:eid1";
+    middle.eid_index = 1;
+    middle.eid = "0001:0000:0000:0001:0000:0000:0000:0000";
     auto adapter = std::make_shared<AutoImportAdapter>(
-        std::vector<DeviceInfo>{rmCapableDevice()});
+        std::vector<DeviceInfo>{higher, middle, rmCapableDevice()});
     auto topology = fakeTopology();
     auto control = std::make_shared<ControlService>("p2p", "", nullptr);
     uint16_t port = 0;
@@ -658,6 +741,7 @@ TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     // fail the FromConfig gate here; auto-import must fill the gap.
     auto config = std::make_shared<Config>();
     applyRmLegacyDefaults(*config);
+    config->set("transports/ub/auto_import/eids_per_device", 2);
 
     UbTransport transport(adapter);
     std::string mutable_segment_name = segment_name;
@@ -670,7 +754,7 @@ TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     const auto injected = config->get<nlohmann::json>(
         "transports/ub/device_identities", nlohmann::json());
     ASSERT_TRUE(injected.is_array());
-    ASSERT_EQ(injected.size(), 1U);
+    ASSERT_EQ(injected.size(), 2U);
     const auto device = rmCapableDevice();
     EXPECT_EQ(injected.front().at("native_device_name"),
               device.native_device_name);
@@ -681,6 +765,8 @@ TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     EXPECT_EQ(injected.front().at("transport_modes"),
               device.capabilities.transport_modes);
     EXPECT_EQ(injected.front().at("kind"), "physical");
+    EXPECT_EQ(injected[1].at("eid_index"), 1U);
+    EXPECT_EQ(injected[1].at("eid"), middle.eid);
 
     EXPECT_TRUE(transport.uninstall().ok());
 }

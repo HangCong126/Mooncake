@@ -231,6 +231,9 @@ struct UbParams {
     std::vector<DeviceIdentity> device_identities;
     bool numa_affinity = false;
     bool electrical_network = true;
+    // Auto-import keeps this many lowest-index EIDs per physical device.
+    // Explicit device_identities remain authoritative.
+    uint32_t auto_import_eids_per_device = 1;
     // yuanhao-1113 carried bonding_mode/bonding_level here. This deployment
     // does not use bonding devices: the physical-device requirement above is
     // the only selection policy, and the adapter keeps its own hardcoded
@@ -336,6 +339,8 @@ struct UbParams {
                               parsed.numa_affinity));
         CHECK_STATUS(readBool(config, "transports/ub/electrical_network", true,
                               parsed.electrical_network));
+        CHECK_STATUS(
+            ReadAutoImportEidLimit(config, parsed.auto_import_eids_per_device));
         if (parsed.physical_only && parsed.device_identities.empty()) {
             return Status::InvalidArgument(
                 "transports/ub/physical_only requires device_identities");
@@ -533,6 +538,19 @@ struct UbParams {
             return Status::InvalidArgument(
                 "transports/ub/runtime_profile must be rc_legacy, rm_legacy or "
                 "rm_pool");
+        }
+        // RM pool shares one JFC per Context across all send and receive
+        // Jettys, and one poller can service every Context's JFC. Keep the
+        // RC/RM legacy defaults and allow explicit scaling overrides.
+        if (parsed.runtime_profile == UbRuntimeProfile::kRmPool) {
+            if (config.get<json>("transports/ub/jfc_per_context", json())
+                    .is_null()) {
+                parsed.jfc_per_context = 1;
+            }
+            if (config.get<json>("transports/ub/poller_count", json())
+                    .is_null()) {
+                parsed.poller_count = 1;
+            }
         }
         std::string trans_mode;
         CHECK_STATUS(readStringEnum(config, "transports/ub/trans_mode", "rc",
@@ -834,6 +852,12 @@ struct UbParams {
 
         output = std::move(parsed);
         return Status::OK();
+    }
+
+    static Status ReadAutoImportEidLimit(const Config& config,
+                                         uint32_t& output) {
+        return readPositive(config, "transports/ub/auto_import/eids_per_device",
+                            1U, output);
     }
 
     // W3 data-path gate (D-2): the pooled admission path is entered if and

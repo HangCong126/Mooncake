@@ -49,7 +49,8 @@ class AsyncColdResolveScheduler;
 struct EndpointResolveRequest {
     UbContextPtr local_context;
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
-    const SegmentDesc* remote_segment{nullptr};
+    // A queued bootstrap can outlive the route and its cache entry.
+    std::shared_ptr<const SegmentDesc> remote_segment;
     Topology::NicID remote_topology_id{-1};
     uint64_t segment_generation{0};
 };
