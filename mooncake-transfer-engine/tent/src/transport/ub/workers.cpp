@@ -1,3 +1,4 @@
+#include "transfer_spdiag.h"
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
@@ -1497,6 +1498,8 @@ void UbWorkers::deferPending(const PendingSlice& pending, DeferReason reason,
 }
 
 Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
+    mooncake::transfer_diag::Scope perf_scope_SD_TENT_ROUTE(
+        PerfKey::SD_TENT_ROUTE);
     // Metadata sub-phase checkpoints for traced tasks: segment descriptor
     // resolved from cache -> buffer found -> metadata decoded -> remote
     // devices ordered.
@@ -1724,6 +1727,8 @@ Status UbWorkers::chooseAndResolveEndpoint(
     std::shared_ptr<UbEndpoint>& endpoint, UbPostPath& path,
     QuotaReservation& reservation, DeferPlan* plan,
     UbPathVersion* path_version) {
+    mooncake::transfer_diag::Scope perf_scope_SD_TENT_SELECT(
+        PerfKey::SD_TENT_SELECT);
     struct Candidate {
         std::shared_ptr<UbEndpoint> endpoint;
         UbPostPath path;
@@ -3963,6 +3968,8 @@ std::shared_ptr<UbWorkers::BusinessRecord> UbWorkers::findRecord(
 
 void UbWorkers::releaseOwnerResources(BusinessRecord& record,
                                       OwnerDisposition disposition) {
+    mooncake::transfer_diag::Scope perf_scope_SD_TENT_RELEASE(
+        PerfKey::SD_TENT_RELEASE);
     // Exactly one call per record: the gate's claim bit already guaranteed it
     // (W3-IN-1). Order is fixed: endpoint accounting, quota, pool member,
     // credit, K slot (design §10.1).
