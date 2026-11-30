@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -4769,6 +4770,53 @@ TEST(UbRmPoolTest, PooledInstallRejectsConflictingFrozenNodeQuotaLimit) {
     EXPECT_EQ(again->snapshot().limit, 8U)
         << "the first limit stays authoritative";
     NodeTargetQuota::resetRegistryForTest();
+}
+
+TEST(UbColdResolveSchedulerTest, QueuedResolveRetainsRemoteSegmentSnapshot) {
+    class DeferredExecutor final : public UbPathControlExecutor {
+       public:
+        bool enqueue(std::function<void()> work) override {
+            queued = std::move(work);
+            return true;
+        }
+
+        std::function<void()> queued;
+    };
+    auto executor = std::make_shared<DeferredExecutor>();
+    std::shared_ptr<AsyncColdResolveScheduler> scheduler;
+    bool resolved = false;
+    ASSERT_TRUE(
+        AsyncColdResolveScheduler::create(
+            executor,
+            [&](const EndpointResolveRequest& request,
+                std::shared_ptr<UbEndpoint>&) {
+                EXPECT_EQ(request.remote_segment->name, "peer");
+                EXPECT_TRUE(
+                    request.remote_segment->getMemory().buffers.empty());
+                resolved = true;
+                return Status::OK();
+            },
+            1, 0, scheduler)
+            .ok());
+
+    std::weak_ptr<const SegmentDesc> snapshot;
+    {
+        auto segment = std::make_shared<SegmentDesc>();
+        segment->type = SegmentType::Memory;
+        segment->name = "peer";
+        snapshot = segment;
+        EndpointResolveRequest request;
+        request.remote_segment = std::move(segment);
+        ASSERT_TRUE(scheduler->request(request));
+    }
+
+    auto work = std::exchange(executor->queued, {});
+    ASSERT_TRUE(work);
+    ASSERT_FALSE(snapshot.expired());
+    work();
+    EXPECT_TRUE(resolved);
+    work = nullptr;
+    EXPECT_TRUE(snapshot.expired());
 }
 
 // C03 async bootstrap seam: request() must be non-blocking, coalesce an

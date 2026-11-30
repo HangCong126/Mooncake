@@ -1957,8 +1957,8 @@ Status UbWorkers::chooseAndResolveEndpoint(
         if (candidates.size() >= resolve_limit) break;
         const auto& rail = rails[attempt];
         auto context = context_by_topology_id_.at(rail.local_id);
-        EndpointResolveRequest request{context, pending.target_id,
-                                       route.pin.get(), rail.remote_id,
+        EndpointResolveRequest request{context, pending.target_id, route.pin,
+                                       rail.remote_id,
                                        route.metadata.generation};
         std::shared_ptr<UbEndpoint> candidate_endpoint;
         Status status;
