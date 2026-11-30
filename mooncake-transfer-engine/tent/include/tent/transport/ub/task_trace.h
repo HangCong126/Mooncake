@@ -96,7 +96,7 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
         mooncake::transfer_diag::interval(
             PerfKey::SD_TENT_ENQUEUE, s.queue_locked_ns, s.enqueue_finished_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_RELEASEENDPOINT,
-                                          s.inflight_erased_ns,
+                                          s.inflight_lookup_ns,
                                           s.endpoint_released_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_RELEASEQUOTA,
                                           s.endpoint_released_ns,
@@ -141,9 +141,9 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
                                           s.cqe_seen_ns, s.inflight_locked_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQINFLIGHT,
                                           s.inflight_locked_ns,
-                                          s.inflight_erased_ns);
+                                          s.inflight_lookup_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQRELEASE,
-                                          s.inflight_erased_ns,
+                                          s.inflight_lookup_ns,
                                           s.resources_released_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQRAIL,
                                           s.resources_released_ns,
