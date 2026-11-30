@@ -10,9 +10,16 @@
 #ifndef TENT_TRANSPORT_UB_PROBE_PEER_SOURCE_H_
 #define TENT_TRANSPORT_UB_PROBE_PEER_SOURCE_H_
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <vector>
 
+#include "tent/transport/ub/control_executor.h"
+#include "tent/transport/ub/probe_bootstrap.h"
 #include "tent/transport/ub/probe_peer_handshake.h"
 #include "tent/transport/ub/probe_peer_registry.h"
 #include "tent/transport/ub/probe_topology.h"
@@ -20,6 +27,53 @@
 namespace mooncake {
 namespace tent {
 namespace ub {
+
+class UbEndpoint;
+
+// Learns the exact NIC pairs that completed a business RM handshake.
+class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
+   public:
+    using HandshakeRpc =
+        std::function<Status(const std::string&, const ProbeBootstrapRequest&,
+                             ProbeBootstrapResponse&)>;
+
+    ConnectedProbePeerSource(StandaloneProbeResourceProvider& provider,
+                             const ProbeParams& params, size_t max_paths,
+                             HandshakeRpc rpc);
+    ~ConnectedProbePeerSource() override;
+
+    Status start();
+    void stop();
+    void observe(const std::shared_ptr<UbEndpoint>& endpoint,
+                 const SegmentDesc& segment, uint64_t peer_incarnation);
+    Status snapshot(std::vector<ProbePeerDescriptor>& descriptors) override;
+
+   private:
+    struct Path {
+        std::weak_ptr<UbEndpoint> endpoint;
+        uint64_t endpoint_generation{0};
+        std::string peer;
+        std::string rpc_addr;
+        std::string remote_nic_name;
+        std::string remote_eid;
+        uint64_t peer_incarnation{0};
+        uint64_t topology_epoch{0};
+        uint64_t next_refresh_ns{0};
+        uint64_t retry_delay_ns{0};
+        std::optional<ProbePeerDescriptor> descriptor;
+    };
+
+    void refresh();
+    StandaloneProbeResourceProvider& provider_;
+    const ProbeParams params_;
+    const size_t max_paths_;
+    const HandshakeRpc rpc_;
+    ThreadedControlExecutor executor_{"ub-connected-probe"};
+    std::atomic<bool> running_{false};
+    std::mutex mutex_;
+    std::map<ProbePathKey, Path> paths_;
+    bool dirty_{false};
+};
 
 class BootstrapProbePeerSource final : public ProbePeerDescriptorSource {
    public:

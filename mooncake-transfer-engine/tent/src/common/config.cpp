@@ -242,14 +242,12 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     //                chosen by the JSON config (rm_pool or rm_legacy,
     //                including its pool tuning) is preserved, and only
     //                RC-oriented configs default to rm_legacy;
-    //   rm_pool   -> trans_mode=rm, runtime_profile=rm_pool plus the gate
-    //                keys the pooled profile requires (jetty_pool.enable,
-    //                probe.enabled); the jetty_pool.force_disable brake is
-    //                left untouched and still wins;
+    //   rm_pool   -> trans_mode=rm, runtime_profile=rm_pool and
+    //                jetty_pool.enable=true;
     //   rm_legacy -> trans_mode=rm, runtime_profile=rm_legacy; the dedicated
     //                escape channel from rm_pool, which neutralizes the
-    //                pooled keys so a pooled JSON config can never conflict
-    //                with the escaped rm_legacy runtime.
+    //                pool switch when escaping a pooled JSON config.
+    // Probe enablement is controlled by the TENT config in either RM mode.
     // Applied after MC_TENT_CONF so the env var takes precedence over the
     // trans_mode hardcoded in the JSON config; an unset or empty env keeps
     // the JSON value. Invalid values fail fast here with a clear error
@@ -280,12 +278,10 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                     config.setFromString("transports/ub/runtime_profile",
                                          "rm_pool");
                     config.set("transports/ub/jetty_pool/enable", true);
-                    config.set("transports/ub/probe/enabled", true);
                 } else if (mode == "rm_legacy") {
                     config.setFromString("transports/ub/runtime_profile",
                                          "rm_legacy");
                     config.set("transports/ub/jetty_pool/enable", false);
-                    config.set("transports/ub/probe/enabled", false);
                 } else {
                     // mode == "rm": keep the RM-family profile selected by
                     // the JSON config; the default for RC-oriented configs

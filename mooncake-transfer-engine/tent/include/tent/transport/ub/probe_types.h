@@ -402,8 +402,10 @@ struct ProbeParams {
     // converged.
     bool enforce_adjacency{true};
     // ProbeLinkManager accepts a zero-edge graph at install and adds edges
-    // incrementally. Derived from the declaration, never configured directly.
+    // incrementally.
     bool dynamic_edges{false};
+    // Verify healthy business endpoints as well as links under recovery.
+    bool monitor_connected_paths{false};
     ProbeHandshakeParams handshake;
     ProbeAdjacencyPolicyParams adjacency_policy;
 

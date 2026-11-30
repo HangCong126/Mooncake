@@ -377,10 +377,10 @@ bool ProbeLinkManager::timeEligibleLocked(const PathVersion& version,
             entry->second.state != EntryState::kQueued) {
             return false;
         }
-    } else if (runtime.health != LinkHealth::kIsolated &&
+    } else if (!params_.monitor_connected_paths &&
+               runtime.health != LinkHealth::kIsolated &&
                runtime.health != LinkHealth::kRecovering) {
-        // ELIGIBLE_UNVERIFIED/HEALTHY never run periodic probes; they are only
-        // verified as part of a campaign.
+        // The declared graph keeps its campaign-only policy on healthy paths.
         return false;
     }
     return true;
@@ -751,6 +751,10 @@ void ProbeLinkManager::onPostResult(const std::shared_ptr<ProbeRecord>& record,
                         << "UB probe verification abandoned after "
                         << rejections << " retryable post rejections: "
                         << probeKeyText(record->key);
+                    if (params_.monitor_connected_paths) {
+                        runtime->post_rejections = 0;
+                        runtime->next_probe_ns = now + params_.backoffMaxNs();
+                    }
                 } else {
                     const uint32_t shift = std::min<uint32_t>(rejections, 4);
                     runtime->next_probe_ns =
@@ -1028,6 +1032,9 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
             if (test_probe) ++stats_.probe_test_ok;
             if (runtime.health == LinkHealth::kHealthy) {
                 // Normal verification on a healthy path: no repeated publish.
+                if (params_.monitor_connected_paths) {
+                    runtime.next_probe_ns = now_ns + params_.intervalNs();
+                }
                 return;
             }
             if (runtime.health == LinkHealth::kIsolated) {
@@ -1039,6 +1046,9 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                     << "UB probe path recovered: " << pathText(version);
                 publishHealthyLocked(version, runtime, "probe_success",
                                      effects);
+                if (params_.monitor_connected_paths) {
+                    runtime.next_probe_ns = now_ns + params_.intervalNs();
+                }
             } else {
                 // Probe proved liveness, but an external gate is closed:
                 // stay RECOVERING and keep proving liveness on the normal

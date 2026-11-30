@@ -383,6 +383,14 @@ class AutoImportAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
+    Status post(const JettyPtr& jetty, const RemoteJettyInfo& target,
+                const WorkRequest& request, size_t& posted_count) override {
+        WorkRequest probe = request;
+        probe.target = std::make_shared<FakeRemoteTarget>(
+            target.eid, target.uasid, target.id);
+        return post(jetty, {probe}, posted_count);
+    }
+
     uint64_t importCalls() const {
         return import_calls_.load(std::memory_order_relaxed);
     }
@@ -881,7 +889,7 @@ TEST(UbAutoImportTest, AutoImportPersistsToConfigSourceFile) {
 // End-to-end: RM self read/write with zero manual identity configuration
 // ---------------------------------------------------------------------------
 
-TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
+void runRmSelfReadWriteWithoutManualIdentities(bool probe_enabled) {
     auto device = rmCapableDevice();
     auto adapter =
         std::make_shared<AutoImportAdapter>(std::vector<DeviceInfo>{device});
@@ -916,6 +924,11 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     config->set("transports/ub/max_retries", 1);
     config->set("transports/ub/slice_timeout_ms", 1000);
     config->set("transports/ub/endpoint_cooldown_ms", 100);
+    if (probe_enabled) {
+        config->set("transports/ub/probe/enabled", true);
+        config->set("transports/ub/probe/interval_ms", 50);
+        config->set("transports/ub/probe/timeout_ms", 50);
+    }
     // Note: no device_identities anywhere. Install must auto-import them and
     // the RM bootstrap must anchor the peer identity from the published
     // segment metadata.
@@ -925,6 +938,10 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     ASSERT_TRUE(
         transport.install(mutable_segment_name, control, topology, config)
             .ok());
+    if (probe_enabled) {
+        EXPECT_EQ(transport.probeLinkCount(), 0U);
+        EXPECT_EQ(transport.probeLinkStats().probe_scheduled, 0U);
+    }
 
     std::array<char, 64> source{};
     std::array<char, 64> target{};
@@ -957,6 +974,13 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     request.opcode = Request::WRITE;
     request.source = source.data();
     request.target_id = LOCAL_SEGMENT_ID;
+    if (probe_enabled) {
+        // Open the loopback as a named peer: the posting side learns the
+        // exact path from a normal RM bootstrap, with no topology config.
+        ASSERT_TRUE(control->segmentManager()
+                        .openRemote(request.target_id, segment_name)
+                        .ok());
+    }
     request.target_offset = reinterpret_cast<uint64_t>(target.data());
     request.length = source.size();
     ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
@@ -972,6 +996,16 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     EXPECT_EQ(transfer.s, COMPLETED);
     EXPECT_EQ(transfer.transferred_bytes, source.size());
     EXPECT_EQ(source, target);
+    if (probe_enabled) {
+        const auto probe_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (transport.probeLinkStats().probe_success < 2 &&
+               std::chrono::steady_clock::now() < probe_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_EQ(transport.probeLinkCount(), 1U);
+        EXPECT_GE(transport.probeLinkStats().probe_success, 2U);
+    }
     EXPECT_GE(adapter->rmPostCalls(), 1U)
         << "the RM data plane must post with an explicit imported target";
     EXPECT_EQ(adapter->bindJettyCalls(), 0U)
@@ -983,6 +1017,14 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     EXPECT_TRUE(transport.uninstall().ok());
     EXPECT_GE(adapter->unimportCalls(), adapter->importCalls())
         << "every imported target must be unimported before uninstall ends";
+}
+
+TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
+    runRmSelfReadWriteWithoutManualIdentities(false);
+}
+
+TEST(UbAutoImportTest, ProbeSwitchMonitorsOnlyAnEstablishedRmPath) {
+    runRmSelfReadWriteWithoutManualIdentities(true);
 }
 
 }  // namespace

@@ -1155,27 +1155,31 @@ struct UbTransport::Impl {
             });
         callback_installed = true;
 
-        // Probe assembly (design §13.3). Probing is disabled by default; when
-        // enabled, the pooling side must supply a complete graph and a poster,
-        // otherwise installation fails fast instead of degrading silently.
+        // Without a declaration or an injected provider, start with local
+        // probe resources and learn edges as business RM endpoints connect.
         std::vector<ub::ProbeJfcSlot> probe_jfcs;
         if (params.probe.enabled) {
             if (!probe_provider || !probe_poster) {
+                const bool learn_connected =
+                    !probe_topology->declared() && probe_peer_source == nullptr;
+                if (learn_connected) {
+                    if (!rm_runtime ||
+                        params.probe.jfc_mode != ub::ProbeJfcMode::kDedicated) {
+                        return failInstall(Status::InvalidArgument(
+                            "automatic UB probing requires RM and a dedicated "
+                            "probe JFC" LOC_MARK));
+                    }
+                    params.probe.provider = ub::ProbeProviderKind::kStandalone;
+                    params.probe.dynamic_edges = true;
+                    params.probe.monitor_connected_paths =
+                        !params.probe.test_periodic_all;
+                }
                 if (params.probe.provider !=
                     ub::ProbeProviderKind::kStandalone) {
                     return failInstall(Status::InvalidArgument(
                         "UB probe is enabled but no probe provider/poster is "
                         "installed; inject one or set "
                         "transports/ub/probe/provider=standalone" LOC_MARK));
-                }
-                // Production declared mode builds its own registry/source;
-                // the injected source remains the test/legacy seam.
-                if (probe_peer_source == nullptr &&
-                    !probe_topology->declared()) {
-                    return failInstall(Status::InvalidArgument(
-                        "UB probe provider=standalone requires declared "
-                        "adjacency or an injected peer descriptor "
-                        "source" LOC_MARK));
                 }
                 auto standalone =
                     std::make_shared<ub::StandaloneProbeResourceProvider>(
@@ -1210,11 +1214,29 @@ struct UbTransport::Impl {
                     if (!bind.ok()) return failInstall(bind);
                     auto prepared = standalone->prepareLocal();
                     if (!prepared.ok()) return failInstall(prepared);
+                } else if (learn_connected) {
+                    std::vector<ub::ProbePortSpec> specs;
+                    specs.reserve(contexts.size());
+                    for (const auto& context : contexts) {
+                        const auto& device = context->deviceInfo();
+                        specs.push_back(ub::ProbePortSpec{
+                            "nic-" + std::to_string(context->topologyId()),
+                            context->topologyId(), device, device.topology_name,
+                            device.native_device_name, device.eid, 1});
+                    }
+                    auto bind = standalone->bindPorts(specs);
+                    if (!bind.ok()) return failInstall(bind);
+                    auto prepared = standalone->prepareLocal();
+                    if (!prepared.ok()) return failInstall(prepared);
+                    connected_probe_source =
+                        std::make_unique<ub::ConnectedProbePeerSource>(
+                            *standalone, params.probe, params.max_endpoints,
+                            ControlClient::probeBootstrapUb);
                 } else {
                     auto discover = standalone->discover();
                     if (!discover.ok()) return failInstall(discover);
                 }
-                if (probe_peer_source == nullptr) {
+                if (probe_peer_source == nullptr && !learn_connected) {
                     std::map<std::string,
                              std::vector<ub::ProbeDeclaredPeerPort>>
                         declared;
@@ -1241,11 +1263,14 @@ struct UbTransport::Impl {
                             probe_topology.get(), probe_registry.get());
                     probe_topology->setPeerRegistry(probe_registry.get());
                 }
-                auto* directory_source =
-                    probe_peer_source != nullptr
-                        ? probe_peer_source
-                        : static_cast<ub::ProbePeerDescriptorSource*>(
-                              probe_source.get());
+                auto* directory_source = probe_peer_source;
+                if (directory_source == nullptr) {
+                    directory_source =
+                        learn_connected
+                            ? static_cast<ub::ProbePeerDescriptorSource*>(
+                                  connected_probe_source.get())
+                            : probe_source.get();
+                }
                 probe_directory =
                     std::make_shared<ub::HandshakeProbePeerDirectory>(
                         adapter, standalone->contexts(), directory_source);
@@ -1350,6 +1375,10 @@ struct UbTransport::Impl {
                     }
                 }
                 status = probe_coordinator->start();
+                if (!status.ok()) return failInstall(status);
+            }
+            if (connected_probe_source) {
+                status = connected_probe_source->start();
                 if (!status.ok()) return failInstall(status);
             }
         }
@@ -1506,6 +1535,7 @@ struct UbTransport::Impl {
         }
         // Fence the control plane before any probe resource is released.
         if (probe_coordinator) probe_coordinator->stop();
+        if (connected_probe_source) connected_probe_source->stop();
         // Stop interface-7 rebuilds before draining workers: a retire during
         // teardown must stay a record, not create resources that are about to
         // be destroyed.
@@ -1551,6 +1581,7 @@ struct UbTransport::Impl {
         if (probe_directory) (void)probe_directory->shutdown();
         probe_provider.reset();
         probe_directory.reset();
+        connected_probe_source.reset();
         probe_source.reset();
         probe_registry.reset();
         probe_topology.reset();
@@ -1918,6 +1949,10 @@ struct UbTransport::Impl {
             return status;
         }
         recordReadyEndpoint(endpoint);
+        if (connected_probe_source && response.rm) {
+            connected_probe_source->observe(endpoint, *request.remote_segment,
+                                            response.rm->node_incarnation);
+        }
         return Status::OK();
     }
 
@@ -2276,6 +2311,7 @@ struct UbTransport::Impl {
     ub::ProbePeerDescriptorSource* probe_peer_source{nullptr};
     std::unique_ptr<ub::ProbePeerRegistry> probe_registry;
     std::unique_ptr<ub::BootstrapProbePeerSource> probe_source;
+    std::unique_ptr<ub::ConnectedProbePeerSource> connected_probe_source;
     std::shared_ptr<ub::HandshakeProbePeerDirectory> probe_directory;
     std::unique_ptr<ub::ProbePeerCoordinator> probe_coordinator;
     std::shared_ptr<ub::ProbeResourceProvider> probe_provider;

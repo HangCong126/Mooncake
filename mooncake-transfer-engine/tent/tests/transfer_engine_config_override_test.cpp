@@ -531,6 +531,7 @@ TEST(TransferEngineConfigOverrideTest,
      UrmaTransModeRmPoolValueSelectsPooledRuntime) {
     EnvVarGuard conf_guard("MC_TENT_CONF",
                            R"({"transports":{"ub":{"trans_mode":"rc",)"
+                           R"("probe":{"enabled":false},)"
                            R"("device_identities":[{)"
                            R"("native_device_name":"ubma_0",)"
                            R"("native_device_path":"/dev/uburma/0",)"
@@ -544,7 +545,7 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rm");
     EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rm_pool");
     EXPECT_TRUE(config.get("transports/ub/jetty_pool/enable", false));
-    EXPECT_TRUE(config.get("transports/ub/probe/enabled", false));
+    EXPECT_FALSE(config.get("transports/ub/probe/enabled", true));
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
 
     ub::UbParams params;
@@ -580,7 +581,7 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rm_legacy");
     // Pooled keys are neutralized so rm_legacy cannot trip the pool gates.
     EXPECT_FALSE(config.get("transports/ub/jetty_pool/enable", true));
-    EXPECT_FALSE(config.get("transports/ub/probe/enabled", true));
+    EXPECT_TRUE(config.get("transports/ub/probe/enabled", false));
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
     // force_disable is the only residual jetty_pool key: the escape branch
     // leaves the operator brake untouched (it is inert under rm_legacy and
