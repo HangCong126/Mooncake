@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "tent/common/utils/string_builder.h"
 #include "tent/transport/ub/endpoint.h"
 #include "tent/transport/ub/identity_import.h"
 #include "tent/transport/ub/slice.h"
