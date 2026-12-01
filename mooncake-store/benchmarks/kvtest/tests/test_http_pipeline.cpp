@@ -1,5 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/read_until.hpp>
+#include <asio/streambuf.hpp>
+#include <asio/write.hpp>
+
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -168,6 +174,42 @@ TEST(HttpPipelineTest, WriterToReaderOverHttp) {
     EXPECT_GT(sender_stats.submitted, 1u);
     EXPECT_GT(reader_stats.batches, 1u);
     EXPECT_GT(reused_connections, 0u);
+}
+
+// A peer that sends half a response header and then stalls must not park the
+// client in an unbounded synchronous read: the whole header read is bounded by
+// the client timeout, so Send() returns an error instead of hanging shutdown.
+TEST(HttpPipelineTest, PartialHeaderPeerTimesOut) {
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(
+        io, asio::ip::tcp::endpoint(asio::ip::tcp::v4(), 0));
+    const int port = acceptor.local_endpoint().port();
+    std::thread peer([&acceptor] {
+        asio::ip::tcp::socket socket(acceptor.get_executor());
+        asio::error_code ec;
+        acceptor.accept(socket, ec);
+        if (ec) return;
+        asio::streambuf request;
+        asio::read_until(socket, request, "\r\n\r\n", ec);
+        const char half[] = "HTTP/1.1 200 OK\r\nContent-";
+        asio::write(socket, asio::buffer(half, sizeof(half) - 1), ec);
+        // Hold the connection open without completing the header.
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        socket.close(ec);
+    });
+
+    NotifyHttpClient client(1);
+    std::string error;
+    const auto start = std::chrono::steady_clock::now();
+    const bool ok = client.Send("http://127.0.0.1:" + std::to_string(port),
+                                "POST", "/notify", "{}", &error);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    peer.join();
+
+    EXPECT_FALSE(ok);
+    EXPECT_LT(elapsed, std::chrono::seconds(5)) << "client did not honour the "
+                                                   "header deadline";
+    EXPECT_NE(error.find("timeout"), std::string::npos) << error;
 }
 
 }  // namespace mooncake::kvtest

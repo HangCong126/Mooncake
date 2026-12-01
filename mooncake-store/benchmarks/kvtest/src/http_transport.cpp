@@ -74,6 +74,72 @@ void SetSocketTimeout(SocketHandle socket, int option, int seconds) {
 #endif
 }
 
+// Read into `buffer` until `delim` is present, bounded by `timeout_s`.
+// PollReadable only proves that *some* bytes arrived: a peer that sends a
+// partial header and then stalls would otherwise park in a synchronous
+// read_until() forever.
+bool ReadUntilDeadline(asio::ip::tcp::socket &socket, asio::streambuf &buffer,
+                       const char *delim, int timeout_s) {
+    constexpr size_t kMaxBuffered = 64 * 1024;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
+    for (;;) {
+        const auto data = buffer.data();
+        const std::string have(asio::buffers_begin(data),
+                               asio::buffers_end(data));
+        if (have.find(delim) != std::string::npos) return true;
+        if (have.size() > kMaxBuffered) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto remaining_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        if (!PollReadable(socket.native_handle(), std::min(remaining_ms, 200)))
+            continue;
+        asio::error_code ec;
+        const size_t n = socket.read_some(buffer.prepare(4096), ec);
+        buffer.commit(n);
+        if (ec || n == 0) return false;
+    }
+}
+
+// Read exactly `length` body bytes, bounded by `timeout_s`. Consumes whatever
+// the header read already buffered, then keeps polling so a stalled peer
+// cannot block shutdown.
+bool ReadBodyDeadline(asio::ip::tcp::socket &socket, asio::streambuf &buffer,
+                      size_t length, int timeout_s, std::string *body) {
+    body->assign(length, '\0');
+    if (length == 0) return true;
+    size_t copied = 0;
+    {
+        std::istream input(&buffer);
+        while (copied < length && buffer.size() > 0) {
+            input.read(body->data() + copied,
+                       static_cast<std::streamsize>(length - copied));
+            const auto read = static_cast<size_t>(input.gcount());
+            if (read == 0) break;
+            copied += read;
+        }
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
+    while (copied < length) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto remaining_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        if (!PollReadable(socket.native_handle(), std::min(remaining_ms, 200)))
+            continue;
+        asio::error_code ec;
+        const size_t n = socket.read_some(
+            asio::buffer(body->data() + copied, length - copied), ec);
+        if (ec || n == 0) return false;
+        copied += n;
+    }
+    return true;
+}
+
 struct Endpoint {
     std::string host;
     std::string port;
@@ -535,19 +601,14 @@ bool NotifyHttpClient::Send(const std::string &peer,
 
         stage = "read-headers";
         // A peer that is itself wedged in shutdown may accept the request but
-        // never answer; bound the header wait so NotifySender::Stop()/Drain()
-        // cannot hang on an in-flight send.
-        {
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::seconds(impl_->timeout_s);
-            while (!PollReadable(conn->socket.native_handle(), 200)) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    throw std::runtime_error("response header timeout");
-                }
-            }
-        }
+        // never answer, or answer with a partial header then stall. Bound the
+        // whole header read (not just the first byte) so
+        // NotifySender::Stop()/Drain() cannot hang on an in-flight send.
         asio::streambuf response;
-        asio::read_until(conn->socket, response, "\r\n\r\n");
+        if (!ReadUntilDeadline(conn->socket, response, "\r\n\r\n",
+                               impl_->timeout_s)) {
+            throw std::runtime_error("response header timeout");
+        }
         std::istream input(&response);
         std::string status_line;
         std::getline(input, status_line);
@@ -577,7 +638,14 @@ bool NotifyHttpClient::Send(const std::string &peer,
         std::string response_body;
         if (content_length > 0) {
             stage = "read-body";
-            ReadBody(conn->socket, response, content_length, &response_body);
+            constexpr size_t kMaxResponseBody = 16 * 1024 * 1024;
+            if (content_length > kMaxResponseBody) {
+                throw std::runtime_error("response body too large");
+            }
+            if (!ReadBodyDeadline(conn->socket, response, content_length,
+                                  impl_->timeout_s, &response_body)) {
+                throw std::runtime_error("response body timeout");
+            }
         }
         if (status == 200) {
             ok = true;
