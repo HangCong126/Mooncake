@@ -54,6 +54,17 @@ configuration without connecting to Mooncake:
   workers. An HTTP handler only parses and enqueues a notification; a worker
   runs `notify_pipeline` independently.
 - `notify_threads` controls the writer's bounded outbound task pool.
+- Notifications default to asynchronous, bounded, drop-on-full delivery,
+  matching yuanrong kvtest. A full reader queue acknowledges and counts the
+  dropped notification; an acknowledgement does not guarantee a read occurred.
+  Normal shutdown discards queued notification work and joins active workers.
+  Explicit `/pause` and `/drain` still drain work for measurement boundaries.
+  The optional `notify_async=false` mode waits for its own batch, not global
+  completions; `notify_overflow=block` remains an explicit compatibility mode.
+  Mooncake-Performance generates 100 sender workers and queue capacity 65536
+  by default. Override these using `kvtest.notify_threads`,
+  `kvtest.notify_queue_max`, `kvtest.notify_async`, and `kvtest.notify_overflow`;
+  Python pipeline `writer.notify_*` options do not control the C++ runner.
 - `notify_transport=rpc` uses YLT `coro_rpc` and `notify_rpc_port`; `http` uses
   keep-alive GET/POST notifications. `notify_rpc_connections_per_peer`,
   `notify_rpc_reuse_limit`, and `notify_rpc_timeout_ms` tune the RPC client.

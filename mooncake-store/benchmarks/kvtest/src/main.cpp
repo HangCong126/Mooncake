@@ -659,9 +659,8 @@ int main(int argc, char **argv) {
     // are waiting on our keep-alive readers observe EOF and can exit too
     // (breaks the mutual-wait deadlock between shutting-down instances).
     if (http_client) http_client->CloseIdle();
-    LOG(INFO) << "mooncake_kvtest shutdown: draining reader dispatcher";
+    LOG(INFO) << "mooncake_kvtest shutdown: stopping reader dispatcher";
     if (dispatcher) {
-        dispatcher->Drain(std::chrono::seconds(5));
         dispatcher->StopNow();
         dispatcher->Stop();
     }
