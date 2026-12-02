@@ -71,11 +71,11 @@ std::optional<Topology::NicID> remoteNicForEid(const Topology& topology,
 EidScope eidScopeForEid(std::string_view eid) {
     EidScope scope;
     if (!isCanonicalEid(eid)) return scope;
-    // Eight groups of four hex digits. Reachability is scoped to the subnet,
-    // i.e. the first three groups (14 characters including separators); the
-    // remaining groups identify the device/interface inside that subnet. The
-    // key is lowered so the comparison is case-insensitive.
-    scope.key = lowerAscii(eid.substr(0, 14));
+    // Eight groups of four hex digits. Match the first two groups and the
+    // final two digits of the third group; its first two digits may differ.
+    // Lowercase the key so the comparison is case-insensitive.
+    scope.key = lowerAscii(eid.substr(0, 10));
+    scope.key += lowerAscii(eid.substr(12, 2));
     scope.trusted = true;
     return scope;
 }
@@ -272,9 +272,9 @@ Status ProbeTopology::resolve(const ProbeParams& params,
     }
 
     // INV-4: declared edges must be reachable at install time. The default
-    // EID subnet-prefix scope rejects an edge whose local and remote EIDs are
-    // in different subnets (the first three groups differ) instead of letting
-    // it fail later as a business MEMORY_ERROR.
+    // The EID scope check rejects an edge whose first two groups or final two
+    // digits of the third group differ, before it can fail as a business
+    // MEMORY_ERROR.
     bool scope_mismatch = false;
     std::string first_scope_error;
     for (const auto& [peer_name, edges] : resolved.adjacency_) {

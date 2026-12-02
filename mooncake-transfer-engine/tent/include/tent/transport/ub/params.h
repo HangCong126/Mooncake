@@ -284,10 +284,10 @@ struct UbParams {
     // least this often. 0 disables the cadence (legacy behavior).
     uint32_t defer_reflow_max_gap_ms = 10;
     // A local device may only pair with a remote device in the same EID
-    // reachability scope (df00 <-> df00, df04 <-> df04). Cross-scope WRs come
-    // back as URMA_CR_LOC_ACCESS_ERR, which surfaces as a retryable path fault
-    // and collapses the transfer onto a single rail. Declared adjacency has
-    // its own probe/adjacency_policy/require_same_eid_scope; this switch
+    // reachability scope (first two groups and third-group low byte).
+    // Cross-scope WRs can return URMA_CR_LOC_ACCESS_ERR, creating a retryable
+    // path fault and collapsing the transfer onto one rail. Declared adjacency
+    // has its own probe/adjacency_policy/require_same_eid_scope; this switch
     // covers the legacy local x remote combination path.
     bool require_same_eid_scope = true;
     // F6d: allow replaying a timed-out WRITE. Fixed-length byte moves are

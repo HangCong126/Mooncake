@@ -87,10 +87,10 @@ enum class RemoteScopeScenario {
     kAllCross,       // both remote devices are in a different scope
 };
 
-// Second local/remote device EID used by the scope tests. Its subnet prefix
-// (first three groups) differs from fakeDevice()'s "0001:..." prefix.
+// Second local/remote device EID used by the scope tests. The third group's
+// final two digits differ from fakeDevice()'s "0001:0000:0000:..." EID.
 constexpr const char* kOtherScopeEid =
-    "0002:0000:0000:0000:0000:0000:0000:4500";
+    "0001:0000:007f:0000:0000:0000:0000:4500";
 
 // Owns one fake URMA data path plus a ProbeLinkManager wired into UbWorkers.
 struct ProbeWorkersEnv {

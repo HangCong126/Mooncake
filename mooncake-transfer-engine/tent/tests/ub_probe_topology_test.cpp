@@ -241,34 +241,36 @@ TEST(UbProbeTopologyTest, ApplyUbNicKindsPublishesTrustedKind) {
         "unknown");
 }
 
-TEST(UbProbeTopologyTest, EidScopeUsesTheSubnetPrefix) {
-    // The scope key is the first three groups; the trailing groups identify the
-    // device/interface inside the subnet and do not affect the scope.
-    const auto same = eidScopeForEid("0000:0000:0004:0200:0010:0000:df00:4500");
+TEST(UbProbeTopologyTest, EidScopeUsesFirstTwoGroupsAndThirdGroupLowByte) {
+    // The first two groups and the third group's final two digits define the
+    // scope; the third group's first two digits and later groups may differ.
+    const auto same = eidScopeForEid("0000:0000:003f:0200:0010:0000:df00:4500");
     const auto same_peer =
-        eidScopeForEid("0000:0000:0004:0201:0010:0000:df04:c500");
+        eidScopeForEid("0000:0000:013f:0201:0010:0000:df04:c500");
     const auto other =
-        eidScopeForEid("0000:0000:0005:0200:0010:0000:df00:c500");
+        eidScopeForEid("0000:0000:007f:0200:0010:0000:df00:c500");
     ASSERT_TRUE(same.trusted);
     ASSERT_TRUE(same_peer.trusted);
     ASSERT_TRUE(other.trusted);
-    EXPECT_EQ(same.key, "0000:0000:0004");
+    EXPECT_EQ(same.key, "0000:0000:3f");
     EXPECT_EQ(same.key, same_peer.key);
     EXPECT_NE(same.key, other.key);
     EXPECT_FALSE(eidScopeForEid("bad-eid").trusted);
 }
 
-TEST(UbProbeTopologyTest, SameEidScopeComparesTheSubnetPrefix) {
-    constexpr const char* kSubnetA = "0000:0000:0004:0200:0010:0000:df00:4500";
+TEST(UbProbeTopologyTest, SameEidScopeComparesThirdGroupLowByte) {
+    constexpr const char* kSubnetA = "0000:0000:003f:0200:0010:0000:df00:4500";
     constexpr const char* kSubnetAPeer =
-        "0000:0000:0004:0201:0010:0000:df04:c500";
-    constexpr const char* kSubnetB = "0000:0000:0005:0200:0010:0000:df00:c500";
+        "0000:0000:013f:0201:0010:0000:df04:c500";
+    constexpr const char* kSubnetB = "0000:0000:007f:0200:0010:0000:df00:c500";
 
     EXPECT_TRUE(sameEidScope(kSubnetA, kSubnetAPeer));
     EXPECT_FALSE(sameEidScope(kSubnetA, kSubnetB));
+    EXPECT_FALSE(sameEidScope(
+        kSubnetA, "0000:0001:013f:0200:0010:0000:df00:4500"));
     // Case-insensitive: the scope key is normalized to lower case.
-    EXPECT_TRUE(sameEidScope("0000:0000:000A:0200:0010:0000:df00:4500",
-                             "0000:0000:000a:0201:0010:0000:df04:c500"));
+    EXPECT_TRUE(sameEidScope("0000:0000:00AF:0200:0010:0000:df00:4500",
+                             "0000:0000:01af:0201:0010:0000:df04:c500"));
     // An EID that cannot be parsed must not refuse the pair (compatibility with
     // peers that do not publish it).
     EXPECT_TRUE(sameEidScope("bad-eid", kSubnetB));
@@ -279,11 +281,11 @@ TEST(UbProbeTopologyTest, SameEidScopeComparesTheSubnetPrefix) {
 // exactly the two diagonal (same-scope) pairs.
 TEST(UbProbeTopologyTest, SameEidScopeKeepsOnlyDiagonalPairs) {
     const std::vector<std::string> locals{
-        "0000:0000:0004:0200:0010:0000:df00:4500",
-        "0000:0000:0005:0201:0010:0000:df04:4500"};
+        "0000:0000:003f:0200:0010:0000:df00:4500",
+        "0000:0000:007f:0201:0010:0000:df04:4500"};
     const std::vector<std::string> remotes{
-        "0000:0000:0004:0200:0010:0000:df04:c500",
-        "0000:0000:0005:0200:0010:0000:df00:c500"};
+        "0000:0000:013f:0200:0010:0000:df04:c500",
+        "0000:0000:017f:0200:0010:0000:df00:c500"};
     size_t allowed = 0;
     size_t denied = 0;
     for (const auto& local : locals) {
@@ -302,7 +304,7 @@ TEST(UbProbeTopologyTest, SameEidScopeKeepsOnlyDiagonalPairs) {
 TEST(UbProbeTopologyTest, CrossScopeEdgeFailsInstallUnlessDisabled) {
     Topology local;
     const auto device =
-        makeDevice("local0", "0000:0000:0004:0200:0010:0000:df00:4500", 0);
+        makeDevice("local0", "0000:0000:003f:0200:0010:0000:df00:4500", 0);
     addUbNic(local, device);
 
     auto load = [&](bool require_same_scope, const std::string& remote_eid,
@@ -332,19 +334,19 @@ TEST(UbProbeTopologyTest, CrossScopeEdgeFailsInstallUnlessDisabled) {
     };
 
     ProbeParams same_scope;
-    load(true, "0000:0000:0004:0201:0010:0000:df04:c500", same_scope);
+    load(true, "0000:0000:013f:0201:0010:0000:df04:c500", same_scope);
     ProbeTopology topology;
     EXPECT_TRUE(
         ProbeTopology::resolve(same_scope, {device}, local, topology).ok());
 
     ProbeParams strict;
-    load(true, "0000:0000:0005:0201:0010:0000:df04:c500", strict);
+    load(true, "0000:0000:007f:0201:0010:0000:df04:c500", strict);
     auto status = ProbeTopology::resolve(strict, {device}, local, topology);
     EXPECT_TRUE(status.IsInvalidArgument());
     EXPECT_NE(status.ToString().find("crosses EID scope"), std::string::npos);
 
     ProbeParams relaxed;
-    load(false, "0000:0000:0005:0201:0010:0000:df04:c500", relaxed);
+    load(false, "0000:0000:007f:0201:0010:0000:df04:c500", relaxed);
     EXPECT_TRUE(
         ProbeTopology::resolve(relaxed, {device}, local, topology).ok());
 }

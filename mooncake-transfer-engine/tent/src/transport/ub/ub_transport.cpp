@@ -732,9 +732,9 @@ struct UbTransport::Impl {
                 const auto scope =
                     ub::eidScopeForEid(context->deviceInfo().eid);
                 if (!scope.trusted) continue;
-                // The scope key is the subnet prefix (the first three groups)
-                // and is short enough to log verbatim; truncating it would
-                // alias distinct subnets under the same label.
+                // The scope key contains the first two EID groups and the
+                // final two digits of the third. Log it in full so distinct
+                // scopes remain distinguishable.
                 const std::string& short_scope = scope.key;
                 if (std::find(scopes.begin(), scopes.end(), short_scope) ==
                     scopes.end()) {
