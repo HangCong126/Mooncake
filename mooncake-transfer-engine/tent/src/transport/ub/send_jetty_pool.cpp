@@ -88,7 +88,14 @@ SendJettyPool::SendJettyPool(std::shared_ptr<UrmaAdapter> adapter,
     // list has already stored every dependency before the body runs. A failed
     // thread start degrades to synchronous destruction / demand-driven
     // creation instead of terminating the process later (RC-06).
-    startWorkers();
+    //
+    // A pool without a JFC can never create a member (the JFC rotation below
+    // divides by jfcs_.size()), so its refill thread must not start at all:
+    // demand-driven tryLease() rejects such a pool before any division.
+    const bool attachable = adapter_ != nullptr && context_handle_ != nullptr &&
+                            !jfcs_.empty() && budget_ != nullptr &&
+                            credits_ != nullptr;
+    if (attachable) startWorkers();
 }
 
 SendJettyPool::~SendJettyPool() {
@@ -263,6 +270,15 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
 
 bool SendJettyPool::admissionBlockedLocked() const {
     if (quarantine_backpressure_) return true;
+    // A full tombstone table is the same recovery-budget exhaustion as a full
+    // quarantine: eraseTombstone would fail for the next unproven owner and
+    // its budget could never be released, so admission stops here too (design
+    // §7.2, mirrored from refillPass()). The table is shared across pools, so
+    // it is read live instead of trusting the cached flag.
+    if (tombstone_backpressure_ ||
+        (options_.tombstones != nullptr && options_.tombstones->full())) {
+        return true;
+    }
     // Design §9.2 runtime brake: once the drain controller proved that the
     // provider cannot drain, admitting new slices would only build up members
     // that can never be retired. Stop admission instead of relying on the
@@ -360,6 +376,12 @@ bool SendJettyPool::inCreateBackoffLocked(const PoolKey& pool_key) const {
 }
 
 Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
+    // refillPass() reaches this without the tryLease() attachment check, and
+    // the JFC rotation below divides by jfcs_.size(): reject explicitly.
+    if (adapter_ == nullptr || context_handle_ == nullptr || jfcs_.empty()) {
+        return Status::InvalidArgument(
+            "UB send pool is not fully attached" LOC_MARK);
+    }
     // Budget first: a member without device budget must never be created.
     BudgetQuantities quantities;
     quantities.jetties = 1;
@@ -1178,6 +1200,9 @@ void SendJettyPool::refillPass() {
     (void)retryRetainedDeletes();
     std::unique_lock<std::mutex> lock(mutex_);
     if (stopping_) return;
+    // No JFC means no member can ever be created (and the JFC rotation in
+    // createAndPublish divides by jfcs_.size()).
+    if (jfcs_.empty()) return;
     // A full tombstone table pauses refill: creating more members cannot free
     // an unproven owner and would only add pressure (design §7.2).
     if (options_.tombstones != nullptr && options_.tombstones->full()) {

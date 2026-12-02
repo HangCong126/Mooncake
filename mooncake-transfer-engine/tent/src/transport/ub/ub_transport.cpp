@@ -1560,6 +1560,16 @@ struct UbTransport::Impl {
             }
             // drainIdle() already degraded every in-flight drain to the
             // synchronous fence, so no callback may still need the workers.
+            // The controllers outlive the executor (contexts are cleared
+            // below), so they must drop their borrowed executor pointer first;
+            // a late JFC-poller onEntityEvent() would otherwise reach
+            // requestPump() on a freed executor (M4).
+            for (const auto& context : contexts) {
+                if (!context) continue;
+                if (auto controller = context->drainController()) {
+                    controller->stop();
+                }
+            }
             // Stopping the executor here bounds the thread's lifetime to the
             // ownership graph that references it.
             if (drain_executor) {

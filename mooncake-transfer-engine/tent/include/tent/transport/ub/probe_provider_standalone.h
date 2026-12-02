@@ -276,6 +276,10 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         JfcPtr probe_jfc;
         bool owns_jfc{false};
         JettyPtr probe_jetty;
+        // Replaced probe Jetty generations whose native reset/delete did not
+        // succeed at rebuild time. They are retained so shutdown() can retry
+        // the provider contract instead of dropping an unproven handle (INV-1).
+        std::vector<JettyPtr> retained_jetties;
         LocalSegmentPtr source_segment;
         void* source_memory{nullptr};
         size_t source_size{0};

@@ -168,6 +168,30 @@ TEST(UbProbePeerRegistryTest, SamePublicationClearsStale) {
     EXPECT_EQ(registry.find("node-b")->last_success_ns, 300U);
 }
 
+// M6: every successful handshake is liveness proof, not only the one that
+// clears a stale marker. Otherwise publication_age grows without bound on a
+// steady peer and the age monitor reports a healthy peer as expired.
+TEST(UbProbePeerRegistryTest, SamePublicationRefreshesLastSuccessWithoutStale) {
+    ProbePeerRegistry registry(declaredPeers(), 3);
+    ASSERT_TRUE(registry.apply(makePublication(11, 1, true), 100).ok());
+    ASSERT_FALSE(registry.find("node-b")->stale);
+    ASSERT_EQ(registry.find("node-b")->last_success_ns, 100U);
+
+    // A repeated successful handshake on an already-fresh binding.
+    bool applied = true;
+    ASSERT_TRUE(
+        registry.apply(makePublication(11, 1, true), 500, &applied).ok());
+    EXPECT_FALSE(applied);
+    EXPECT_FALSE(registry.find("node-b")->stale);
+    EXPECT_EQ(registry.find("node-b")->last_success_ns, 500U);
+
+    // And once more, strictly later, to catch a "only refresh once" bug.
+    ASSERT_TRUE(
+        registry.apply(makePublication(11, 1, true), 900, &applied).ok());
+    EXPECT_FALSE(applied);
+    EXPECT_EQ(registry.find("node-b")->last_success_ns, 900U);
+}
+
 TEST(UbProbePeerRegistryTest, WithdrawsAfterGraceAndReturnsOnReappearance) {
     ProbePeerRegistry registry(declaredPeers(), 3);
     ASSERT_TRUE(registry.apply(makePublication(11, 1, true), 100).ok());

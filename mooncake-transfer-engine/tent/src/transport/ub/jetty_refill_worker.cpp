@@ -17,6 +17,10 @@ JettyRefillWorker::JettyRefillWorker(RefillFn refill, uint32_t interval_ms)
 JettyRefillWorker::~JettyRefillWorker() { stop(); }
 
 bool JettyRefillWorker::start() {
+    // thread_ is only ever touched under mutex_: start(), running() and stop()
+    // may be called from different threads, and std::thread is not safe to
+    // read while another thread joins or assigns it.
+    std::lock_guard<std::mutex> lock(mutex_);
     if (thread_.joinable()) return true;
     try {
         thread_ = std::thread([this] { loop(); });
@@ -54,12 +58,16 @@ void JettyRefillWorker::loop() {
 }
 
 void JettyRefillWorker::stop() {
+    std::thread to_join;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
+        // Move the handle out under the lock so running()/start() never
+        // observe a thread object that is being joined.
+        to_join = std::move(thread_);
     }
     cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
+    if (to_join.joinable()) to_join.join();
 }
 
 }  // namespace mooncake::tent::ub

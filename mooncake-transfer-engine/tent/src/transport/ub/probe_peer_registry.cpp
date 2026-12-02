@@ -64,12 +64,12 @@ Status ProbePeerRegistry::apply(const ProbePeerBinding& publication,
         }
         if (publication.publication_epoch == current.publication_epoch) {
             // Repeated handshake with the same publication: acknowledged
-            // without rebuilding the edge set, but it proves the peer is
-            // reachable again and clears a stale marker (design §9.3).
-            if (current.stale) {
-                current.stale = false;
-                current.last_success_ns = now_ns;
-            }
+            // without rebuilding the edge set, but every successful handshake
+            // is liveness proof: refresh last_success_ns (and clear a stale
+            // marker, design §9.3). Skipping the refresh made
+            // publication_age grow without bound on a steady peer (M6).
+            current.last_success_ns = now_ns;
+            current.stale = false;
             return Status::OK();
         }
     }

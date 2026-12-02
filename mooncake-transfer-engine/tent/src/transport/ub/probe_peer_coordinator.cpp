@@ -387,45 +387,57 @@ Status ProbePeerCoordinator::buildRequest(
 
 Status ProbePeerCoordinator::startAsyncAttempt(const std::string& peer,
                                                uint64_t now_ns) {
-    auto finish_without_attempt = [this, &peer, now_ns](bool success) {
-        bool wake = false;
+    // Every early-return branch below updates its stats under mutex_, so the
+    // attempt bookkeeping runs inside that same critical section and only the
+    // control-task scheduling happens outside it. A lambda that re-locked
+    // mutex_ from inside those scopes deadlocked: std::mutex is not recursive.
+    auto finish_without_attempt_locked = [this, &peer, now_ns](bool success) {
+        noteAttemptFinishedLocked(peer, now_ns, success);
+    };
+    auto schedule_backoff_wake = [this, &peer, now_ns] {
         uint64_t delay = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            noteAttemptFinishedLocked(peer, now_ns, success);
             auto found = peers_.find(peer);
-            if (found != peers_.end() &&
-                found->second.next_attempt_ns > now_ns) {
-                wake = true;
-                delay = found->second.next_attempt_ns - now_ns;
+            if (found == peers_.end() ||
+                found->second.next_attempt_ns <= now_ns) {
+                return;
             }
+            delay = found->second.next_attempt_ns - now_ns;
         }
-        if (wake) {
-            scheduleControlTask(delay, [this] { processDue(); });
-        }
+        scheduleControlTask(delay, [this] { processDue(); });
     };
     auto publication = deps_.provider->publication();
     if (publication.ports.empty()) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++stats_.not_ready;
-        finish_without_attempt(false);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.not_ready;
+            finish_without_attempt_locked(false);
+        }
+        schedule_backoff_wake();
         return Status::InvalidArgument("probe not ready");
     }
     SegmentDescRef segment;
     auto resolve = deps_.segment_manager->getRemote(segment, peer);
     if (!resolve.ok() || !segment) {
         deps_.registry->markStale(peer, now_ns);
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++stats_.peer_unresolved;
-        finish_without_attempt(false);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.peer_unresolved;
+            finish_without_attempt_locked(false);
+        }
+        schedule_backoff_wake();
         return Status::DeviceNotFound("probe peer is unresolved");
     }
     ProbeBootstrapRequest request;
     auto status = buildRequest(request);
     if (!status.ok()) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++stats_.not_ready;
-        finish_without_attempt(false);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.not_ready;
+            finish_without_attempt_locked(false);
+        }
+        schedule_backoff_wake();
         return status;
     }
     auto attempt = std::make_shared<AttemptState>(peer);

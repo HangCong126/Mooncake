@@ -33,6 +33,7 @@
 #include "tent/transport/ub/native_budget.h"
 #include "tent/transport/ub/params.h"
 #include "tent/transport/ub/jetty_refill_worker.h"
+#include "tent/transport/ub/jetty_retire_worker.h"
 #include "tent/transport/ub/send_jetty_pool.h"
 #include "tent/transport/ub/urma_adapter.h"
 
@@ -276,7 +277,9 @@ struct PoolHarness {
     ContextPtr context = std::make_shared<PooledFakeContext>();
 
     Status init(size_t desired, size_t max_creating, uint64_t budget_jetties,
-                uint64_t reserve, size_t jfc_count, uint64_t jfc_capacity) {
+                uint64_t reserve, size_t jfc_count, uint64_t jfc_capacity,
+                std::shared_ptr<TombstoneTable> tombstones = nullptr,
+                bool background_refill = false) {
         CHECK_STATUS(budget->configure("dev0", 0, budget_jetties, reserve));
         for (size_t index = 0; index < jfc_count; ++index) {
             CHECK_STATUS(credits->install(index, jfc_capacity));
@@ -288,6 +291,8 @@ struct PoolHarness {
         SendJettyPoolOptions options;
         options.desired_serving = desired;
         options.max_creating = max_creating;
+        options.tombstones = std::move(tombstones);
+        options.background_refill = background_refill;
         pool = std::make_shared<SendJettyPool>(adapter, context, jfcs, budget,
                                                "dev0", credits, options);
         return Status::OK();
@@ -1019,6 +1024,67 @@ TEST(UbSendJettyPoolTest, DistinctPoolKeysNeverShareMembers) {
                     .IsTooManyRequests());
 }
 
+// M2: a pool constructed with no JFC must never start its background refill
+// thread, because refillPass() -> createAndPublish() rotates JFCs with a
+// modulo on jfcs_.size() and an empty vector is a division by zero on the
+// worker thread. The pool must also reject demand-driven creation.
+TEST(UbSendJettyPoolTest, EmptyJfcVectorNeverDividesByZero) {
+    auto adapter = std::make_shared<PooledFakeAdapter>();
+    auto budget = std::make_shared<NativeBudget>();
+    ASSERT_TRUE(budget->configure("dev0", 0, 8, 0).ok());
+    auto credits = std::make_shared<JfcCreditLedger>();
+    SendJettyPoolOptions options;
+    options.desired_serving = 1;
+    options.max_creating = 1;
+    // Background refill is on by default in the pooled profile: this is the
+    // configuration that used to crash the worker.
+    options.background_refill = true;
+    options.background_delete = true;
+    options.refill_interval_ms = 1;
+    std::vector<std::shared_ptr<UbJfc>> no_jfcs;
+    auto context = std::make_shared<PooledFakeContext>();
+    auto pool = std::make_shared<SendJettyPool>(adapter, context, no_jfcs,
+                                                budget, "dev0", credits, options);
+    // Let the worker have a chance to run a few passes.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    LeaseWithCredit grant;
+    EXPECT_TRUE(pool
+                    ->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1), grant)
+                    .IsInvalidArgument());
+    EXPECT_EQ(adapter->created(), 0);
+    // Returning the lease-less state is a no-op; stop must still be clean.
+    pool->beginStop();
+    ASSERT_TRUE(pool->drainIdle().ok());
+}
+
+// M3: a full tombstone table is the same recovery-budget exhaustion as a full
+// quarantine. Before the fix the cached flag was only reported in stats while
+// tryLease() kept admitting, so the next unproven owner could never release
+// its budget once eraseTombstone started failing.
+TEST(UbSendJettyPoolTest, FullTombstoneTableBlocksAdmission) {
+    PoolHarness harness;
+    // Capacity 1 gets filled by one unproven owner; the table is shared across
+    // pools, so the admission gate must read it live rather than trust a
+    // cached flag that only this pool would have refreshed.
+    auto tombstones = std::make_shared<TombstoneTable>(1);
+    JettyTombstone stone;
+    stone.context_incarnation = 1;
+    stone.kind = EntityKind::kJetty;
+    stone.native_id = 42;
+    stone.generation = 1;
+    ASSERT_TRUE(tombstones->insert(stone).ok());
+    ASSERT_TRUE(tombstones->full());
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, tombstones).ok());
+
+    LeaseWithCredit grant;
+    const Status status =
+        harness.pool->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1), grant);
+    EXPECT_TRUE(status.IsTooManyRequests()) << status.ToString();
+    EXPECT_EQ(harness.adapter->created(), 0);
+    const auto stats = harness.pool->stats();
+    EXPECT_EQ(stats.backpressure_rejections, 1U);
+}
+
 // ---------------------------------------------------------------------------
 // AttemptGate (T-11 / C07 / D04)
 // ---------------------------------------------------------------------------
@@ -1502,6 +1568,66 @@ TEST(UbJettyRefillWorkerTest, WakeEdgeIsConsumedOnce) {
     const int after_first = passes.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(passes.load(), after_first);
+    worker.stop();
+}
+
+// M1: running() reads thread_ and stop_, and stop() used to read/join
+// thread_ outside the mutex. All three accesses are now serialized on the
+// worker mutex. The test cannot observe a data race without TSAN, but it
+// exercises the interleaving (running()/enqueue() from several threads while
+// stop() runs) so a regression shows up as a crash or a wedged join under
+// the sanitizer build.
+TEST(UbJettyRefillWorkerTest, RunningAndStopAreSafeToInterleave) {
+    std::atomic<int> passes{0};
+    JettyRefillWorker worker([&] { passes.fetch_add(1); },
+                             /*interval_ms=*/1);
+    ASSERT_TRUE(worker.start());
+    std::atomic<bool> go{true};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&] {
+            while (go.load(std::memory_order_acquire)) {
+                (void)worker.running();
+                worker.requestWake();
+                std::this_thread::yield();
+            }
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    worker.stop();
+    go.store(false, std::memory_order_release);
+    for (auto& thread : threads) thread.join();
+    EXPECT_FALSE(worker.running());
+    // stop() is idempotent.
+    worker.stop();
+    EXPECT_FALSE(worker.running());
+}
+
+// M1 (retire worker): same serialization contract. running() is polled by the
+// pool under its own mutex while stop() joins the thread.
+TEST(UbJettyRetireWorkerTest, RunningAndStopAreSafeToInterleave) {
+    std::atomic<int> destroyed{0};
+    JettyRetireWorker worker([&](std::vector<std::shared_ptr<PoolMember>>) {
+        destroyed.fetch_add(1);
+    });
+    ASSERT_TRUE(worker.start());
+    std::atomic<bool> go{true};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&] {
+            while (go.load(std::memory_order_acquire)) {
+                (void)worker.running();
+                worker.enqueue(std::vector<std::shared_ptr<PoolMember>>{});
+                std::this_thread::yield();
+            }
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    worker.stop();
+    go.store(false, std::memory_order_release);
+    for (auto& thread : threads) thread.join();
+    EXPECT_FALSE(worker.running());
+    EXPECT_EQ(worker.pending(), 0U);
     worker.stop();
 }
 

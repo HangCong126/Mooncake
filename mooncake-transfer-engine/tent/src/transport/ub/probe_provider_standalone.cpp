@@ -608,6 +608,22 @@ Status StandaloneProbeResourceProvider::destroyPortLocked(PortState& port) {
         port.probe_jetty.reset();
     }
 
+    // Stage 1b: replaced generations retained by a rebuild whose provider
+    // reset/delete failed. They are no longer published and no page they could
+    // reach is still registered, so a failure here must not orphan the port;
+    // the handle simply stays for the next shutdown() retry (INV-1).
+    // deleteJetty() takes a mutable reference, so erase-remove is not used.
+    std::vector<JettyPtr> still_retained;
+    for (auto& jetty : port.retained_jetties) {
+        if (!jetty) continue;
+        if (adapter_->resetJetty(jetty).ok() &&
+            adapter_->deleteJetty(jetty).ok()) {
+            continue;
+        }
+        still_retained.push_back(std::move(jetty));
+    }
+    port.retained_jetties = std::move(still_retained);
+
     // Stage 2: JFC and local segments. These are independent of the Jetty's
     // DMA reachability, so each can be retried on its own.
     if (!port.jfc_destroyed) {
@@ -1333,15 +1349,6 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
         return status;
     }
 
-    status = adapter_->resetJetty(old_jetty);
-    if (!status.ok()) {
-        if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
-        if (new_source_memory) std::free(new_source_memory);
-        (void)adapter_->resetJetty(new_jetty);
-        (void)adapter_->deleteJetty(new_jetty);
-        return status;
-    }
-
     const uint64_t next_generation = old_generation + 1;
     PortState next = port;
     next.probe_jetty = new_jetty;
@@ -1360,8 +1367,10 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     next.previous_drained = true;
     // next.area_* deliberately unchanged: peer descriptors stay valid.
 
-    // Publish only after the new source page and generation are ready. If the
-    // event fails, keep the old port state and release the new source page.
+    // Publish only after the new source page and generation are ready. The old
+    // Jetty is NOT reset before this point: if the event fails the old
+    // generation must stay fully usable so the next rebuild retries with the
+    // same old_generation (H2). Only the new resources are released here.
     status = emitHandleReplacedLocked(makePortSupplyLocked(next));
     if (!status.ok()) {
         if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
@@ -1371,9 +1380,13 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
         return status;
     }
 
-    retired_pages_.push_back(
-        RetiredPage{std::move(port.source_segment), port.source_memory,
-                    port.source_size, old_generation, port.config.local_nic});
+    // Hold the old page locally until the old Jetty's fate is known below:
+    // a proven-destroyed Jetty can no longer DMA into it, so the page is
+    // released right here instead of accumulating in retired_pages_ until
+    // shutdown (M7). Only an unproven old Jetty keeps the page parked.
+    LocalSegmentPtr old_source = std::move(port.source_segment);
+    void* old_source_memory = port.source_memory;
+    const size_t old_source_size = port.source_size;
     port.source_memory = nullptr;
     port.source_size = 0;
     port.probe_jetty = std::move(new_jetty);
@@ -1387,10 +1400,49 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     // A probe Jetty rebuild changes target_epoch: peers must refresh quickly
     // instead of waiting for the periodic handshake (design §6.6).
     bumpPublicationEpochLocked();
-    auto delete_status = adapter_->deleteJetty(old_jetty);
-    if (!delete_status.ok()) {
-        LOG(WARNING) << "UB probe: old Jetty deletion deferred: "
-                     << delete_status.ToString();
+    // The replacement is published, so the old generation is no longer
+    // reachable. Retire it through the provider contract (reset -> delete);
+    // a failure here only affects reclamation and must never roll back the
+    // published generation. Keep the handle for a shutdown retry instead of
+    // dropping an unproven native object.
+    auto reset_status = adapter_->resetJetty(old_jetty);
+    if (reset_status.ok()) {
+        auto delete_status = adapter_->deleteJetty(old_jetty);
+        if (delete_status.ok()) {
+            old_jetty.reset();
+        } else {
+            LOG(WARNING) << "UB probe: old Jetty delete failed, retained for "
+                            "shutdown: "
+                         << delete_status.ToString();
+        }
+    } else {
+        LOG(WARNING) << "UB probe: old Jetty reset failed, retained for "
+                        "shutdown: "
+                     << reset_status.ToString();
+    }
+    const bool old_jetty_proven_gone = !old_jetty;
+    if (old_jetty) port.retained_jetties.push_back(std::move(old_jetty));
+    if (!old_jetty_proven_gone) {
+        // The old Jetty is unproven: its page stays registered and parked so
+        // no in-flight DMA can land in freed memory (INV-1).
+        retired_pages_.push_back(
+            RetiredPage{std::move(old_source), old_source_memory,
+                        old_source_size, old_generation, port.config.local_nic});
+    } else if (old_jetty_proven_gone && old_source) {
+        // The old Jetty is proven gone: release its page now.
+        const Status unregistered =
+            adapter_->unregisterLocalSegment(old_source);
+        if (unregistered.ok()) {
+            if (old_source_memory != nullptr) std::free(old_source_memory);
+        } else {
+            LOG(WARNING) << "UB probe: old source page unregister failed, "
+                            "retained for shutdown: "
+                         << unregistered.ToString();
+            retired_pages_.push_back(
+                RetiredPage{std::move(old_source), old_source_memory,
+                            old_source_size, old_generation,
+                            port.config.local_nic});
+        }
     }
     return Status::OK();
 }

@@ -618,6 +618,11 @@ void JettyDrainController::drainSynchronously() {
 void JettyDrainController::stop() {
     std::lock_guard<std::mutex> lock(mutex_);
     stop_ = true;
+    // The executor is owned by the transport and may be destroyed right after
+    // stop() returns. Drop the borrowed pointer under the same lock so a late
+    // poller onEntityEvent() -> requestPump() cannot touch a freed executor;
+    // requestPump() and beginDrain() both short-circuit on a null executor.
+    executor_ = nullptr;
 }
 
 DrainStats JettyDrainController::stats() const {

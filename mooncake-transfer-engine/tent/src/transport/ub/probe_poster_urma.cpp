@@ -44,26 +44,31 @@ Status UrmaProbePoster::post(const ProbePostTarget& target,
                              ProbePostOutcome& outcome) {
     posted = 0;
     outcome = ProbePostOutcome::kUnknown;
+    // A local precondition failure proves the WR was never handed to the
+    // provider, so it must be reported as kRejected. Leaving kUnknown here made
+    // the LM treat the attempt as accepted: it pinned the port slot until the
+    // timeout and retired a healthy lane (M5).
+    auto reject = [&outcome](const char* message) {
+        outcome = ProbePostOutcome::kRejected;
+        return Status::InvalidArgument(message);
+    };
     if (!adapter_) {
-        return Status::InvalidArgument("probe poster has no URMA adapter");
+        return reject("probe poster has no URMA adapter");
     }
     if (!target.probe_jetty) {
-        return Status::InvalidArgument("probe poster target has no Jetty");
+        return reject("probe poster target has no Jetty");
     }
     if (!target.source_segment) {
-        return Status::InvalidArgument(
-            "probe poster target has no source segment");
+        return reject("probe poster target has no source segment");
     }
     if (!target.area_segment) {
-        return Status::InvalidArgument(
-            "probe poster target has no area segment");
+        return reject("probe poster target has no area segment");
     }
     if (request.source_length == 0 || request.area_length == 0) {
-        return Status::InvalidArgument("probe work request has zero length");
+        return reject("probe work request has zero length");
     }
     if (request.source_length != request.area_length) {
-        return Status::InvalidArgument(
-            "probe source and area lengths must match");
+        return reject("probe source and area lengths must match");
     }
 
     WorkRequest write;

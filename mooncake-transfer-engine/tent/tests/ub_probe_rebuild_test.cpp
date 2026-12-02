@@ -48,10 +48,15 @@ class RecordingAvailabilitySink final : public ProbeAvailabilitySink {
    public:
     Status onPoolAvailabilityChange(const ProbeEvent& event) override {
         events.push_back(event);
+        if (reject_handle_replaced_ &&
+            event.kind == ProbeEventKind::kProbeHandleReplaced) {
+            return Status::InternalError("injected sink rejection");
+        }
         return Status::OK();
     }
 
     std::vector<ProbeEvent> events;
+    bool reject_handle_replaced_{false};
 };
 
 ProbeEdgeSupply makeEdge(Topology::NicID local_nic, SegmentID peer_id,
@@ -127,10 +132,12 @@ TEST(UbProbeRebuildTest, RebuildsLaneAndEmitsHandleReplaced) {
     EXPECT_NE(provider.portViews()[0].native_jetty_id, old_jetty_id);
     EXPECT_EQ(fixture.adapter->liveJettyCount(), 1U);
     EXPECT_EQ(fixture.adapter->liveJfcCount(), 1U);
-    // Current source+area pages plus the retired source page. The area page
-    // and probe Jetty identity stay stable across the rebuild.
-    EXPECT_EQ(fixture.adapter->liveLocalSegmentCount(), 3U);
-    EXPECT_EQ(provider.retiredPageCount(), 1U);
+    // Current source+area pages only. The old Jetty was proven destroyed
+    // (reset -> delete succeeded), so its retired source page was released
+    // right away instead of parking until shutdown (M7). The area page and
+    // probe Jetty identity stay stable across the rebuild.
+    EXPECT_EQ(fixture.adapter->liveLocalSegmentCount(), 2U);
+    EXPECT_EQ(provider.retiredPageCount(), 0U);
     EXPECT_EQ(provider.localAreaViews()[0].epoch, old_generation);
 
     ASSERT_EQ(completions.size(), 1U);
@@ -156,8 +163,9 @@ TEST(UbProbeRebuildTest, RebuildsLaneAndEmitsHandleReplaced) {
     EXPECT_EQ(sink.events.size(), 1U);
     EXPECT_EQ(provider.portViews()[0].generation, old_generation + 1);
 
-    // The old source page stays quarantined until shutdown, even when a
-    // handoff record references it.
+    // A handoff record for the old generation is quarantined; it does not
+    // resurrect a page that was already released with its proven-destroyed
+    // Jetty.
     ProbeHandoff handoff;
     handoff.token = token;
     handoff.lane = LaneKey{0, old_jetty_id, 1};
@@ -167,8 +175,8 @@ TEST(UbProbeRebuildTest, RebuildsLaneAndEmitsHandleReplaced) {
     handoff.area = graph.edges[0].area_segment;
     provider.handoffUnproven(handoff);
     EXPECT_EQ(provider.quarantineCount(), 1U);
-    EXPECT_EQ(provider.retiredPageCount(), 1U);
-    EXPECT_EQ(fixture.adapter->liveLocalSegmentCount(), 3U);
+    EXPECT_EQ(provider.retiredPageCount(), 0U);
+    EXPECT_EQ(fixture.adapter->liveLocalSegmentCount(), 2U);
 
     ASSERT_TRUE(provider.shutdown().ok());
     EXPECT_EQ(provider.quarantineCount(), 0U);
@@ -213,7 +221,8 @@ TEST(UbProbeRebuildTest, RetriesAfterQuiesceFailure) {
     EXPECT_EQ(provider.portViews()[0].generation, old_generation + 1);
     ASSERT_EQ(sink.events.size(), 1U);
     EXPECT_EQ(fixture.adapter->liveJettyCount(), 1U);
-    EXPECT_EQ(provider.retiredPageCount(), 1U);
+    // The old Jetty was proven destroyed on the retry, so its page is gone.
+    EXPECT_EQ(provider.retiredPageCount(), 0U);
 
     ASSERT_TRUE(provider.shutdown().ok());
     EXPECT_TRUE(fixture.adapter->closeContext(fixture.context).ok());
@@ -244,6 +253,110 @@ TEST(UbProbeRebuildTest, RefusesRebuildWithoutSinks) {
     ASSERT_TRUE(provider.shutdown().ok());
     EXPECT_TRUE(fixture.adapter->closeContext(fixture.context).ok());
     EXPECT_TRUE(fixture.adapter->shutdown().ok());
+}
+
+// H2: the old Jetty must not be reset before the replacement is published.
+// When the interface-7 event is rejected the old generation has to stay fully
+// usable so the next retire retries with the same old_generation; before the
+// fix the old Jetty had already been reset, leaving the LM with a published
+// handle that the provider had torn down.
+TEST(UbProbeRebuildTest, RejectedHandleReplacedKeepsOldGenerationUsable) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.initialize());
+    StandaloneProbeResourceProvider provider(
+        fixture.adapter, makeProbeParams(),
+        {ProbeLocalPortConfig{0, fixture.context, nullptr, 1}},
+        &fixture.directory);
+    ProbeGraph graph;
+    ASSERT_TRUE(provider.snapshot(graph).ok());
+    const uint32_t old_jetty_id = provider.portViews()[0].native_jetty_id;
+    const uint64_t old_generation = provider.portViews()[0].generation;
+    const JettyPtr old_jetty = graph.ports[0].probe_jetty;
+
+    RecordingAvailabilitySink sink;
+    sink.reject_handle_replaced_ = true;
+    provider.setAvailabilitySink(&sink);
+    provider.setCompletionSink([](const Completion&) { return Status::OK(); });
+
+    provider.retireProbeLane(LaneKey{0, old_jetty_id, 1}, old_generation, 7,
+                             graph.edges[0].version,
+                             Status::InternalError("sink will reject"));
+    ASSERT_TRUE(provider.waitForRebuilds(2000));
+
+    // The publication was rejected: generation and Jetty are unchanged, the
+    // old handle is still the live one, and nothing was parked or leaked.
+    ASSERT_EQ(sink.events.size(), 1U);
+    EXPECT_EQ(provider.portViews()[0].generation, old_generation);
+    EXPECT_EQ(provider.portViews()[0].native_jetty_id, old_jetty_id);
+    EXPECT_TRUE(old_jetty->valid());
+    EXPECT_EQ(provider.retiredPageCount(), 0U);
+    EXPECT_EQ(fixture.adapter->liveJettyCount(), 1U);
+    EXPECT_EQ(fixture.adapter->liveLocalSegmentCount(), 2U);
+
+    // The retry succeeds once the sink accepts, and it still names the same
+    // old_generation as the replaced one.
+    sink.reject_handle_replaced_ = false;
+    provider.retireProbeLane(LaneKey{0, old_jetty_id, 1}, old_generation, 7,
+                             graph.edges[0].version,
+                             Status::InternalError("retry"));
+    ASSERT_TRUE(provider.waitForRebuilds(2000));
+    ASSERT_EQ(sink.events.size(), 2U);
+    EXPECT_EQ(sink.events[1].port->jetty_generation, old_generation + 1);
+    EXPECT_EQ(sink.events[1].port->previous_generation, old_generation);
+    EXPECT_TRUE(sink.events[1].port->previous_drained);
+    EXPECT_EQ(provider.portViews()[0].generation, old_generation + 1);
+    EXPECT_EQ(fixture.adapter->liveJettyCount(), 1U);
+
+    ASSERT_TRUE(provider.shutdown().ok());
+    ASSERT_TRUE(fixture.adapter->closeContext(fixture.context).ok());
+    ASSERT_TRUE(fixture.adapter->shutdown().ok());
+}
+
+// P2-7 fail-closed half: a rebuild whose old Jetty cannot be proven destroyed
+// still publishes the new generation (the replacement is independent of the
+// old handle's fate) but keeps the old Jetty and its page parked, because an
+// unproven Jetty could still DMA into freed memory.
+TEST(UbProbeRebuildTest, UnprovenOldJettyKeepsItsPageUntilShutdown) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.initialize());
+    StandaloneProbeResourceProvider provider(
+        fixture.adapter, makeProbeParams(),
+        {ProbeLocalPortConfig{0, fixture.context, nullptr, 1}},
+        &fixture.directory);
+    ProbeGraph graph;
+    ASSERT_TRUE(provider.snapshot(graph).ok());
+    const uint32_t old_jetty_id = provider.portViews()[0].native_jetty_id;
+    const uint64_t old_generation = provider.portViews()[0].generation;
+
+    RecordingAvailabilitySink sink;
+    provider.setAvailabilitySink(&sink);
+    provider.setCompletionSink([](const Completion&) { return Status::OK(); });
+
+    // Every reset fails from here on, so the old Jetty can never be deleted.
+    fixture.adapter->failResets();
+    provider.retireProbeLane(LaneKey{0, old_jetty_id, 1}, old_generation, 7,
+                             graph.edges[0].version,
+                             Status::InternalError("reset will fail"));
+    ASSERT_TRUE(provider.waitForRebuilds(2000));
+
+    // The new generation is live and published.
+    ASSERT_EQ(sink.events.size(), 1U);
+    EXPECT_EQ(provider.portViews()[0].generation, old_generation + 1);
+    EXPECT_NE(provider.portViews()[0].native_jetty_id, old_jetty_id);
+    EXPECT_EQ(fixture.adapter->liveJettyCount(), 2U);
+    // The old page is parked, not released.
+    EXPECT_EQ(provider.retiredPageCount(), 1U);
+    EXPECT_EQ(fixture.adapter->liveLocalSegmentCount(), 3U);
+
+    // Shutdown retries the retained old Jetty once resets succeed again and
+    // then releases everything.
+    fixture.adapter->allowResets();
+    ASSERT_TRUE(provider.shutdown().ok());
+    EXPECT_EQ(provider.retiredPageCount(), 0U);
+    EXPECT_EQ(fixture.adapter->liveJettyCount(), 0U);
+    EXPECT_EQ(fixture.adapter->liveLocalSegmentCount(), 0U);
+    ASSERT_TRUE(fixture.adapter->closeContext(fixture.context).ok());
+    ASSERT_TRUE(fixture.adapter->shutdown().ok());
 }
 
 }  // namespace

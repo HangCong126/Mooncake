@@ -6,7 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
@@ -420,6 +422,66 @@ TEST(UbProbePeerCoordinatorTest, OlderSameGenerationPublicationIsCountedStale) {
     ASSERT_TRUE(coordinator.handshakeOnce("node-b", 2000).ok());
     EXPECT_GE(coordinator.stats().publication_stale, 1U);
     EXPECT_EQ(fixture.registry->find("node-b")->publication_epoch, 2U);
+}
+
+// H1: every early-return branch of startAsyncAttempt used to call a lambda
+// that re-locked the coordinator mutex from inside a scope that already held
+// it. std::mutex is not recursive, so the handshake thread wedged on its
+// first attempt and every later handshake for that peer was skipped as
+// in-flight. The regression test drives the "peer unresolved" branch through
+// the real async executor and asserts the attempt completes.
+TEST(UbProbePeerCoordinatorTest, AsyncAttemptEarlyReturnDoesNotDeadlock) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.build());
+    // Rename the only segment so getRemote("node-b") fails: this drives the
+    // second early-return branch (markStale + peer_unresolved).
+    fixture.peer_segment->name = "not-the-peer";
+    int rpc_calls = 0;
+    ProbePeerCoordinator::Dependencies deps;
+    deps.segment_manager = fixture.segments.get();
+    deps.registry = fixture.registry.get();
+    deps.provider = fixture.provider.get();
+    deps.topology = fixture.topology_owner.get();
+    // start() requires both RPC slots to be populated; only the async one is
+    // used by the executor path under test.
+    deps.rpc = [&](const std::string&, const ProbeBootstrapRequest&,
+                   ProbeBootstrapResponse&) {
+        ++rpc_calls;
+        return Status::InternalError("sync RPC must not be used here");
+    };
+    deps.async_rpc = [&](const std::string&, const ProbeBootstrapRequest&,
+                         std::function<void(Status, ProbeBootstrapResponse)>) {
+        ++rpc_calls;
+    };
+    ProbePeerCoordinator coordinator(fixture.params, deps);
+    ASSERT_TRUE(coordinator.start().ok());
+
+    // The first tick is due immediately; the attempt must run and finish
+    // without wedging. Bound the wait so a regression fails instead of
+    // hanging the whole test binary (stop() would also block on the mutex).
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool finished = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (coordinator.stats().peer_unresolved >= 1U) {
+            finished = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!finished) {
+        // The handshake thread is wedged: stop() and the destructor would
+        // block forever on the same mutex. Fail fast and let the process die.
+        ADD_FAILURE() << "startAsyncAttempt deadlocked on its early return";
+        std::_Exit(1);
+    }
+    EXPECT_EQ(rpc_calls, 0);
+    EXPECT_TRUE(fixture.registry->find("node-b")->stale);
+    // The attempt bookkeeping ran: the peer is no longer in flight and the
+    // retry was pushed out by the failure backoff.
+    EXPECT_GT(coordinator.nextAttemptNs("node-b"), 0U);
+    EXPECT_EQ(coordinator.stats().attempts, 0U);
+    coordinator.stop();
 }
 
 }  // namespace

@@ -192,6 +192,7 @@ class DrainHarness {
     void setRejectDrainScheduling(bool reject) {
         executor_.setRejectSubmits(reject);
     }
+    [[nodiscard]] ManualControlExecutor& executor() { return executor_; }
     [[nodiscard]] const PoolLaneKey& lastLane() const { return last_lane_; }
 
     static Completion marker(uint32_t jetty_id, bool flush_done = true) {
@@ -612,6 +613,43 @@ TEST(UbJettyDrainControllerTest, BeginDrainAfterStopQuarantines) {
     EXPECT_EQ(harness.adapter().modifyErrorCalls(), 0U);
     EXPECT_EQ(harness.pool().stats().quarantined_members, 1U);
     EXPECT_EQ(harness.adapter().liveJettyCount(), 1U);
+}
+
+// M4: the controller borrows the control executor, which the transport
+// destroys before the contexts (and their JFC pollers) go away. stop() must
+// drop that borrowed pointer so a late poller onEntityEvent() cannot reach
+// requestPump() on a freed executor. After stop() every pump request must be
+// refused, and beginDrain() must fail closed.
+TEST(UbJettyDrainControllerTest, StopDropsTheBorrowedExecutor) {
+    DrainHarness harness;
+    ASSERT_TRUE(harness.retireFaulted().ok());
+    const uint32_t jetty_id = harness.lastJettyId();
+    // Shutdown drops the borrowed executor pointer before the transport
+    // destroys the executor. The tasks already queued still run, but nothing
+    // new may be submitted onto it afterwards.
+    harness.controller().stop();
+    harness.pump();
+    EXPECT_EQ(harness.executor().pendingImmediate(), 0U);
+    EXPECT_EQ(harness.executor().pendingTimers(), 0U);
+
+    // A late marker from a still-running JFC poller is attributed without any
+    // control task being queued onto the executor.
+    EXPECT_TRUE(harness.controller().onEntityEvent(
+        DrainHarness::marker(jetty_id), 0));
+    EXPECT_EQ(harness.executor().pendingImmediate(), 0U);
+    EXPECT_EQ(harness.executor().pendingTimers(), 0U);
+
+    // A new drain cannot be scheduled either: it must fail closed.
+    DrainRequest request;
+    request.lane = harness.lastLane();
+    request.error_epoch = 1;
+    request.jfc_index = 0;
+    request.post_gate_closed = true;
+    EXPECT_FALSE(harness.controller().beginDrain(request).ok());
+    EXPECT_EQ(harness.executor().pendingImmediate(), 0U);
+    // stop() is idempotent.
+    harness.controller().stop();
+    EXPECT_FALSE(harness.controller().running());
 }
 
 TEST(UbJettyDrainControllerTest, SynchronousFallbackDrainsOnShutdown) {

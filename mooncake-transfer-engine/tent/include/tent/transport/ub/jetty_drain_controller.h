@@ -224,8 +224,10 @@ class JettyDrainController {
     // quarantines instead of scheduling into a stopping executor.
     void drainSynchronously();
 
-    // Rejects new work and wakes nothing. In-flight entries are left to
-    // drainSynchronously(); the executor is owned by the transport.
+    // Rejects new work and drops the borrowed executor pointer. In-flight
+    // entries are left to drainSynchronously(). The transport must call this
+    // before it destroys the executor: a late poller event that reaches
+    // requestPump() would otherwise dereference a freed executor.
     void stop();
 
     [[nodiscard]] DrainStats stats() const;

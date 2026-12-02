@@ -14,6 +14,10 @@ JettyRetireWorker::JettyRetireWorker(DestroyFn destroy)
 JettyRetireWorker::~JettyRetireWorker() { stop(); }
 
 bool JettyRetireWorker::start() {
+    // thread_ is only ever touched under mutex_: start(), running() and stop()
+    // may be called from different threads, and std::thread is not safe to
+    // read while another thread joins or assigns it.
+    std::lock_guard<std::mutex> lock(mutex_);
     if (thread_.joinable()) return true;
     try {
         thread_ = std::thread([this] { loop(); });
@@ -24,7 +28,10 @@ bool JettyRetireWorker::start() {
     }
 }
 
-bool JettyRetireWorker::running() const { return thread_.joinable() && !stop_; }
+bool JettyRetireWorker::running() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return thread_.joinable() && !stop_;
+}
 
 void JettyRetireWorker::enqueue(std::shared_ptr<PoolMember> member) {
     if (!member) return;
@@ -63,12 +70,16 @@ void JettyRetireWorker::loop() {
 }
 
 void JettyRetireWorker::stop() {
+    std::thread to_join;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
+        // Move the handle out under the lock so running()/start() never
+        // observe a thread object that is being joined.
+        to_join = std::move(thread_);
     }
     cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
+    if (to_join.joinable()) to_join.join();
     // Anything enqueued while the thread was shutting down drains
     // synchronously, so no retired member is left behind.
     std::vector<std::shared_ptr<PoolMember>> pending;

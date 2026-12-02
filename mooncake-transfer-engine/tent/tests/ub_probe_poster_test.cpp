@@ -171,6 +171,96 @@ TEST(UbProbePosterTest, ClassifiesRejectionRetryability) {
     ASSERT_TRUE(adapter->deleteJetty(jetty).ok());
 }
 
+// M5: a local precondition failure proves the WR never reached the provider.
+// It must surface as kRejected (the LM releases the slot and keeps the
+// obligation), never as kUnknown (the LM treats that as accepted and pins
+// the port slot until the timeout, then retires a healthy lane).
+TEST(UbProbePosterTest, LocalPreconditionFailuresAreRejectedNotUnknown) {
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+    JfcPtr jfc;
+    ASSERT_TRUE(adapter->createJfc(context, JfcOptions{}, jfc).ok());
+    JettyPtr jetty;
+    ASSERT_TRUE(adapter->createJetty(context, jfc, JettyOptions{}, jetty).ok());
+
+    auto valid_target = [&] {
+        ProbePostTarget target;
+        target.probe_jetty = jetty;
+        target.remote_jetty = RemoteJettyInfo{"eid", 401, 501, 0xACFE};
+        target.source_segment = std::make_shared<FakeLocalSegment>(0x100000, 4096);
+        target.area_segment = std::make_shared<FakeRemoteSegment>(
+            0xA00000, 4096, makeDescriptor(0xA00000, 4096));
+        return target;
+    };
+    auto valid_request = [] {
+        ProbeWorkRequest request;
+        request.token = makeProbeToken(11);
+        request.source_address = 0x100000;
+        request.source_length = 1;
+        request.area_address = 0xA00000;
+        request.area_length = 1;
+        return request;
+    };
+    auto expect_rejected = [&](ProbePostTarget target, ProbeWorkRequest request,
+                               bool with_adapter) {
+        auto poster_adapter = with_adapter
+                                  ? adapter
+                                  : std::shared_ptr<UrmaAdapter>{};
+        UrmaProbePoster poster(poster_adapter);
+        size_t posted = 1;
+        ProbePostOutcome outcome = ProbePostOutcome::kAccepted;
+        const Status status = poster.post(target, request, posted, outcome);
+        EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+        EXPECT_EQ(posted, 0U);
+        EXPECT_EQ(outcome, ProbePostOutcome::kRejected);
+    };
+
+    // No adapter.
+    expect_rejected(valid_target(), valid_request(), /*with_adapter=*/false);
+    // No local Jetty.
+    {
+        auto target = valid_target();
+        target.probe_jetty.reset();
+        expect_rejected(std::move(target), valid_request(), true);
+    }
+    // No source segment.
+    {
+        auto target = valid_target();
+        target.source_segment.reset();
+        expect_rejected(std::move(target), valid_request(), true);
+    }
+    // No area segment.
+    {
+        auto target = valid_target();
+        target.area_segment.reset();
+        expect_rejected(std::move(target), valid_request(), true);
+    }
+    // Zero length.
+    {
+        auto request = valid_request();
+        request.source_length = 0;
+        request.area_length = 0;
+        expect_rejected(valid_target(), std::move(request), true);
+    }
+    // Mismatched lengths.
+    {
+        auto request = valid_request();
+        request.area_length = 2;
+        expect_rejected(valid_target(), std::move(request), true);
+    }
+
+    // None of the rejections reached the provider: this adapter is fresh and
+    // lastPostHadTarget() only flips inside postDetailed().
+    EXPECT_FALSE(adapter->lastPostHadTarget());
+    ASSERT_TRUE(adapter->resetJetty(jetty).ok());
+    ASSERT_TRUE(adapter->deleteJetty(jetty).ok());
+    ASSERT_TRUE(adapter->deleteJfc(jfc).ok());
+    ASSERT_TRUE(adapter->closeContext(context).ok());
+    ASSERT_TRUE(adapter->shutdown().ok());
+}
+
 }  // namespace
 }  // namespace ub
 }  // namespace tent
