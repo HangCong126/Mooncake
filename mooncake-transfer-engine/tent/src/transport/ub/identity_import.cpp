@@ -175,7 +175,7 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
     }
     std::vector<const DeviceInfo*> eligible;
     // Discovery enumerates one entry per device/EID pair. Filter first, then
-    // choose the lowest EID indexes within each physical device.
+    // choose the lowest eligible EID indexes within each physical device.
     for (const auto& device : discovered) {
         // A device without a complete identity cannot be imported
         // automatically; skip it instead of publishing a partial record.
@@ -193,6 +193,8 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
             device.kind != DeviceKind::PHYSICAL) {
             continue;
         }
+        // Indexes 1-33 are excluded before applying the per-device limit.
+        if (device.eid_index > 0 && device.eid_index < 34) continue;
         eligible.push_back(&device);
     }
     std::stable_sort(
@@ -230,8 +232,9 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
     }
     if (out.empty()) {
         return Status::InvalidArgument(
-            "UB auto-import found no complete device identity in the "
-            "provider discovery snapshot; configure "
+            "UB auto-import found no eligible complete device identity "
+            "(EID indexes 1-33 are excluded) in the provider discovery "
+            "snapshot; configure "
             "transports/ub/device_identities manually or repair the URMA "
             "device environment" LOC_MARK);
     }

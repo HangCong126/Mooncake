@@ -508,60 +508,81 @@ TEST(UbAutoImportTest, CollectLocalDeviceIdentitiesCoversManualFields) {
     EXPECT_EQ(identity.kind, DeviceKind::PHYSICAL);
 }
 
-TEST(UbAutoImportTest, CollectsLowestEidIndexesPerNativeDevice) {
-    auto higher = rmCapableDevice();
-    higher.topology_name = "ub:fake0:eid3";
-    higher.eid_index = 3;
-    higher.eid = "0001:0000:0000:0003:0000:0000:0000:0000";
-    auto lower = rmCapableDevice();
-    lower.topology_name = "ub:fake0:eid1";
-    lower.eid_index = 1;
-    lower.eid = "0001:0000:0000:0001:0000:0000:0000:0000";
+TEST(UbAutoImportTest, CollectsLowestEligibleEidIndexesPerNativeDevice) {
+    auto zero = rmCapableDevice();
+    auto excluded_first = rmCapableDevice();
+    excluded_first.topology_name = "ub:fake0:eid1";
+    excluded_first.eid_index = 1;
+    excluded_first.eid = "0001:0000:0000:0001:0000:0000:0000:0000";
+    auto excluded_last = rmCapableDevice();
+    excluded_last.topology_name = "ub:fake0:eid33";
+    excluded_last.eid_index = 33;
+    excluded_last.eid = "0001:0000:0000:0021:0000:0000:0000:0000";
+    auto first = rmCapableDevice();
+    first.topology_name = "ub:fake0:eid34";
+    first.eid_index = 34;
+    first.eid = "0001:0000:0000:0022:0000:0000:0000:0000";
     auto middle = rmCapableDevice();
-    middle.topology_name = "ub:fake0:eid2";
-    middle.eid_index = 2;
-    middle.eid = "0001:0000:0000:0002:0000:0000:0000:0000";
+    middle.topology_name = "ub:fake0:eid35";
+    middle.eid_index = 35;
+    middle.eid = "0001:0000:0000:0023:0000:0000:0000:0000";
+    auto higher = rmCapableDevice();
+    higher.topology_name = "ub:fake0:eid36";
+    higher.eid_index = 36;
+    higher.eid = "0001:0000:0000:0024:0000:0000:0000:0000";
     auto other = rmCapableDevice();
-    other.topology_name = "ub:fake1:eid5";
+    other.topology_name = "ub:fake1:eid34";
     other.native_device_name = "fake1";
     other.native_device_path = "/sys/class/ubcore/fake1";
-    other.eid_index = 5;
-    other.eid = "0002:0000:0000:0005:0000:0000:0000:0000";
-    std::vector<DeviceInfo> discovered{higher, other, middle, lower};
+    other.eid_index = 34;
+    other.eid = "0002:0000:0000:0022:0000:0000:0000:0000";
+    std::vector<DeviceInfo> discovered{higher, other, excluded_last, middle,
+                                       excluded_first, first, zero};
     std::vector<DeviceIdentity> identities;
     ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities).ok());
     ASSERT_EQ(identities.size(), 2U);
-    EXPECT_EQ(identities[0].native_device_path, lower.native_device_path);
-    EXPECT_EQ(identities[0].eid_index, 1U);
+    EXPECT_EQ(identities[0].native_device_path, zero.native_device_path);
+    EXPECT_EQ(identities[0].eid_index, 0U);
     EXPECT_EQ(identities[1].native_device_path, other.native_device_path);
-    EXPECT_EQ(identities[1].eid_index, 5U);
+    EXPECT_EQ(identities[1].eid_index, 34U);
 
     ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 2).ok());
     ASSERT_EQ(identities.size(), 3U);
-    EXPECT_EQ(identities[0].eid_index, 1U);
-    EXPECT_EQ(identities[1].eid_index, 2U);
-    EXPECT_EQ(identities[2].eid_index, 5U);
+    EXPECT_EQ(identities[0].eid_index, 0U);
+    EXPECT_EQ(identities[1].eid_index, 34U);
+    EXPECT_EQ(identities[2].eid_index, 34U);
     ASSERT_TRUE(resolveDeviceKindIdentities(identities, discovered).ok());
     const auto limited_candidates = physicalDevices(discovered);
     ASSERT_EQ(limited_candidates.size(), 3U);
     EXPECT_EQ(limited_candidates[0].topology_name, other.topology_name);
-    EXPECT_EQ(limited_candidates[1].topology_name, middle.topology_name);
-    EXPECT_EQ(limited_candidates[2].topology_name, lower.topology_name);
+    EXPECT_EQ(limited_candidates[1].topology_name, first.topology_name);
+    EXPECT_EQ(limited_candidates[2].topology_name, zero.topology_name);
 
     ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 3).ok());
     ASSERT_EQ(identities.size(), 4U);
-    EXPECT_EQ(identities[0].eid_index, 1U);
-    EXPECT_EQ(identities[1].eid_index, 2U);
-    EXPECT_EQ(identities[2].eid_index, 3U);
-    EXPECT_EQ(identities[3].eid_index, 5U);
+    EXPECT_EQ(identities[0].eid_index, 0U);
+    EXPECT_EQ(identities[1].eid_index, 34U);
+    EXPECT_EQ(identities[2].eid_index, 35U);
+    EXPECT_EQ(identities[3].eid_index, 34U);
 
     ASSERT_TRUE(resolveDeviceKindIdentities(identities, discovered).ok());
     const auto candidates = physicalDevices(discovered);
     ASSERT_EQ(candidates.size(), 4U);
-    EXPECT_EQ(candidates[0].topology_name, higher.topology_name);
-    EXPECT_EQ(candidates[1].topology_name, other.topology_name);
-    EXPECT_EQ(candidates[2].topology_name, middle.topology_name);
-    EXPECT_EQ(candidates[3].topology_name, lower.topology_name);
+    EXPECT_EQ(candidates[0].topology_name, other.topology_name);
+    EXPECT_EQ(candidates[1].topology_name, middle.topology_name);
+    EXPECT_EQ(candidates[2].topology_name, first.topology_name);
+    EXPECT_EQ(candidates[3].topology_name, zero.topology_name);
+
+    // N is an upper bound per device; fewer eligible EIDs are still valid.
+    ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 6).ok());
+    ASSERT_EQ(identities.size(), 5U);
+    EXPECT_EQ(identities[3].eid_index, 36U);
+    EXPECT_EQ(identities[4].native_device_path, other.native_device_path);
+
+    EXPECT_TRUE(collectLocalDeviceIdentities({excluded_first, excluded_last},
+                                             identities)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(identities.empty());
 
     EXPECT_TRUE(collectLocalDeviceIdentities(discovered, identities, 0)
                     .IsInvalidArgument());
@@ -590,14 +611,14 @@ TEST(UbAutoImportTest, CollectSkipsBondingBeforeApplyingEidLimit) {
     bonding.eid_index = 0;
     bonding.kind = DeviceKind::BONDING;
     auto physical = rmCapableDevice();
-    physical.eid_index = 1;
-    physical.eid = "0001:0000:0000:0001:0000:0000:0000:0000";
+    physical.eid_index = 34;
+    physical.eid = "0001:0000:0000:0022:0000:0000:0000:0000";
 
     std::vector<DeviceIdentity> identities;
     ASSERT_TRUE(
         collectLocalDeviceIdentities({bonding, physical}, identities, 1).ok());
     ASSERT_EQ(identities.size(), 1U);
-    EXPECT_EQ(identities.front().eid_index, 1U);
+    EXPECT_EQ(identities.front().eid_index, 34U);
 }
 
 TEST(UbAutoImportTest, DeviceIdentitiesToJsonMatchesManualSchema) {
@@ -732,13 +753,13 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
 
 TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     auto higher = rmCapableDevice();
-    higher.topology_name = "ub:fake0:eid2";
-    higher.eid_index = 2;
-    higher.eid = "0001:0000:0000:0002:0000:0000:0000:0000";
+    higher.topology_name = "ub:fake0:eid35";
+    higher.eid_index = 35;
+    higher.eid = "0001:0000:0000:0023:0000:0000:0000:0000";
     auto middle = rmCapableDevice();
-    middle.topology_name = "ub:fake0:eid1";
-    middle.eid_index = 1;
-    middle.eid = "0001:0000:0000:0001:0000:0000:0000:0000";
+    middle.topology_name = "ub:fake0:eid34";
+    middle.eid_index = 34;
+    middle.eid = "0001:0000:0000:0022:0000:0000:0000:0000";
     auto adapter = std::make_shared<AutoImportAdapter>(
         std::vector<DeviceInfo>{higher, middle, rmCapableDevice()});
     auto topology = fakeTopology();
@@ -776,7 +797,7 @@ TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     EXPECT_EQ(injected.front().at("transport_modes"),
               device.capabilities.transport_modes);
     EXPECT_EQ(injected.front().at("kind"), "physical");
-    EXPECT_EQ(injected[1].at("eid_index"), 1U);
+    EXPECT_EQ(injected[1].at("eid_index"), 34U);
     EXPECT_EQ(injected[1].at("eid"), middle.eid);
 
     EXPECT_TRUE(transport.uninstall().ok());
