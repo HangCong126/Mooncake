@@ -77,6 +77,11 @@ struct UbJettyPoolParams {
     // Upper bound for the hardware retirement fence. In asynchronous mode it is
     // the total budget from beginDrain() to DELETE_READY.
     uint32_t retire_timeout_ms = 1000;
+    // S1-5: bounded cleanup wait for one stop attempt of the pooled send
+    // chain (the shutdown drain's fence budget). Reaching it leaves the
+    // responsibility graph intact and reports the stop as failed instead of
+    // reporting a cleanup success that was not proven.
+    uint32_t stop_timeout_ms = 1000;
     // Asynchronous drain chain (design §10.1). true is the design default;
     // false is a bisection lever that restores the synchronous quiesce on the
     // error path, never a production fallback.
@@ -468,6 +473,10 @@ struct UbParams {
                                   "transports/ub/jetty_pool/retire_timeout_ms",
                                   parsed.jetty_pool.retire_timeout_ms,
                                   parsed.jetty_pool.retire_timeout_ms));
+        CHECK_STATUS(readPositive(config,
+                                  "transports/ub/jetty_pool/stop_timeout_ms",
+                                  parsed.jetty_pool.stop_timeout_ms,
+                                  parsed.jetty_pool.stop_timeout_ms));
         CHECK_STATUS(readBool(config, "transports/ub/jetty_pool/async_drain",
                               parsed.jetty_pool.async_drain,
                               parsed.jetty_pool.async_drain));

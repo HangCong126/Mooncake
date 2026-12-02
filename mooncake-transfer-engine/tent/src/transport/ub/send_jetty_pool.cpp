@@ -125,6 +125,7 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
         bool can_create = false;
         size_t idle_before = 0;
         size_t in_use_before = 0;
+        PooledLeaseIdentity identity;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -160,6 +161,11 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
             }
             if (chosen != nullptr) {
                 chosen->state = PoolMemberState::kInUse;
+                // S1-1: the attempt pin the identity compares against, written
+                // under the pool mutex with the lease snapshot below.
+                chosen->lease_attempt = attempt;
+                identity = PooledLeaseIdentity{pool_key, chosen->lane, attempt,
+                                               chosen_error_epoch, chosen};
                 ++bucket.in_use;
                 ++total_leases_;
             } else {
@@ -180,6 +186,7 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
             out.jfc_index = chosen_jfc;
             out.jfc_credit_token = credit_token;
             out.error_epoch = chosen_error_epoch;
+            out.identity = std::move(identity);
             if (options_.verbose_events || VLOG_IS_ON(1)) {
                 if (options_.verbose_events) {
                     LOG(INFO)
@@ -573,6 +580,16 @@ Status SendJettyPool::returnOnce(SliceJettyLease lease,
     size_t idle_after = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (member->async_retire_started) {
+            // S1-1 phase two: the two-phase retirement already moved this
+            // member out of Serving and into the retirement chain. This return
+            // only consumes the lease: no S decrement (already done), no
+            // second R increment, no return to Idle. The member itself keeps
+            // draining/deleting through the chain it is registered with.
+            ++total_returns_;
+            ++async_retire_settled_;
+            return Status::OK();
+        }
         if (member->state != PoolMemberState::kInUse) {
             ++double_returns_;
             LOG(ERROR) << "UB pool double return: device_key=" << device_key_
@@ -591,6 +608,8 @@ Status SendJettyPool::returnOnce(SliceJettyLease lease,
         ++total_returns_;
         if (completion_gate_passed && !stopping_) {
             member->state = PoolMemberState::kIdle;
+            // The attempt pin is no longer live; the next lease overwrites it.
+            member->lease_attempt = AttemptKey{};
             buckets_[member->pool_key].idle.push_front(member);  // LIFO head
         } else {
             retireMemberLocked(member,
@@ -652,6 +671,16 @@ Status SendJettyPool::retireFaulted(SliceJettyLease lease,
     std::shared_ptr<JettyDrainController> controller;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (member->async_retire_started) {
+            // S1-1 phase two (settle-once): the timeout scan already retired
+            // this member into the drain chain. Consuming the lease here is
+            // the whole settlement: the fence is already registered and the
+            // member never re-enters circulation, so a second fence would be
+            // a duplicate of evidence the chain already owns.
+            ++total_returns_;
+            ++async_retire_settled_;
+            return Status::OK();
+        }
         if (member->state != PoolMemberState::kInUse) {
             ++double_returns_;
             return Status::InvalidArgument(
@@ -764,6 +793,101 @@ Status SendJettyPool::retireFaulted(SliceJettyLease lease,
     return Status::OK();
 }
 
+Status SendJettyPool::beginAsyncRetire(const PooledLeaseIdentity& identity,
+                                       const std::string& reason) {
+    if (!identity.valid()) {
+        return Status::InvalidArgument(
+            "UB send pool async retire requires a valid identity" LOC_MARK);
+    }
+    const std::shared_ptr<PoolMember> member = identity.member;
+    std::shared_ptr<JettyDrainController> controller;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (member->pool_key != identity.pool_key ||
+            member->lane != identity.lane) {
+            return Status::InvalidArgument(
+                "UB send pool async retire identity does not name this "
+                "member" LOC_MARK);
+        }
+        if (member->async_retire_started) {
+            // Idempotent: a repeated scan or a racing fence proof. Phase one
+            // already ran; the lease settles through phase two.
+            return Status::OK();
+        }
+        if (member->state != PoolMemberState::kInUse) {
+            // Already retired or settled through another path (for example
+            // the record completed naturally and returned the lease). The
+            // scan's evidence is stale but the member needs no retirement.
+            return Status::OK();
+        }
+        if (member->error_epoch != identity.lease_epoch ||
+            !(member->lease_attempt == identity.attempt)) {
+            // The member was retired and re-leased after the identity was
+            // snapshotted, or the epoch moved another way: refuse rather than
+            // retire a generation the identity cannot vouch for.
+            return Status::InvalidArgument(
+                "UB send pool async retire identity is stale "
+                "(epoch/attempt moved)" LOC_MARK);
+        }
+        // Phase one under the pool mutex: S→R. Leave Serving, close the post
+        // gate and record the tombstone; the lease stays with the record.
+        auto bucket = buckets_.find(member->pool_key);
+        if (bucket != buckets_.end() && bucket->second.in_use > 0) {
+            --bucket->second.in_use;
+        }
+        member->async_retire_started = true;
+        member->retire_reason = reason.empty() ? "async retire" : reason;
+        ++member->error_epoch;
+        noteTombstoneLocked(member);
+        const bool async = options_.async_drain && drain_controller_ != nullptr &&
+                           member->jetty != nullptr;
+        if (async) {
+            member->state = PoolMemberState::kDraining;
+            controller = drain_controller_;
+            // The budget stays charged for the whole drain; the object merely
+            // stops counting as serving (design §4.4).
+            (void)budget_->transition(member->budget,
+                                      BudgetObjectState::kQuarantined);
+            draining_[member->lane.lane_generation] = member;
+            ++drain_begin_;
+        } else {
+            // No asynchronous chain attached (registration failure or a
+            // direct-pool user): local quarantine keeps the handle, the
+            // tombstone and the budget charged; never a synchronous drain.
+            member->state = PoolMemberState::kQuarantined;
+            (void)budget_->transition(member->budget,
+                                      BudgetObjectState::kQuarantined);
+            quarantined_.push_back(member);
+            refreshBackpressureLocked();
+        }
+        ++async_retire_begun_;
+    }
+    if (controller != nullptr) {
+        // Phase one tail, outside the pool lock: register the hardware fence
+        // with the drain controller (non-blocking hand-off).
+        DrainRequest request;
+        request.lane = member->lane;
+        request.pool_key = member->pool_key;
+        request.error_epoch = member->error_epoch;
+        request.jfc_index = member->jfc_index;
+        request.post_gate_closed = true;
+        const Status begun = controller->beginDrain(request);
+        if (!begun.ok()) {
+            // Registration failure (controller stopping or executor full):
+            // keep the member, its identity and its budget; local quarantine,
+            // never a synchronous drain (S1-4).
+            LOG_EVERY_N(WARNING, 100)
+                << "UB pooled member async retire could not register its "
+                   "drain; keeping it quarantined: "
+                << begun.ToString();
+            return quarantineDrain(member->lane,
+                                   "async retire drain begin rejected: " +
+                                       begun.ToString());
+        }
+    }
+    return Status::OK();
+}
+
 void SendJettyPool::attachDrainController(
     std::shared_ptr<JettyDrainController> controller) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -774,6 +898,11 @@ std::shared_ptr<JettyDrainController> SendJettyPool::drainController()
     const {
     std::lock_guard<std::mutex> lock(mutex_);
     return drain_controller_;
+}
+
+bool SendJettyPool::asyncRetireAvailable() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return options_.async_drain && drain_controller_ != nullptr;
 }
 
 JettyPtr SendJettyPool::drainJettyFor(const PoolLaneKey& lane) const {
@@ -1150,18 +1279,27 @@ Status SendJettyPool::drainIdle() {
         // joined, nothing may still be leased or mid-creation. A non-zero
         // count means the shutdown ordering contract was violated; surface
         // it instead of silently closing the parent JFC under live members.
+        // S1-1: a phase-one async retire that has not settled yet is the
+        // same "lease still outstanding" fact; the drain controller (or its
+        // synchronous shutdown fallback below) owns that member, but the
+        // record that holds the lease must have settled by now, so a
+        // non-zero difference is surfaced the same way.
         size_t in_use = 0;
         size_t creating = 0;
         for (const auto& entry : buckets_) {
             in_use += entry.second.in_use;
             creating += entry.second.creating;
         }
-        if (in_use != 0 || creating != 0) {
+        const uint64_t async_outstanding =
+            async_retire_begun_.load(std::memory_order_relaxed) -
+            async_retire_settled_.load(std::memory_order_relaxed);
+        if (in_use != 0 || creating != 0 || async_outstanding != 0) {
             LOG(ERROR) << "UB send pool drainIdle found " << in_use
                        << " in-use and " << creating
-                       << " creating members after the shutdown barrier; "
-                          "stop every posting/polling consumer before the "
-                          "context shutdown"
+                       << " creating members after the shutdown barrier"
+                       << " (async-retired leases outstanding: "
+                       << async_outstanding << "); stop every posting/polling "
+                          "consumer before the context shutdown"
                        << LOC_MARK;
         }
     }
@@ -1328,6 +1466,10 @@ SendJettyPoolStats SendJettyPool::stats() const {
         drain_delete_ready_.load(std::memory_order_relaxed);
     result.drain_quarantined =
         drain_quarantined_.load(std::memory_order_relaxed);
+    result.async_retire_begun =
+        async_retire_begun_.load(std::memory_order_relaxed);
+    result.async_retire_settled =
+        async_retire_settled_.load(std::memory_order_relaxed);
     result.delete_consumed = delete_consumed_.load(std::memory_order_relaxed);
     result.delete_retained = delete_retained_.load(std::memory_order_relaxed);
     result.delete_unknown = delete_unknown_.load(std::memory_order_relaxed);

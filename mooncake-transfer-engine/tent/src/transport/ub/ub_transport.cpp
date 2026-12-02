@@ -1071,9 +1071,22 @@ struct UbTransport::Impl {
                             return workers != nullptr &&
                                    workers->pooledLaneConverged(lane);
                         };
+                    // S1-3: the controller proved the hardware fence for one
+                    // pooled lane; the worker settles the matching record
+                    // through the completion gate (idempotent).
+                    callbacks.onHardwareFenceProven =
+                        [this](const ub::LaneRefKey& lane,
+                               uint64_t retirement_epoch) {
+                            if (workers != nullptr) {
+                                workers->onPooledFenceProven(
+                                    lane, retirement_epoch);
+                            }
+                        };
                     ub::DrainOptions drain_options;
                     drain_options.retire_timeout_ms =
                         params.jetty_pool.retire_timeout_ms;
+                    drain_options.stop_timeout_ms =
+                        params.jetty_pool.stop_timeout_ms;
                     drain_options.flush_batch =
                         params.jetty_pool.drain_flush_batch;
                     drain_options.quarantine_threshold =

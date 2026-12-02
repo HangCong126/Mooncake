@@ -191,6 +191,11 @@ struct UbBusinessStatsSnapshot {
     uint64_t eid_scope_denied{0};
     uint64_t timeout_fence_submitted{0};
     uint64_t timeout_fence_rejected{0};
+    // S1-2: pooled two-phase retirements started by the timeout scan, and
+    // rejections where the identity was stale (the member was already
+    // re-leased/retired; the record settles through its natural path).
+    uint64_t pooled_async_retire_submitted{0};
+    uint64_t pooled_async_retire_rejected{0};
     uint64_t device_retire_rejected{0};
     // F6c: requests terminated because Request::deadline_ns had passed. All
     // four stay zero when deadline_ns == 0 or the switch is off.
@@ -305,6 +310,12 @@ class UbWorkers final : public gate::Sink {
     // once through the normal completion path. Returns true when this call
     // settled it, false when the token was already claimed and disposed.
     bool settleDrainedWr(const Completion& completion, uint64_t jfc_index);
+    // S1-3: the drain controller published the hardware fence proof for one
+    // pooled lane. Validates identity/epoch, settles the matching record
+    // through the completion gate and drops its lane reference. Idempotent.
+    // Runs on the drain control executor with no controller lock held.
+    void onPooledFenceProven(const LaneRefKey& lane,
+                              uint64_t retirement_epoch);
     // True once no registered record still holds the lane's lease, i.e. the
     // completion gate claimed and disposed of every owner. This is the
     // evidence DELETE_READY condition ⑤ asks for, derived from the existing
@@ -520,6 +531,11 @@ class UbWorkers final : public gate::Sink {
     void handleLocalDeviceFailure(const UbContextPtr& context);
     void progressLocalDeviceFailure(const UbContextPtr& context);
     void scanTimeouts();
+    // S1-2: phase one of the pooled two-phase timeout retirement. Runs on
+    // the scan thread under pooled_retire_mutex_; never fences, never calls
+    // the provider.
+    void registerPooledTimeoutRetire(
+        const std::shared_ptr<BusinessRecord>& record);
     // F6a: one discovered deadline fence. The poller only claims and enqueues;
     // the native quiesce runs on the control executor.
     struct TimeoutFenceJob {
@@ -648,6 +664,10 @@ class UbWorkers final : public gate::Sink {
     std::atomic<uint64_t> expired_inflight_{0};
     std::atomic<uint64_t> timeout_fence_submitted_{0};
     std::atomic<uint64_t> timeout_fence_rejected_{0};
+    // S1-2: pooled two-phase retirements started by the timeout scan and
+    // stale-identity rejections (diagnostics only).
+    std::atomic<uint64_t> pooled_async_retire_submitted_{0};
+    std::atomic<uint64_t> pooled_async_retire_rejected_{0};
     std::atomic<uint64_t> device_retire_rejected_{0};
     // Deduplicates device-retirement jobs per local NIC: the poller sees the
     // failed context repeatedly and must not queue one job per poll.
@@ -684,6 +704,12 @@ class UbWorkers final : public gate::Sink {
 
     mutable std::mutex records_mutex_;
     mutable std::mutex endpoint_drain_mutex_;
+    // S1-2: short registration lock for the pooled timeout-retirement
+    // section of scanTimeouts(). It covers only the claim + beginAsyncRetire
+    // registration (pool lock inside, no provider call); stop() takes it as
+    // the shutdown barrier that proves no pooled registration can appear
+    // behind it.
+    mutable std::mutex pooled_retire_mutex_;
     // Kept under its original name: stop() still waits on it for the registry
     // to drain.
     std::condition_variable inflight_cv_;

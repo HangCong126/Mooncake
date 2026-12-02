@@ -131,6 +131,7 @@ class DrainHarness {
     }
     [[nodiscard]] NativeBudget& budget() { return *budget_; }
     [[nodiscard]] TombstoneTable& tombstones() { return *tombstones_; }
+    [[nodiscard]] JfcCreditLedger& credits() { return *credits_; }
     [[nodiscard]] JettyDrainController& controller() { return *controller_; }
     [[nodiscard]] const JfcPtr& jfcHandle() const { return jfc_handle_; }
     [[nodiscard]] DrainStats drainStats() const { return controller_->stats(); }
@@ -565,8 +566,12 @@ TEST(UbJettyDrainControllerTest, ResponsibilityNotConvergedBlocksDelete) {
     EXPECT_TRUE(
         harness.controller().onEntityEvent(DrainHarness::marker(jetty_id), 0));
     harness.pump();
-    // Convergence gates the finish; without it the drain keeps its owner.
-    EXPECT_EQ(harness.adapter().finishDrainCalls(), 0U);
+    // S1-3 order: marker + empty software SQ + finishDrain are the complete
+    // fence evidence, so finish runs and the proof is published BEFORE the
+    // convergence check. Convergence still gates DELETE_READY: without it the
+    // drain keeps its owner and the native Jetty is not deleted.
+    EXPECT_GE(harness.adapter().finishDrainCalls(), 1U);
+    EXPECT_EQ(harness.drainStats().fence_proof_published, 1U);
     EXPECT_EQ(harness.drainStats().drain_delete_ready, 0U);
     EXPECT_EQ(harness.drainStats().drain_pending, 1U);
     EXPECT_EQ(harness.adapter().liveJettyCount(), 1U);
@@ -859,6 +864,171 @@ TEST(UbJettyDrainControllerTest, DrainSchedulingFailureIsCounted) {
     EXPECT_EQ(harness.pool().stats().quarantined_members, 1U);
     EXPECT_EQ(harness.adapter().liveJettyCount(), 1U);
     EXPECT_TRUE(harness.drainStats().async_drain_supported);
+}
+
+// ---------------------------------------------------------------------------
+// S1-1: two-phase retirement through beginAsyncRetire()
+// ---------------------------------------------------------------------------
+
+TEST(UbJettyDrainControllerTest, BeginAsyncRetireMovesMemberOutOfServing) {
+    DrainHarness harness;
+    LeaseWithCredit grant;
+    const AttemptKey attempt{1, 500, 1};
+    ASSERT_TRUE(harness.pool().tryLease(DrainHarness::key(), attempt, grant)
+                    .ok());
+    ASSERT_TRUE(grant.identity.valid());
+    const PooledLeaseIdentity identity = grant.identity;
+    EXPECT_EQ(harness.pool().stats().in_use_members, 1U);
+
+    // Phase one: no provider call, no lease consumption, S -> R.
+    ASSERT_TRUE(
+        harness.pool().beginAsyncRetire(identity, "slice timeout").ok());
+    // No control task ran: modify ERROR has not happened yet, but the
+    // registration is already visible.
+    EXPECT_EQ(harness.adapter().modifyErrorCalls(), 0U);
+    EXPECT_EQ(harness.drainStats().drain_begin, 1U);
+    const auto stats = harness.pool().stats();
+    EXPECT_EQ(stats.in_use_members, 0U);
+    EXPECT_EQ(stats.idle_members, 0U);
+    EXPECT_EQ(stats.draining_members, 1U);
+    EXPECT_EQ(stats.async_retire_begun, 1U);
+    EXPECT_EQ(stats.async_retire_settled, 0U);
+
+    // Idempotent: a repeated registration (a rescan) is a no-op.
+    EXPECT_TRUE(harness.pool().beginAsyncRetire(identity, "rescan").ok());
+    EXPECT_EQ(harness.pool().stats().draining_members, 1U);
+    EXPECT_EQ(harness.pool().stats().async_retire_begun, 1U);
+    EXPECT_EQ(harness.drainStats().drain_begin, 1U);
+
+    // Phase two: the record settles the lease through returnOnce(); the
+    // member is already in the drain chain, so the return must not put it
+    // back into circulation and must not count a second retirement.
+    ASSERT_TRUE(
+        harness.pool().returnOnce(std::move(grant.lease), true).ok());
+    harness.pool().creditLedger()->release(grant.jfc_index,
+                                           grant.jfc_credit_token);
+    const auto settled = harness.pool().stats();
+    EXPECT_EQ(settled.idle_members, 0U);
+    EXPECT_EQ(settled.in_use_members, 0U);
+    EXPECT_EQ(settled.draining_members, 1U);
+    EXPECT_EQ(settled.total_returns, 1U);
+    EXPECT_EQ(settled.async_retire_settled, 1U);
+    EXPECT_EQ(settled.double_returns, 0U);
+
+    // The chain then retires the member normally: one full pump reaches
+    // DELETE_READY and the member is destroyed.
+    harness.pump();
+    EXPECT_TRUE(harness.controller().onEntityEvent(
+        DrainHarness::marker(identity.lane.jetty_id), 0));
+    harness.pump();
+    EXPECT_EQ(harness.drainStats().drain_delete_ready, 1U);
+    EXPECT_EQ(harness.adapter().liveJettyCount(), 0U);
+}
+
+TEST(UbJettyDrainControllerTest, BeginAsyncRetireRejectsStaleIdentity) {
+    DrainHarness harness;
+    LeaseWithCredit grant;
+    ASSERT_TRUE(harness.pool().tryLease(DrainHarness::key(),
+                                        AttemptKey{1, 501, 1}, grant)
+                    .ok());
+    const PooledLeaseIdentity identity = grant.identity;
+
+    // Wrong epoch: refuse rather than retire a generation the identity
+    // cannot vouch for.
+    PooledLeaseIdentity stale_epoch = identity;
+    stale_epoch.lease_epoch = identity.lease_epoch + 1;
+    EXPECT_TRUE(
+        harness.pool().beginAsyncRetire(stale_epoch, "scan").IsInvalidArgument());
+    // Wrong attempt: the "old scan meets a re-leased member" race.
+    PooledLeaseIdentity stale_attempt = identity;
+    stale_attempt.attempt = AttemptKey{1, 502, 1};
+    EXPECT_TRUE(harness.pool()
+                    .beginAsyncRetire(stale_attempt, "scan")
+                    .IsInvalidArgument());
+    // No retirement was started and the member is still Serving.
+    EXPECT_EQ(harness.pool().stats().in_use_members, 1U);
+    EXPECT_EQ(harness.pool().stats().draining_members, 0U);
+    EXPECT_EQ(harness.drainStats().drain_begin, 0U);
+
+    // The lease is untouched: a normal return still settles it.
+    ASSERT_TRUE(
+        harness.pool().returnOnce(std::move(grant.lease), true).ok());
+    EXPECT_EQ(harness.pool().stats().idle_members, 1U);
+}
+
+TEST(UbJettyDrainControllerTest,
+     RetireFaultedAfterAsyncRetireSettlesOnlyOnce) {
+    DrainHarness harness;
+    LeaseWithCredit grant;
+    ASSERT_TRUE(harness.pool().tryLease(DrainHarness::key(),
+                                        AttemptKey{1, 503, 1}, grant)
+                    .ok());
+    const PooledLeaseIdentity identity = grant.identity;
+    ASSERT_TRUE(
+        harness.pool().beginAsyncRetire(identity, "slice timeout").ok());
+
+    // Phase two through retireFaulted(): the member is already retired into
+    // the chain, so this is lease-consumption only - no double-return error,
+    // no second fence registration, no return to circulation.
+    ASSERT_TRUE(harness.pool()
+                    .retireFaulted(std::move(grant.lease), "timeout settled",
+                                   /*fence_hardware=*/false)
+                    .ok());
+    harness.pool().creditLedger()->release(grant.jfc_index,
+                                           grant.jfc_credit_token);
+    const auto stats = harness.pool().stats();
+    EXPECT_EQ(stats.draining_members, 1U);
+    EXPECT_EQ(stats.idle_members, 0U);
+    EXPECT_EQ(stats.async_retire_settled, 1U);
+    EXPECT_EQ(stats.double_returns, 0U);
+    EXPECT_EQ(harness.drainStats().drain_begin, 1U);
+}
+
+TEST(UbJettyDrainControllerTest,
+     BeginAsyncRetireWithoutControllerQuarantinesLocally) {
+    // A pool without an asynchronous drain chain (direct-pool user): phase
+    // one still removes the member from Serving, but the registration keeps
+    // the handle, the tombstone and the budget charged in local quarantine;
+    // it never degrades to a synchronous drain.
+    DrainHarness harness(/*async_drain=*/true, /*with_controller=*/false);
+    LeaseWithCredit grant;
+    ASSERT_TRUE(harness.pool().tryLease(DrainHarness::key(),
+                                        AttemptKey{1, 504, 1}, grant)
+                    .ok());
+    ASSERT_TRUE(
+        harness.pool().beginAsyncRetire(grant.identity, "slice timeout").ok());
+    const auto stats = harness.pool().stats();
+    EXPECT_EQ(stats.in_use_members, 0U);
+    EXPECT_EQ(stats.quarantined_members, 1U);
+    EXPECT_EQ(stats.async_retire_begun, 1U);
+    EXPECT_EQ(harness.adapter().liveJettyCount(), 1U);
+    // The registration failure path (S1-4) keeps the responsibility.
+    EXPECT_EQ(stats.leaked_leases, 0U);
+
+    ASSERT_TRUE(
+        harness.pool().returnOnce(std::move(grant.lease), true).ok());
+    EXPECT_EQ(harness.pool().stats().async_retire_settled, 1U);
+}
+
+// ---------------------------------------------------------------------------
+// S1-3: the hardware fence proof is published once, before convergence
+// ---------------------------------------------------------------------------
+
+TEST(UbJettyDrainControllerTest, FenceProofPublishedOncePerDrain) {
+    DrainHarness harness;
+    ASSERT_TRUE(harness.retireFaulted().ok());
+    const uint32_t jetty_id = harness.lastJettyId();
+    harness.pump();
+    EXPECT_TRUE(
+        harness.controller().onEntityEvent(DrainHarness::marker(jetty_id), 0));
+    harness.pump();
+    // The whole chain (including the proof publication and convergence)
+    // resolved in one pump when the provider answers synchronously.
+    EXPECT_EQ(harness.drainStats().fence_proof_published, 1U);
+    EXPECT_EQ(harness.drainStats().drain_delete_ready, 1U);
+    // A late duplicate proof request cannot re-publish for a terminal entry.
+    harness.tick();
+    EXPECT_EQ(harness.drainStats().fence_proof_published, 1U);
 }
 
 }  // namespace

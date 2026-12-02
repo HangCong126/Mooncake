@@ -154,6 +154,11 @@ struct UbWorkers::BusinessRecord {
     // itself is handed over on the finalize path, so the lane is snapshotted
     // here while the lease is still valid.
     PoolLaneKey pooled_lane{};
+    // S1-1: immutable identity snapshot of the leased member, saved before
+    // the record is published. The timeout scan uses it to start the
+    // two-phase retirement (beginAsyncRetire) without touching the lease,
+    // which the completion path may hand over concurrently.
+    PooledLeaseIdentity pooled_identity{};
     // Context incarnation of the leased member. The lane ledger spans all
     // Contexts, so pooled_lane.lane_generation alone is ambiguous (INV-ID-3).
     uint64_t context_incarnation{0};
@@ -338,6 +343,12 @@ Status UbWorkers::stop() {
     // after this barrier and escape the shutdown snapshot.
     {
         std::lock_guard<std::mutex> lock(endpoint_drain_mutex_);
+    }
+    // S1-2: the pooled registration section of scanTimeouts() is covered by
+    // its own short lock; take it as the same shutdown barrier so no
+    // beginAsyncRetire registration can appear behind this point.
+    {
+        std::lock_guard<std::mutex> lock(pooled_retire_mutex_);
     }
     // F6a/F6a2: scans are disabled and the barrier above proves no scan is in
     // its claim section any more, so every job that can still touch a native
@@ -743,6 +754,12 @@ UbBusinessStatsSnapshot UbWorkers::businessStats() const {
     out.eid_scope_denied = eid_scope_denied_.load(std::memory_order_relaxed);
     out.timeout_fence_submitted =
         timeout_fence_submitted_.load(std::memory_order_relaxed);
+    // S1-2: pooled two-phase retirements started by the timeout scan and
+    // stale-identity rejections.
+    out.pooled_async_retire_submitted =
+        pooled_async_retire_submitted_.load(std::memory_order_relaxed);
+    out.pooled_async_retire_rejected =
+        pooled_async_retire_rejected_.load(std::memory_order_relaxed);
     out.timeout_fence_rejected =
         timeout_fence_rejected_.load(std::memory_order_relaxed);
     out.device_retire_rejected =
@@ -3034,6 +3051,9 @@ void UbWorkers::processPendingPooled(
                              local, remote, attempt);
     record->pool = pool;
     record->pooled_lane = leased.lease.lane();
+    // S1-1: save the immutable identity before the record is published, so
+    // the timeout scan never has to read the lease itself.
+    record->pooled_identity = leased.identity;
     record->lease = std::move(leased.lease);
     record->credit_jfc_index = leased.jfc_index;
     record->credit_token = leased.jfc_credit_token;
@@ -3815,12 +3835,16 @@ void UbWorkers::onDuplicate(CompletionRecord& record) {
 }
 
 void UbWorkers::scanTimeouts() {
-    // F6a: this function runs on a JFC poller, so it must never call into the
-    // provider. It snapshots, claims once and enqueues; runTimeoutFence() does
-    // the native fence on the control executor. The drain mutex is still held
-    // for the claim+enqueue section so stop()'s barrier proves no fence job can
-    // appear after it.
-    std::lock_guard<std::mutex> drain_lock(endpoint_drain_mutex_);
+    // F6a + S1-2: pooled and legacy records are claimed separately. The
+    // pooled branch never fences on the scan thread and never touches the
+    // shared endpoint drain mutex: deadline + post returned + no active
+    // handler -> the gate marks the timeout once -> beginAsyncRetire()
+    // (pool lock only, no provider call, no hardware wait) -> the poller
+    // continues immediately. The legacy branch keeps the original claim +
+    // enqueue section under endpoint_drain_mutex_ so stop()'s barrier still
+    // proves no fence job can appear after it; the pooled registrations get
+    // their own short lock (pooled_retire_mutex_) that stop() takes as the
+    // same barrier.
     if (!timeout_scans_enabled_.load(std::memory_order_acquire)) return;
     const uint64_t now = steadyNowNs();
     std::vector<std::shared_ptr<BusinessRecord>> expired;
@@ -3833,6 +3857,7 @@ void UbWorkers::scanTimeouts() {
             }
         }
     }
+    std::vector<std::shared_ptr<BusinessRecord>> legacy;
     for (const auto& record : expired) {
         // D-7: a record whose native post has not returned is not fenced yet.
         // Marking it now would let the scan race a post call that is still
@@ -3842,11 +3867,108 @@ void UbWorkers::scanTimeouts() {
                 1, std::memory_order_relaxed);
             continue;
         }
-        // One-shot mark. The fault side effects stay unclaimed until there is
-        // evidence: a revoked timeout must not swallow the real fault (IN-11).
+        if (record->pool && record->pool->asyncRetireAvailable()) {
+            // S1-2 pooled branch: only the claim + registration section is
+            // covered by the short registration lock; it never covers a
+            // provider call (there is none) and never waits on hardware.
+            {
+                std::lock_guard<std::mutex> retire_lock(pooled_retire_mutex_);
+                if (!timeout_scans_enabled_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                // One-shot mark. The fault side effects stay unclaimed until
+                // there is evidence: a revoked timeout must not swallow the
+                // real fault (IN-11).
+                if (!gate::onTimeout(record->core)) continue;
+                registerPooledTimeoutRetire(record);
+            }
+            continue;
+        }
+        // Legacy path: unpooled records, and pooled records whose pool has no
+        // asynchronous drain chain attached (direct-pool users keep the
+        // pre-drain synchronous fence, send_jetty_pool.h contract).
+        legacy.push_back(record);
+    }
+    if (legacy.empty()) return;
+    std::lock_guard<std::mutex> drain_lock(endpoint_drain_mutex_);
+    for (const auto& record : legacy) {
+        // Re-check under the drain mutex: stop() disables scans and takes
+        // this mutex as its barrier, so no claim can happen behind it.
+        if (!timeout_scans_enabled_.load(std::memory_order_acquire)) break;
         if (!gate::onTimeout(record->core)) continue;
         enqueueTimeoutFence(record);
     }
+}
+
+void UbWorkers::registerPooledTimeoutRetire(
+    const std::shared_ptr<BusinessRecord>& record) {
+    // S1-2: start phase one of the two-phase retirement. The identity was
+    // snapshotted while the lease was valid; the lease itself is never read
+    // here (the completion path may hand it over concurrently).
+    if (!record || !record->pool) return;
+    const Status begun = record->pool->beginAsyncRetire(
+        record->pooled_identity, "slice timeout");
+    if (begun.ok()) {
+        pooled_async_retire_submitted_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Stale identity (member re-leased / epoch moved): the record is settling
+    // or settled through its natural path, so the timeout mark stays as-is;
+    // this is not fence evidence and no revoke is needed. Counted for
+    // observability only.
+    pooled_async_retire_rejected_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
+                                    uint64_t retirement_epoch) {
+    // S1-3: the drain controller proved the hardware retirement fence
+    // (marker + empty software SQ + successful finishDrain). Settle the
+    // matching record through the same gate path a proven timeout fence
+    // used; the fence evidence then settles TIMEOUT and finalizes once
+    // (§6.7). Idempotent: a record that already settled through a natural
+    // CQE is not registered any more and this call is a no-op.
+    std::shared_ptr<BusinessRecord> record;
+    {
+        std::lock_guard<std::mutex> lock(records_mutex_);
+        for (const auto& [_, candidate] : records_) {
+            if (candidate->pool &&
+                candidate->context_incarnation == lane.context_incarnation &&
+                candidate->pooled_lane.lane_generation ==
+                    lane.lane_generation) {
+                record = candidate;
+                break;
+            }
+        }
+    }
+    if (!record) return;
+    // The retirement epoch published by the controller must be exactly the
+    // one the record's identity snapshot saw plus the single retirement
+    // bump; evidence of another retirement generation must not settle this
+    // record.
+    if (record->pooled_identity.valid() &&
+        retirement_epoch != record->pooled_identity.lease_epoch + 1) {
+        return;
+    }
+    if (record->core.handler_refs.load(std::memory_order_acquire) != 0) {
+        // D-7 guard: the post call stack is still live on this record, so the
+        // fence evidence must not settle it yet. Unreachable through the
+        // production chain (the drain only starts after the scan proved the
+        // post returned); counted rather than assumed.
+        gate_ctx_.stats.timeout_deferred_by_post_return.fetch_add(
+            1, std::memory_order_relaxed);
+        return;
+    }
+    // Production always arrives here already marked: the timeout scan
+    // claimed the provisional TIMEOUT before beginAsyncRetire() registered
+    // the drain. Claiming it here too makes the proof self-contained (the
+    // fence evidence settles TIMEOUT by itself) and stays idempotent when
+    // the scan already claimed it.
+    (void)gate::onTimeout(record->core);
+    // The erase and the "is this record still mine?" check happen in one
+    // critical section: if a drained completion already claimed and disposed
+    // of the record, this proof must not release the owners again (IN-4).
+    eraseRecord(record->core.token, record.get());
+    gate::onFenceProven(record->core, *this, gate_ctx_);
 }
 
 void UbWorkers::runTimeoutFence(const TimeoutFenceJob& job) {

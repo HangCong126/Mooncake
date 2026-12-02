@@ -591,6 +591,68 @@ TEST(UbPoolIntegrationTest, ShutdownSettlesAnInflightLeaseWithoutLeaking) {
     (void)path.adapter()->shutdown();
 }
 
+// S1-3: the drain controller's hardware fence proof settles the matching
+// pooled record through the completion gate (production wiring:
+// ub_transport.cpp passes UbWorkers::onPooledFenceProven as
+// DrainCallbacks::onHardwareFenceProven). Direct invocation here. The proof
+// settles TIMEOUT without any WR completion, releases the credit and the
+// lease exactly once, and a repeated proof for the settled lane is a no-op
+// (no double settle, no double release).
+TEST(UbPoolIntegrationTest, FenceProofSettlesTheMatchingRecord) {
+    PooledDataPath path(/*slice_timeout_ms=*/5000);
+    ASSERT_TRUE(path.start());
+    path.adapter()->holdNextCompletion();
+
+    auto task = path.makeTask(/*slice_count=*/1);
+    ASSERT_TRUE(path.workers().submit(task).ok());
+    // Wait for the published record, not just the lease: in_use_members is
+    // set inside tryLease before the record is registered.
+    ASSERT_TRUE(PooledDataPath::waitFor(
+        [&] { return task->inflightAttempts() == 1; }));
+    // The first leased member of a fresh pool is lane generation 1 with
+    // lease epoch 0, so the published retirement epoch is 1.
+    const LaneRefKey lane{path.contextIncarnation(), 1};
+    path.workers().onPooledFenceProven(lane, /*retirement_epoch=*/1);
+    EXPECT_TRUE(PooledDataPath::waitFor(
+        [&] { return task->transferStatus().s != PENDING; }));
+    EXPECT_EQ(task->transferStatus().s, TIMEOUT);
+    EXPECT_EQ(path.credits().outstanding(0), 0U);
+    EXPECT_EQ(task->inflightAttempts(), 0U);
+    const auto pool_stats = path.pool().stats();
+    EXPECT_EQ(pool_stats.in_use_members, 0U);
+    EXPECT_EQ(pool_stats.leaked_leases, 0U);
+    EXPECT_EQ(pool_stats.double_returns, 0U);
+    EXPECT_EQ(pool_stats.total_returns, 1U);
+
+    // Idempotent: the record already settled and was erased, so a repeated
+    // proof is a no-op.
+    path.workers().onPooledFenceProven(lane, /*retirement_epoch=*/1);
+    EXPECT_EQ(path.pool().stats().double_returns, 0U);
+    EXPECT_EQ(path.credits().outstanding(0), 0U);
+    EXPECT_EQ(path.pool().stats().total_returns, 1U);
+
+    // An epoch mismatch must not settle a record of another retirement
+    // generation: the lane matches but the evidence does not.
+    path.adapter()->holdNextCompletion();
+    auto second = path.makeTask(/*slice_count=*/1);
+    ASSERT_TRUE(path.workers().submit(second).ok());
+    ASSERT_TRUE(PooledDataPath::waitFor(
+        [&] { return second->inflightAttempts() == 1; }));
+    const LaneRefKey lane2{path.contextIncarnation(), 2};
+    // A stale epoch (2 would be right for this fresh member's lease): the
+    // record must stay pending and the lease must stay intact.
+    path.workers().onPooledFenceProven(lane2, /*retirement_epoch=*/7);
+    EXPECT_EQ(second->transferStatus().s, PENDING);
+    EXPECT_EQ(path.pool().stats().in_use_members, 1U);
+    // The correct epoch settles it.
+    path.workers().onPooledFenceProven(lane2, /*retirement_epoch=*/1);
+    EXPECT_TRUE(PooledDataPath::waitFor(
+        [&] { return second->transferStatus().s != PENDING; }));
+
+    EXPECT_TRUE(path.workers().stop().ok());
+    (void)path.adapter()->shutdown();
+}
+
 // W3 review B1 regression: a slice deferred BEFORE beginAttempt() is still
 // kQueued. The reflow used markQueued(), which refuses kQueued, so the slice
 // was canceled instead of retried. Here the defer comes from the pool

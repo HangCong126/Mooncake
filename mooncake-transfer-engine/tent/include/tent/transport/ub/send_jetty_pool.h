@@ -118,6 +118,16 @@ struct PoolMember {
     // read on the pool side (INV-3 / F9.3).
     std::atomic<PoolMemberState> state{PoolMemberState::kCreating};
     uint64_t error_epoch = 0;
+    // S1-1: the attempt that currently holds the lease. Written under the
+    // pool mutex at lease time; beginAsyncRetire() compares it with the
+    // PooledLeaseIdentity snapshot so an old timeout scan can never retire a
+    // member that a newer attempt already re-leased.
+    AttemptKey lease_attempt{};
+    // S1-1: true once beginAsyncRetire() moved this member out of Serving
+    // into the retirement chain while its lease is still outstanding. The
+    // later returnOnce()/retireFaulted() settle is then lease-consumption
+    // only: no second S decrement, no second R increment, no return to Idle.
+    bool async_retire_started = false;
     // True once a tombstone entry records this generation's unproven
     // destruction. Native budget may only be released after that entry is
     // erased (design §5.3/§7.2).
@@ -191,6 +201,32 @@ class SliceJettyLease {
 // Lease plus the non-blocking JFC credit reservation for the WR the caller
 // is about to post. The credit token must be released on the completion or
 // rollback path, exactly once.
+// S1-1 (two-phase retirement): immutable identity of one leased member. The
+// record snapshots it while the lease is valid; the timeout scan uses it to
+// start the asynchronous retirement and never reads the lease. The strong
+// member reference lets the retirement validate generation/attempt/epoch
+// after the lease was already handed over; it is a validation pin, not an
+// ownership transfer.
+struct PooledLeaseIdentity {
+    PoolKey pool_key{};
+    PoolLaneKey lane{};
+    // The attempt that took the lease; guards the "old scan meets a
+    // re-leased member" race.
+    AttemptKey attempt{};
+    // The member's retirement epoch observed at lease time. The retirement
+    // that follows publishes exactly lease_epoch + 1 as its own epoch.
+    uint64_t lease_epoch = 0;
+    std::shared_ptr<PoolMember> member;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return member != nullptr && pool_key.valid() &&
+               lane.lane_generation != 0 && attempt.valid();
+    }
+};
+
+// Lease plus the non-blocking JFC credit reservation for the WR the caller
+// is about to post. The credit token must be released on the completion or
+// rollback path, exactly once.
 struct LeaseWithCredit {
     SliceJettyLease lease;
     size_t jfc_index = 0;
@@ -200,6 +236,12 @@ struct LeaseWithCredit {
     // so a retirement that raced the lease can never be followed by a post
     // through the retired member.
     uint64_t error_epoch = 0;
+    // S1-1: immutable identity of the leased member, snapshotted under the
+    // pool mutex with the lease. The business record saves a copy before it
+    // is published, so the timeout scan can start the two-phase retirement
+    // through beginAsyncRetire() without touching the lease itself (the
+    // completion path may hand the lease over concurrently).
+    PooledLeaseIdentity identity{};
 };
 
 // Why the pool refused the post right (design §5.2 rule 3). The order of the
@@ -339,6 +381,11 @@ struct SendJettyPoolStats {
     uint64_t drain_begin = 0;
     uint64_t drain_delete_ready = 0;
     uint64_t drain_quarantined = 0;
+    // S1-1 two-phase retirement counters: async retires started by the
+    // timeout scan and the leases settled afterwards. The difference is the
+    // number of phase-one retires whose lease is still outstanding.
+    uint64_t async_retire_begun = 0;
+    uint64_t async_retire_settled = 0;
     // Native delete outcomes (design §8.1). A retained or unknown outcome
     // never releases the member's budget.
     uint64_t delete_consumed = 0;
@@ -432,12 +479,38 @@ class SendJettyPool final
     Status retireFaulted(SliceJettyLease lease, const std::string& reason,
                          bool fence_hardware);
 
+    // S1-1: starts the two-phase retirement of a leased member. Phase one
+    // (this call) closes the member's admission without consuming the lease,
+    // releasing business resources or calling the provider: under the pool
+    // mutex it validates the member generation, the current AttemptKey and
+    // the lease epoch, then idempotently moves the member out of Serving
+    // (S→R), bumps the retirement epoch and records the tombstone; outside
+    // the lock it registers the hardware fence with the drain controller.
+    // The lease stays with the record and is settled later (phase two)
+    // through returnOnce()/retireFaulted(), which then only consume it
+    // once: no second S decrement, no second R increment, no return to Idle.
+    //
+    // Status codes:
+    //   OK               retirement started, or the member is already
+    //                    retired/settled (idempotent no-op)
+    //   InvalidArgument  the identity is stale (member re-leased, epoch or
+    //                    generation moved): the caller keeps the record's
+    //                    timeout mark as-is, it is not fence evidence
+    // A registration failure keeps the member, its identity and its budget
+    // and quarantines it locally; it never degrades to a synchronous drain.
+    Status beginAsyncRetire(const PooledLeaseIdentity& identity,
+                            const std::string& reason);
+
     // Asynchronous drain chain hooks (design §4.4). The transport attaches the
     // per-context controller after the pool and the workers exist; a null
     // controller (or async_drain=false) keeps every retirement synchronous.
     void attachDrainController(
         std::shared_ptr<JettyDrainController> controller);
     [[nodiscard]] std::shared_ptr<JettyDrainController> drainController() const;
+    // S1-2: true when a pooled timeout may start the two-phase retirement
+    // (an asynchronous drain chain is attached). Pools without one (direct
+    // users, tests) keep the legacy synchronous timeout fence.
+    [[nodiscard]] bool asyncRetireAvailable() const;
 
     // Controller -> pool verdicts. They run on the control executor thread and
     // are never called under the controller lock.
@@ -622,6 +695,9 @@ class SendJettyPool final
     std::atomic<uint64_t> drain_begin_{0};
     std::atomic<uint64_t> drain_delete_ready_{0};
     std::atomic<uint64_t> drain_quarantined_{0};
+    // S1-1: phase-one retires started / phase-two leases settled.
+    std::atomic<uint64_t> async_retire_begun_{0};
+    std::atomic<uint64_t> async_retire_settled_{0};
     std::atomic<uint64_t> delete_consumed_{0};
     std::atomic<uint64_t> delete_retained_{0};
     std::atomic<uint64_t> delete_unknown_{0};

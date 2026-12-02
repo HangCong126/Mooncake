@@ -102,6 +102,10 @@ struct DrainStats {
     uint64_t software_flush_wrs = 0;
     uint64_t software_flush_unhandled = 0;
     uint64_t drained_after_settle = 0;
+    // S1-3: hardware fence proofs published to the completion gate (once per
+    // drain; a record that already settled through a natural CQE is still
+    // counted here - the publication itself is idempotent on that side).
+    uint64_t fence_proof_published = 0;
     size_t drain_pending = 0;
     uint64_t drain_oldest_age_ms = 0;
     bool async_drain_supported = true;
@@ -112,6 +116,11 @@ struct DrainOptions {
     // Total budget from beginDrain() to DELETE_READY (design §10.1). Reaching
     // it is responsibility-unknown, never a delete permission.
     uint32_t retire_timeout_ms = 1000;
+    // S1-5: bounded wait for one stop attempt of the shutdown drain's
+    // synchronous fence. A provider call is never force-interrupted; on
+    // expiry the entry keeps its responsibility and the stop is reported
+    // failed instead of proven-clean.
+    uint32_t stop_timeout_ms = 1000;
     // Bound on flushJettyOnce() rounds per entry per tick.
     uint32_t flush_batch = 64;
     // Re-arm delay of the drain tick while entries are pending.
@@ -158,6 +167,12 @@ struct DrainEntry {
     bool modify_done = false;
     bool marker_seen = false;
     bool software_sq_empty = false;
+    // S1-3: the fence proof (marker + empty software SQ + finishDrain
+    // success) was published to the completion gate through
+    // DrainCallbacks::onHardwareFenceProven exactly once. The publication
+    // precedes the responsibility-convergence check: settling the record is
+    // what drops the lane reference the convergence query observes.
+    bool fence_proven = false;
     bool responsibility_converged = false;
     bool finish_done = false;
     size_t software_wr_drained = 0;
@@ -191,6 +206,16 @@ struct DrainCallbacks {
     // The lane ledger is shared by every Context, so the query carries the
     // Context incarnation together with the pool-local generation (INV-ID-3).
     std::function<bool(const LaneRefKey&)> responsibilityConverged;
+    // S1-3: the controller proved the hardware retirement fence for one lane
+    // (current-epoch marker + empty software SQ + successful finishDrain).
+    // The worker validates the identity and retirement epoch, settles the
+    // matching record through the completion gate and the lane reference
+    // drops; the responsibility-convergence check that follows observes it.
+    // Idempotent: a record that already settled through a natural CQE makes
+    // the publication a no-op on the worker side. Called with no controller
+    // lock held.
+    std::function<void(const LaneRefKey&, uint64_t retirement_epoch)>
+        onHardwareFenceProven;
 };
 
 class JettyDrainController {
@@ -254,6 +279,9 @@ class JettyDrainController {
     bool doFlush(const std::shared_ptr<DrainEntry>& entry);
     bool doConvergence(const std::shared_ptr<DrainEntry>& entry);
     bool doFinish(const std::shared_ptr<DrainEntry>& entry);
+    // S1-3: publishes the hardware fence proof to the completion gate once,
+    // outside every controller lock.
+    bool publishFenceProof(const std::shared_ptr<DrainEntry>& entry);
     void quarantineEntry(const std::shared_ptr<DrainEntry>& entry,
                          const std::string& reason, bool timed_out);
     void markDeleteReady(const std::shared_ptr<DrainEntry>& entry);

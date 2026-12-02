@@ -267,8 +267,9 @@ bool JettyDrainController::advanceOne(const std::shared_ptr<DrainEntry>& entry,
         kQuarantine,
         kModify,
         kFlush,
-        kConvergence,
         kFinish,
+        kProve,
+        kConvergence,
         kReady,
     };
     Step step = Step::kIdle;
@@ -297,10 +298,16 @@ bool JettyDrainController::advanceOne(const std::shared_ptr<DrainEntry>& entry,
         } else if (!entry->software_sq_empty) {
             entry->state = DrainState::kDraining;
             step = Step::kFlush;
-        } else if (!entry->responsibility_converged) {
-            step = Step::kConvergence;
         } else if (!entry->finish_done) {
             step = Step::kFinish;
+        } else if (!entry->fence_proven) {
+            // S1-3: marker + empty software SQ + successful finishDrain are
+            // the complete fence evidence; publish the proof to the gate
+            // before asking whether responsibility converged (the settlement
+            // the publication triggers is what drops the lane reference).
+            step = Step::kProve;
+        } else if (!entry->responsibility_converged) {
+            step = Step::kConvergence;
         } else {
             step = Step::kReady;
         }
@@ -316,10 +323,12 @@ bool JettyDrainController::advanceOne(const std::shared_ptr<DrainEntry>& entry,
             return doModify(entry);
         case Step::kFlush:
             return doFlush(entry);
-        case Step::kConvergence:
-            return doConvergence(entry);
         case Step::kFinish:
             return doFinish(entry);
+        case Step::kProve:
+            return publishFenceProof(entry);
+        case Step::kConvergence:
+            return doConvergence(entry);
         case Step::kReady:
             markDeleteReady(entry);
             return false;
@@ -471,6 +480,32 @@ bool JettyDrainController::doFinish(const std::shared_ptr<DrainEntry>& entry) {
     return true;
 }
 
+bool JettyDrainController::publishFenceProof(
+    const std::shared_ptr<DrainEntry>& entry) {
+    // S1-3: the complete fence evidence (marker + empty software SQ +
+    // successful finishDrain) is published to the completion gate exactly
+    // once, with no controller lock held: the worker settles the matching
+    // record through the gate and the lane reference drops, which is what
+    // the responsibility-convergence check that follows observes. A missing
+    // callback keeps the chain advancing (the record settles elsewhere).
+    LaneRefKey lane;
+    uint64_t retirement_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (terminalState(entry->state)) return false;
+        if (entry->fence_proven) return false;  // published exactly once
+        entry->fence_proven = true;
+        ++stats_.fence_proof_published;
+        lane = LaneRefKey{entry->pool_key.context_incarnation,
+                          entry->lane.lane_generation};
+        retirement_epoch = entry->error_epoch;
+    }
+    if (callbacks_.onHardwareFenceProven) {
+        callbacks_.onHardwareFenceProven(lane, retirement_epoch);
+    }
+    return true;
+}
+
 void JettyDrainController::markDeleteReady(
     const std::shared_ptr<DrainEntry>& entry) {
     PoolLaneKey lane;
@@ -557,9 +592,11 @@ void JettyDrainController::drainSynchronously() {
         }
         // Shutdown/Context-fatal branch only: this is the design-permitted
         // blocking quiesce, and it must never be used on the error hot path.
+        // S1-5: the stop budget (stop_timeout_ms), not the runtime
+        // retire_timeout_ms, bounds one stop attempt.
         std::vector<Completion> drained;
-        const Status status =
-            adapter_->quiesceJetty(jetty, options_.retire_timeout_ms, drained);
+        const Status status = adapter_->quiesceJetty(
+            jetty, options_.stop_timeout_ms, drained);
         // Drop our reference before DELETE_READY: the native delete contract
         // requires the pool to be the sole owner of the handle.
         jetty.reset();
@@ -593,10 +630,15 @@ void JettyDrainController::drainSynchronously() {
             std::lock_guard<std::mutex> lock(mutex_);
             if (terminalState(entry->state)) continue;
             // quiesceJetty() already ran modify + marker + software flush, so
-            // every stage flag is proven by its success.
+            // every stage flag is proven by its success. The fence proof is
+            // not published through the callback here: the workers are
+            // already stopped at this point, so no record can still be
+            // waiting for it (the drained WRs settled through
+            // settleDrainedWr above).
             entry->modify_done = true;
             entry->marker_seen = true;
             entry->software_sq_empty = true;
+            entry->fence_proven = true;
             entry->finish_done = true;
             entry->responsibility_converged = converged;
             ++stats_.software_flush_calls;
