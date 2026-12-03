@@ -43,9 +43,10 @@ std::string encodeDeviceMetadata(Topology::NicID topology_id,
 Status decodeUbDeviceMetadata(const std::string& attrs_json, DeviceInfo& out);
 
 // Automatically collects local device identities from a provider discovery
-// snapshot, keeping the lowest eligible eid_index values (0 or 34+) for each
-// native device path (up to eids_per_device). Covers every field that manual
-// configuration provides under transports/ub/device_identities:
+// snapshot, keeping the lowest eligible eid_index values (34+) for each
+// native device path, then index 0 if slots remain (up to eids_per_device).
+// Covers every field that manual configuration provides under
+// transports/ub/device_identities:
 // native_device_name, native_device_path, eid, eid_index, transport_modes
 // and kind. Devices with incomplete identity fields are skipped; the call
 // fails closed when no eligible complete identity exists. Collected identities

@@ -508,7 +508,7 @@ TEST(UbAutoImportTest, CollectLocalDeviceIdentitiesCoversManualFields) {
     EXPECT_EQ(identity.kind, DeviceKind::PHYSICAL);
 }
 
-TEST(UbAutoImportTest, CollectsLowestEligibleEidIndexesPerNativeDevice) {
+TEST(UbAutoImportTest, CollectsLowestEligibleEidIndexesWithZeroLast) {
     auto zero = rmCapableDevice();
     auto excluded_first = rmCapableDevice();
     excluded_first.topology_name = "ub:fake0:eid1";
@@ -542,42 +542,50 @@ TEST(UbAutoImportTest, CollectsLowestEligibleEidIndexesPerNativeDevice) {
     ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities).ok());
     ASSERT_EQ(identities.size(), 2U);
     EXPECT_EQ(identities[0].native_device_path, zero.native_device_path);
-    EXPECT_EQ(identities[0].eid_index, 0U);
+    EXPECT_EQ(identities[0].eid_index, 34U);
     EXPECT_EQ(identities[1].native_device_path, other.native_device_path);
     EXPECT_EQ(identities[1].eid_index, 34U);
 
     ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 2).ok());
     ASSERT_EQ(identities.size(), 3U);
-    EXPECT_EQ(identities[0].eid_index, 0U);
-    EXPECT_EQ(identities[1].eid_index, 34U);
+    EXPECT_EQ(identities[0].eid_index, 34U);
+    EXPECT_EQ(identities[1].eid_index, 35U);
     EXPECT_EQ(identities[2].eid_index, 34U);
     ASSERT_TRUE(resolveDeviceKindIdentities(identities, discovered).ok());
     const auto limited_candidates = physicalDevices(discovered);
     ASSERT_EQ(limited_candidates.size(), 3U);
     EXPECT_EQ(limited_candidates[0].topology_name, other.topology_name);
-    EXPECT_EQ(limited_candidates[1].topology_name, first.topology_name);
-    EXPECT_EQ(limited_candidates[2].topology_name, zero.topology_name);
+    EXPECT_EQ(limited_candidates[1].topology_name, middle.topology_name);
+    EXPECT_EQ(limited_candidates[2].topology_name, first.topology_name);
 
     ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 3).ok());
     ASSERT_EQ(identities.size(), 4U);
-    EXPECT_EQ(identities[0].eid_index, 0U);
-    EXPECT_EQ(identities[1].eid_index, 34U);
-    EXPECT_EQ(identities[2].eid_index, 35U);
+    EXPECT_EQ(identities[0].eid_index, 34U);
+    EXPECT_EQ(identities[1].eid_index, 35U);
+    EXPECT_EQ(identities[2].eid_index, 36U);
     EXPECT_EQ(identities[3].eid_index, 34U);
 
     ASSERT_TRUE(resolveDeviceKindIdentities(identities, discovered).ok());
     const auto candidates = physicalDevices(discovered);
     ASSERT_EQ(candidates.size(), 4U);
-    EXPECT_EQ(candidates[0].topology_name, other.topology_name);
-    EXPECT_EQ(candidates[1].topology_name, middle.topology_name);
-    EXPECT_EQ(candidates[2].topology_name, first.topology_name);
-    EXPECT_EQ(candidates[3].topology_name, zero.topology_name);
+    EXPECT_EQ(candidates[0].topology_name, higher.topology_name);
+    EXPECT_EQ(candidates[1].topology_name, other.topology_name);
+    EXPECT_EQ(candidates[2].topology_name, middle.topology_name);
+    EXPECT_EQ(candidates[3].topology_name, first.topology_name);
+
+    ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 4).ok());
+    ASSERT_EQ(identities.size(), 5U);
+    EXPECT_EQ(identities[3].eid_index, 0U);
 
     // N is an upper bound per device; fewer eligible EIDs are still valid.
     ASSERT_TRUE(collectLocalDeviceIdentities(discovered, identities, 6).ok());
     ASSERT_EQ(identities.size(), 5U);
-    EXPECT_EQ(identities[3].eid_index, 36U);
+    EXPECT_EQ(identities[3].eid_index, 0U);
     EXPECT_EQ(identities[4].native_device_path, other.native_device_path);
+
+    ASSERT_TRUE(collectLocalDeviceIdentities({zero}, identities).ok());
+    ASSERT_EQ(identities.size(), 1U);
+    EXPECT_EQ(identities[0].eid_index, 0U);
 
     EXPECT_TRUE(collectLocalDeviceIdentities({excluded_first, excluded_last},
                                              identities)
