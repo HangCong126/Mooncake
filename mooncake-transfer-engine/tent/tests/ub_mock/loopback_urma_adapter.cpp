@@ -158,6 +158,7 @@ class LoopbackJetty final : public Jetty {
     uint32_t id() const noexcept override { return id_; }
     uint32_t uasid() const noexcept override { return 0; }
     const std::shared_ptr<LoopbackJfc>& jfc() const { return jfc_; }
+    JfcPtr completionJfc() const override { return jfc_; }
     bool bound() const { return bound_.load(std::memory_order_acquire); }
     void setBound(bool bound) {
         bound_.store(bound, std::memory_order_release);

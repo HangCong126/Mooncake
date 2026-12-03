@@ -12,7 +12,7 @@ Status UbJfc::poll(size_t max_completions,
     if (!valid()) {
         return Status::InvalidArgument("UB JFC is not active" LOC_MARK);
     }
-    auto status = adapter_->poll(handle_, max_completions, completions);
+    auto status = adapter_->pollWithDeferred(handle_, max_completions, completions);
     if (!status.ok()) {
         poll_error_count_.fetch_add(1, std::memory_order_relaxed);
         return status;

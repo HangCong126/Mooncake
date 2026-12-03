@@ -122,6 +122,8 @@ class FakeRemoteSegment final : public RemoteSegment {
 
 class FakeJetty final : public Jetty {
    public:
+    explicit FakeJetty(JfcPtr jfc) : jfc_(std::move(jfc)) {}
+    JfcPtr completionJfc() const override { return jfc_; }
     bool valid() const noexcept override { return valid_; }
     uint32_t id() const noexcept override { return 1; }
     uint32_t uasid() const noexcept override { return 0; }
@@ -129,6 +131,7 @@ class FakeJetty final : public Jetty {
 
    private:
     bool valid_{true};
+    JfcPtr jfc_;
 };
 
 class FailOnceAdapter final : public UrmaAdapter {
@@ -240,9 +243,9 @@ class FailOnceAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
-    Status createJetty(const ContextPtr&, const JfcPtr&, const JettyOptions&,
+    Status createJetty(const ContextPtr&, const JfcPtr& jfc, const JettyOptions&,
                        JettyPtr& jetty) override {
-        jetty = std::make_shared<FakeJetty>();
+        jetty = std::make_shared<FakeJetty>(jfc);
         return Status::OK();
     }
     Status deleteJetty(JettyPtr& jetty) override {

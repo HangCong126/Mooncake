@@ -90,9 +90,8 @@ Status retireReceiveTarget(const std::shared_ptr<ub::UrmaAdapter>& adapter,
                            ub::JettyPtr& target) {
     if (!adapter || !target) return Status::OK();
     if (target->valid()) {
-        std::vector<ub::Completion> drained;
-        const Status fenced = adapter->quiesceJetty(
-            target, kReceiveTargetRetireTimeoutMs, drained);
+        const Status fenced = adapter->quiesceJettyAndDefer(
+            target, kReceiveTargetRetireTimeoutMs);
         if (!fenced.ok()) return fenced;
         const Status reset = adapter->resetJetty(target);
         if (!reset.ok()) return reset;

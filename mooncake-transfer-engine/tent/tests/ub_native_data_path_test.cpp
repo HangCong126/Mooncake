@@ -227,6 +227,7 @@ class FakeJetty final : public Jetty {
     uint32_t id() const noexcept override { return id_; }
     uint32_t uasid() const noexcept override { return 0; }
     std::shared_ptr<FakeJfc> jfc() const { return jfc_; }
+    JfcPtr completionJfc() const override { return jfc_; }
     bool bound() const { return bound_; }
     bool rmMode() const { return rm_mode_; }
     void bind() { bound_ = true; }

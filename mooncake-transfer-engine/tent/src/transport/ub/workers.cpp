@@ -528,6 +528,28 @@ Status UbWorkers::stop() {
                 "destroyed" LOC_MARK);
         }
     }
+    // Pool cleanup can fence a shared JFC after the pollers have joined.
+    // Deliver its queued CQEs before the parent queues can be closed.
+    std::vector<Completion> deferred;
+    for (const auto& slot : business_slots_) {
+        const auto handle = slot.jfc ? slot.jfc->handle() : nullptr;
+        if (!handle) continue;
+        while (handle->takeDeferredCompletions(64, deferred) != 0) {
+            for (const auto& completion : deferred) {
+                dispatchCompletion(completion, slot.context->topologyId(),
+                                   slot.jfc->index());
+            }
+            deferred.clear();
+        }
+    }
+    for (const auto& slot : probe_slots_) {
+        while (slot.jfc->takeDeferredCompletions(64, deferred) != 0) {
+            for (const auto& completion : deferred) {
+                dispatchCompletion(completion, slot.context->topologyId());
+            }
+            deferred.clear();
+        }
+    }
     return pool_error;
 }
 
@@ -1298,7 +1320,7 @@ bool UbWorkers::pollProbeSlot(size_t slot_index,
     auto& slot = probe_slots_[slot_index];
     completions.clear();
     const uint64_t started_ns = stats.enabled ? steadyNowNs() : 0;
-    auto status = adapter_->poll(slot.jfc, 64, completions);
+    auto status = adapter_->pollWithDeferred(slot.jfc, 64, completions);
     const uint64_t cqe_seen_ns = notePoll(stats, started_ns, completions);
     if (!status.ok()) {
         // Probe JFC failures are treated exactly like business JFC failures

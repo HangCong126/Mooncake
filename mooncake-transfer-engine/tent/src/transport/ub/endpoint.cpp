@@ -257,7 +257,7 @@ Status UbEndpoint::failLocked(Status status) {
     // READY -> RESET (and consequently delete) on an unfenced Jetty.
     {
         std::vector<Completion> drained;
-        const Status fence = quiesceLocked(kRetireFenceTimeoutMs, drained);
+        const Status fence = quiesceLocked(kRetireFenceTimeoutMs, drained, true);
         if (!fence.ok()) {
             // Keep every handle owned: no RESET and no delete without a fence.
             // A later retire() retries the same sequence.
@@ -881,7 +881,7 @@ Status UbEndpoint::finishRetireLocked() {
     // still be proven first. When quiesce() ran earlier this is a no-op.
     if (!native_quiesced_) {
         std::vector<Completion> drained;
-        const Status fence = quiesceLocked(kRetireFenceTimeoutMs, drained);
+        const Status fence = quiesceLocked(kRetireFenceTimeoutMs, drained, true);
         if (!fence.ok()) {
             // No fence, no RESET/delete: the Jetties stay intact for a retry.
             retire_status_ = fence;
@@ -961,7 +961,8 @@ Status UbEndpoint::quiesce(uint32_t timeout_ms,
 }
 
 Status UbEndpoint::quiesceLocked(uint32_t timeout_ms,
-                                 std::vector<Completion>& completions) {
+                                std::vector<Completion>& completions,
+                                bool defer_completions) {
     Status fence_error = Status::OK();
     if (!native_quiesced_) {
         const auto deadline = std::chrono::steady_clock::now() +
@@ -982,7 +983,10 @@ Status UbEndpoint::quiesceLocked(uint32_t timeout_ms,
             const uint32_t remaining_ms =
                 static_cast<uint32_t>(std::max<int64_t>(1, remaining.count()));
             std::vector<Completion> drained;
-            auto status = adapter_->quiesceJetty(jetty, remaining_ms, drained);
+            auto status =
+                defer_completions
+                    ? adapter_->quiesceJettyAndDefer(jetty, remaining_ms)
+                    : adapter_->quiesceJetty(jetty, remaining_ms, drained);
             completions.insert(completions.end(),
                                std::make_move_iterator(drained.begin()),
                                std::make_move_iterator(drained.end()));

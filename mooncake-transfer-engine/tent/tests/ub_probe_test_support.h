@@ -92,6 +92,7 @@ class FakeJetty : public Jetty {
     [[nodiscard]] bool valid() const noexcept override { return true; }
     [[nodiscard]] uint32_t id() const noexcept override { return id_; }
     [[nodiscard]] uint32_t uasid() const noexcept override { return uasid_; }
+    JfcPtr completionJfc() const override { return nullptr; }
 
    private:
     uint32_t id_;

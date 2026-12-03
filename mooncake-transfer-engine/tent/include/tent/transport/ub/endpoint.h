@@ -199,7 +199,8 @@ class UbEndpoint final : public std::enable_shared_from_this<UbEndpoint> {
     // ERROR + flush-fence every Jetty (idempotent once native_quiesced_).
     // Callers hold lifecycle_mutex_.
     Status quiesceLocked(uint32_t timeout_ms,
-                         std::vector<Completion>& completions);
+                         std::vector<Completion>& completions,
+                         bool defer_completions = false);
     // Defense-in-depth for F2a: while kReady, the bound peer descriptor must
     // not change without a new endpoint incarnation.
     [[nodiscard]] bool descriptorMatchesBoundLocked() const;

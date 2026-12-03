@@ -15,12 +15,17 @@
 #ifndef TENT_TRANSPORT_UB_URMA_ADAPTER_H_
 #define TENT_TRANSPORT_UB_URMA_ADAPTER_H_
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "tent/common/status.h"
@@ -221,10 +226,23 @@ class Context : public OpaqueHandle {
     [[nodiscard]] virtual int asyncFd() const noexcept = 0;
 };
 
+struct Completion;
+
 class Jfc : public OpaqueHandle {
    public:
+    Jfc();
+    ~Jfc() override;
     // Returns -1 when completion events were not requested.
     [[nodiscard]] virtual int eventFd() const noexcept = 0;
+
+    void deferCompletions(std::vector<Completion>& completions);
+    size_t takeDeferredCompletions(size_t maximum,
+                                  std::vector<Completion>& completions);
+    [[nodiscard]] bool hasDeferredCompletions() const noexcept;
+
+   private:
+    struct Inbox;
+    std::unique_ptr<Inbox> inbox_;
 };
 
 class LocalSegment : public OpaqueHandle {
@@ -247,6 +265,7 @@ class Jetty : public OpaqueHandle {
    public:
     [[nodiscard]] virtual uint32_t id() const noexcept = 0;
     [[nodiscard]] virtual uint32_t uasid() const noexcept = 0;
+    [[nodiscard]] virtual std::shared_ptr<Jfc> completionJfc() const = 0;
 };
 
 // Unpooled RM imported remote target. One handle represents one peer Jetty
@@ -509,6 +528,42 @@ struct Completion {
     uint32_t local_jetty_id = 0;
 };
 
+struct Jfc::Inbox {
+    std::mutex mutex;
+    std::deque<Completion> pending;
+    std::atomic<size_t> count{0};
+};
+
+inline Jfc::Jfc() : inbox_(std::make_unique<Inbox>()) {}
+inline Jfc::~Jfc() = default;
+
+inline void Jfc::deferCompletions(std::vector<Completion>& completions) {
+    if (completions.empty()) return;
+    std::lock_guard<std::mutex> lock(inbox_->mutex);
+    for (auto& completion : completions) {
+        inbox_->pending.push_back(std::move(completion));
+    }
+    completions.clear();
+    inbox_->count.store(inbox_->pending.size(), std::memory_order_release);
+}
+
+inline size_t Jfc::takeDeferredCompletions(
+    size_t maximum, std::vector<Completion>& completions) {
+    if (!hasDeferredCompletions()) return 0;
+    std::lock_guard<std::mutex> lock(inbox_->mutex);
+    const size_t count = std::min(maximum, inbox_->pending.size());
+    for (size_t i = 0; i < count; ++i) {
+        completions.push_back(std::move(inbox_->pending.front()));
+        inbox_->pending.pop_front();
+    }
+    inbox_->count.store(inbox_->pending.size(), std::memory_order_release);
+    return count;
+}
+
+inline bool Jfc::hasDeferredCompletions() const noexcept {
+    return inbox_->count.load(std::memory_order_acquire) != 0;
+}
+
 // Classification of a provider entity marker (design §4.1/§6.1). A marker is a
 // completion record that carries no work-request identity (the adapter forces
 // token 0); only these shapes may reach the asynchronous drain chain, and only
@@ -670,6 +725,31 @@ class UrmaAdapter {
     // which are the only branches the design permits.
     virtual Status quiesceJetty(const JettyPtr& jetty, uint32_t timeout_ms,
                                 std::vector<Completion>& completions) = 0;
+
+    // Lifecycle callers may hold locks taken by completion dispatch. Queue
+    // every consumed CQE, including partial results on failure, for the poller.
+    Status quiesceJettyAndDefer(const JettyPtr& jetty, uint32_t timeout_ms) {
+        const auto jfc = jetty ? jetty->completionJfc() : nullptr;
+        if (!jfc) {
+            return Status::InvalidArgument("Jetty has no completion JFC");
+        }
+        std::vector<Completion> drained;
+        const Status status = quiesceJetty(jetty, timeout_ms, drained);
+        jfc->deferCompletions(drained);
+        return status;
+    }
+
+    Status pollWithDeferred(const JfcPtr& jfc, size_t maximum,
+                            std::vector<Completion>& completions) {
+        completions.clear();
+        if (!jfc || maximum == 0) {
+            return Status::InvalidArgument("invalid completion poll");
+        }
+        if (jfc->takeDeferredCompletions(maximum, completions) != 0) {
+            return Status::OK();
+        }
+        return poll(jfc, maximum, completions);
+    }
 
     // --- Asynchronous drain primitives (design §4.1) -----------------------
     // These are the fine-grained steps of quiesceJetty(), exposed so the pooled
@@ -878,9 +958,9 @@ std::shared_ptr<UrmaAdapter> createDefaultUrmaAdapter();
 // accepts RESET after beginError() moved it to ERROR and its flush fence was
 // proven; the field driver rejects (and logs) READY -> RESET. Every request
 // that would have issued such a transition is refused in userspace and counted
-// here. The value must stay zero in production: a non-zero count proves a
-// caller skipped the ERROR/flush step, and the benchmark fault-recovery check
-// asserts it (kernel READY -> RESET errors are zero iff this is zero).
+// here. A non-zero count identifies a caller that skipped ERROR/flush even
+// though the adapter blocked the native operation; zero is not a substitute
+// for checking provider errors or completion ownership.
 uint64_t jettyResetStateViolations();
 void resetJettyResetStateViolations();
 

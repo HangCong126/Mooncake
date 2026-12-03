@@ -540,9 +540,8 @@ Status SendJettyPool::retireUnpublished(JettyPtr jetty,
     Status destroyed = Status::OK();
     if (jetty != nullptr) {
         if (jetty->valid()) {
-            std::vector<Completion> drained;
-            const Status fenced = adapter_->quiesceJetty(
-                jetty, options_.retire_timeout_ms, drained);
+            const Status fenced = adapter_->quiesceJettyAndDefer(
+                jetty, options_.retire_timeout_ms);
             if (!fenced.ok()) {
                 destroyed = fenced;
             } else {
@@ -771,6 +770,7 @@ Status SendJettyPool::retireFaulted(SliceJettyLease lease,
         for (const auto& completion : drained) {
             if (completion.token != 0) ++with_token;
         }
+        member->jetty->completionJfc()->deferCompletions(drained);
         if (with_token != 0) {
             std::lock_guard<std::mutex> lock(mutex_);
             fence_drained_completions_ += with_token;
@@ -1077,9 +1077,8 @@ DeleteOutcome SendJettyPool::resetAndDeleteMember(PoolMember& member) {
     // runs the fence here.
     if (options_.reset_before_delete && jetty->valid()) {
         if (!member.fence_proven) {
-            std::vector<Completion> drained;
-            const Status fenced = adapter_->quiesceJetty(
-                jetty, options_.retire_timeout_ms, drained);
+            const Status fenced = adapter_->quiesceJettyAndDefer(
+                jetty, options_.retire_timeout_ms);
             if (!fenced.ok()) {
                 // No fence, no RESET, no delete: keep the handle for a retry.
                 outcome.status = fenced;

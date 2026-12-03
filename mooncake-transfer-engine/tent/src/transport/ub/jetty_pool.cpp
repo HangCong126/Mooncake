@@ -17,9 +17,8 @@ Status retireCreatedJetty(const std::shared_ptr<UrmaAdapter>& adapter,
                           JettyPtr& jetty) {
     if (!adapter || !jetty) return Status::OK();
     if (!jetty->valid()) return adapter->deleteJetty(jetty);
-    std::vector<Completion> drained;
     const Status fenced =
-        adapter->quiesceJetty(jetty, kPoolRetireTimeoutMs, drained);
+        adapter->quiesceJettyAndDefer(jetty, kPoolRetireTimeoutMs);
     if (!fenced.ok()) return fenced;
     const Status reset = adapter->resetJetty(jetty);
     if (!reset.ok()) return reset;

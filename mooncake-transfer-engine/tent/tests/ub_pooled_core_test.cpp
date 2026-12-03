@@ -63,7 +63,9 @@ class PooledFakeJfc final : public Jfc {
 
 class PooledFakeJetty final : public Jetty {
    public:
-    explicit PooledFakeJetty(uint32_t id) : id_(id) {}
+    explicit PooledFakeJetty(uint32_t id, JfcPtr jfc = {})
+        : id_(id), jfc_(std::move(jfc)) {}
+    JfcPtr completionJfc() const override { return jfc_; }
     bool valid() const noexcept override { return valid_; }
     uint32_t id() const noexcept override { return id_; }
     uint32_t uasid() const noexcept override { return 0; }
@@ -84,6 +86,7 @@ class PooledFakeJetty final : public Jetty {
 
    private:
     uint32_t id_;
+    JfcPtr jfc_;
     bool valid_{true};
     bool error_started_{false};
     bool flush_fenced_{false};
@@ -155,15 +158,15 @@ class PooledFakeAdapter final : public UrmaAdapter {
                 switch (invalid_create_mode_) {
                     case InvalidJettyMode::kNotValid: {
                         // Partially allocated: a wrapper whose handle is dead.
-                        auto broken =
-                            std::make_shared<PooledFakeJetty>(next_jetty_id_++);
+                        auto broken = std::make_shared<PooledFakeJetty>(
+                            next_jetty_id_++, jfc);
                         broken->close();
                         jetty = std::move(broken);
                         ++created_;
                         break;
                     }
                     case InvalidJettyMode::kZeroId:
-                        jetty = std::make_shared<PooledFakeJetty>(0);
+                        jetty = std::make_shared<PooledFakeJetty>(0, jfc);
                         ++created_;
                         break;
                     case InvalidJettyMode::kNull:
@@ -172,7 +175,7 @@ class PooledFakeAdapter final : public UrmaAdapter {
                 }
                 return Status::OK();
             }
-            jetty = std::make_shared<PooledFakeJetty>(next_jetty_id_++);
+            jetty = std::make_shared<PooledFakeJetty>(next_jetty_id_++, jfc);
             ++created_;
             hook = create_jetty_hook_;
         }
@@ -217,11 +220,14 @@ class PooledFakeAdapter final : public UrmaAdapter {
     Status quiesceJetty(const JettyPtr& jetty, uint32_t,
                         std::vector<Completion>& completions) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        completions = std::move(quiesce_completions_);
+        if (quiesce_failure_) {
+            return Status::InternalError("injected fence failure");
+        }
         if (auto fake = std::dynamic_pointer_cast<PooledFakeJetty>(jetty)) {
             fake->markErrorStarted();
             fake->markFlushFenced();
         }
-        completions.clear();
         return Status::OK();
     }
     Status post(const JettyPtr&, const std::vector<WorkRequest>& requests,
@@ -233,6 +239,12 @@ class PooledFakeAdapter final : public UrmaAdapter {
                 std::vector<Completion>& completions) override {
         completions.clear();
         return Status::OK();
+    }
+
+    void setQuiesceResult(std::vector<Completion> completions, bool failure) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        quiesce_completions_ = std::move(completions);
+        quiesce_failure_ = failure;
     }
 
     void failNextCreates(int count) {
@@ -284,6 +296,8 @@ class PooledFakeAdapter final : public UrmaAdapter {
 
    private:
     mutable std::mutex mutex_;
+    std::vector<Completion> quiesce_completions_;
+    bool quiesce_failure_{false};
     uint32_t next_jetty_id_ = 1;
     int create_failures_remaining_ = 0;
     int delete_failures_remaining_ = 0;
@@ -2187,6 +2201,63 @@ TEST(UbParamsPooledTest, PooledProfileOpensForWellFormedConfig) {
 // ---------------------------------------------------------------------------
 // UbContext pooled attach point (integration seam)
 // ---------------------------------------------------------------------------
+
+TEST(UbQuiesceCompletionTest, SuccessfulFenceDefersSharedJfcCompletionsOnce) {
+    auto adapter = std::make_shared<PooledFakeAdapter>();
+    auto jfc = std::make_shared<PooledFakeJfc>();
+    auto jetty = std::make_shared<PooledFakeJetty>(1, jfc);
+    adapter->setQuiesceResult(
+        {{CompletionCategory::SUCCESS, 0, 101, 64, 2},
+         {CompletionCategory::ENDPOINT_ERROR, 1, 102, 0, 1}}, false);
+    ASSERT_TRUE(adapter->quiesceJettyAndDefer(jetty, 1).ok());
+    auto unrelated_jfc = std::make_shared<PooledFakeJfc>();
+    std::vector<Completion> completed;
+    ASSERT_TRUE(adapter->pollWithDeferred(unrelated_jfc, 64, completed).ok());
+    EXPECT_TRUE(completed.empty());
+    ASSERT_TRUE(adapter->pollWithDeferred(jfc, 1, completed).ok());
+    ASSERT_EQ(completed.size(), 1U);
+    EXPECT_EQ(completed[0].token, 101U);
+    EXPECT_EQ(completed[0].local_jetty_id, 2U);
+    ASSERT_TRUE(adapter->pollWithDeferred(jfc, 64, completed).ok());
+    ASSERT_EQ(completed.size(), 1U);
+    EXPECT_EQ(completed[0].token, 102U);
+    ASSERT_TRUE(adapter->pollWithDeferred(jfc, 64, completed).ok());
+    EXPECT_TRUE(completed.empty());
+}
+
+TEST(UbQuiesceCompletionTest, FailedFenceStillDeliversPartialCompletions) {
+    auto adapter = std::make_shared<PooledFakeAdapter>();
+    auto jfc = std::make_shared<PooledFakeJfc>();
+    auto jetty = std::make_shared<PooledFakeJetty>(1, jfc);
+    adapter->setQuiesceResult(
+        {{CompletionCategory::SUCCESS, 0, 201, 64, 2}}, true);
+    ASSERT_FALSE(adapter->quiesceJettyAndDefer(jetty, 1).ok());
+    EXPECT_FALSE(jetty->flushFenced());
+    std::vector<Completion> completed;
+    ASSERT_TRUE(adapter->pollWithDeferred(jfc, 64, completed).ok());
+    ASSERT_EQ(completed.size(), 1U);
+    EXPECT_EQ(completed[0].token, 201U);
+}
+
+TEST(UbQuiesceCompletionTest, IdlePoolCleanupDeliversAnotherJettysCompletion) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 4, 0, 1, 16).ok());
+    LeaseWithCredit grant;
+    ASSERT_TRUE(harness.pool->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1),
+                                      grant).ok());
+    ASSERT_TRUE(harness.pool->returnOnce(std::move(grant.lease), true).ok());
+    harness.credits->release(grant.jfc_index, grant.jfc_credit_token);
+    harness.adapter->setQuiesceResult(
+        {{CompletionCategory::SUCCESS, 0, 301, 64, 999}}, false);
+    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    std::vector<Completion> completed;
+    ASSERT_TRUE(harness.jfcs[0]->poll(64, completed).ok());
+    ASSERT_EQ(completed.size(), 1U);
+    EXPECT_EQ(completed[0].token, 301U);
+    EXPECT_EQ(completed[0].local_jetty_id, 999U);
+    ASSERT_TRUE(harness.jfcs[0]->poll(64, completed).ok());
+    EXPECT_TRUE(completed.empty());
+}
 
 TEST(UbContextPooledAttachTest, AttachIsDormantForLegacyPaths) {
     auto adapter = std::make_shared<PooledFakeAdapter>();

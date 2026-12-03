@@ -580,6 +580,21 @@ option(TENT_UB_REAL_DEVICE_TESTS
        "Build tent_ub_real_device_test (requires real UB hardware)" OFF)
 
 if(USE_UB)
+  if(URMA_INCLUDE_DIR)
+    # SDK shim tests exercise the private native owners without liburma or UB
+    # hardware. Discard the unrelated adapter operations, which have no shim.
+    add_executable(tent_ub_urma_retirement_test ub_urma_retirement_test.cpp)
+    target_include_directories(tent_ub_urma_retirement_test
+                               PRIVATE ${URMA_INCLUDE_DIR})
+    target_link_libraries(tent_ub_urma_retirement_test
+                          PRIVATE tent_common gtest gtest_main)
+    target_compile_options(tent_ub_urma_retirement_test
+                           PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(tent_ub_urma_retirement_test PRIVATE -Wl,--gc-sections)
+    add_test(NAME tent_ub_urma_retirement_test
+             COMMAND tent_ub_urma_retirement_test)
+  endif()
+
   add_executable(
     tent_ub_core_test
     ub_core_test.cpp ../src/transport/ub/bootstrap.cpp

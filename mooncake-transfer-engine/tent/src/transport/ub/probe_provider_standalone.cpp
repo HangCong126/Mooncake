@@ -62,8 +62,7 @@ constexpr uint32_t kProbeRetireTimeoutMs = 1000;
 Status retireProbeJetty(const std::shared_ptr<UrmaAdapter>& adapter,
                         const JettyPtr& jetty, uint32_t timeout_ms) {
     if (!adapter || !jetty) return Status::OK();
-    std::vector<Completion> drained;
-    const Status fenced = adapter->quiesceJetty(jetty, timeout_ms, drained);
+    const Status fenced = adapter->quiesceJettyAndDefer(jetty, timeout_ms);
     if (!fenced.ok()) return fenced;
     return adapter->resetJetty(jetty);
 }
