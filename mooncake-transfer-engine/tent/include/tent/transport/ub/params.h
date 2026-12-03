@@ -213,8 +213,8 @@ struct UbParams {
     std::vector<DeviceIdentity> device_identities;
     bool numa_affinity = false;
     bool electrical_network = true;
-    // Auto-import keeps this many lowest eligible EIDs (index 0 or 34+) per
-    // physical device.
+    // Auto-import keeps this many eligible EIDs per physical device: lowest
+    // indexes 34+ first, then index 0 if slots remain.
     // Explicit device_identities remain authoritative.
     uint32_t auto_import_eids_per_device = 1;
     // yuanhao-1113 carried bonding_mode/bonding_level here. This deployment

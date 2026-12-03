@@ -175,7 +175,8 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
     }
     std::vector<const DeviceInfo*> eligible;
     // Discovery enumerates one entry per device/EID pair. Filter first, then
-    // choose the lowest eligible EID indexes within each physical device.
+    // choose the lowest eligible EID indexes within each physical device,
+    // treating index 0 as the last fallback candidate.
     for (const auto& device : discovered) {
         // A device without a complete identity cannot be imported
         // automatically; skip it instead of publishing a partial record.
@@ -202,6 +203,9 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
         [](const DeviceInfo* lhs, const DeviceInfo* rhs) {
             if (lhs->native_device_path != rhs->native_device_path) {
                 return lhs->native_device_path < rhs->native_device_path;
+            }
+            if ((lhs->eid_index == 0) != (rhs->eid_index == 0)) {
+                return rhs->eid_index == 0;
             }
             if (lhs->eid_index != rhs->eid_index) {
                 return lhs->eid_index < rhs->eid_index;
