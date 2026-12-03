@@ -253,6 +253,12 @@ Status UbWorkers::start() {
             "UB workers have incomplete dependencies" LOC_MARK);
     }
 
+    for (const auto& context : contexts_) {
+        if (context && context->pooledSendPool()) {
+            context->pooledSendPool()->setAvailabilityCallback(
+                [this] { notePoolAvailable(); });
+        }
+    }
     // F6a: the poller only discovers and enqueues deadline fences. A refused
     // thread degrades to the inline path instead of failing the transport.
     startControlExecutor();
@@ -291,6 +297,11 @@ Status UbWorkers::start() {
 }
 
 Status UbWorkers::stop() {
+    for (const auto& context : contexts_) {
+        if (context && context->pooledSendPool()) {
+            context->pooledSendPool()->setAvailabilityCallback({});
+        }
+    }
     accepting_.store(false, std::memory_order_release);
     // Fence retry enqueue before draining the queues. A completion racing
     // with shutdown will turn its retry-pending slice into CANCELED instead of
@@ -3269,6 +3280,14 @@ void UbWorkers::processPendingPooled(
 void UbWorkers::setControlExecutor(std::shared_ptr<ControlExecutor> executor) {
     control_executor_ = std::move(executor);
     control_executor_owned_ = false;
+}
+
+void UbWorkers::notePoolAvailable() {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        bumpLocked(DeferReason::kPoolIdle);
+    }
+    queue_cv_.notify_all();
 }
 
 void UbWorkers::noteColdPathReady() {

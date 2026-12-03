@@ -802,6 +802,15 @@ struct UbParams {
                     "transports/ub/trans_mode=rm");
             }
         } else if (parsed.jetty_pool.enable) {
+            if (!parsed.send_pool.background_refill) {
+                return Status::InvalidArgument(
+                    "pooled RM requires send_pool/background_refill=true");
+            }
+            if (parsed.jetty_pool.business_initial_size >
+                parsed.jetty_pool.business_desired_serving) {
+                return Status::InvalidArgument(
+                    "business_initial_size must not exceed desired_serving");
+            }
             // Pooled RM. M-3: pooling does NOT force probe/enabled. Probing
             // stays an independent decision; the pooled data path only
             // requires the RM transport, the pool switch and at least one

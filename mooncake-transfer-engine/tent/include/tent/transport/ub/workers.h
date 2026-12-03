@@ -346,6 +346,7 @@ class UbWorkers final : public gate::Sink {
     // every slice parked on the path-availability bucket so the resolve is not
     // paid again on a timed retry. Safe to call after stop().
     void noteColdPathReady();
+    void notePoolAvailable();
 
    private:
     friend class UbWorkersTestPeer;

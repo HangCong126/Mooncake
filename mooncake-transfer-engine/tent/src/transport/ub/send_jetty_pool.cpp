@@ -4,7 +4,7 @@
 #include "tent/transport/ub/send_jetty_pool.h"
 
 #include "tent/transport/ub/jetty_drain_controller.h"
-#include "tent/transport/ub/jetty_refill_worker.h"
+#include "tent/transport/ub/jetty_refill_coordinator.h"
 #include "tent/transport/ub/jetty_retire_worker.h"
 
 #include <glog/logging.h>
@@ -22,20 +22,6 @@ uint64_t steadyNowNs() {
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
-}
-
-// Deterministic, bounded exponential backoff for a PoolKey whose creation
-// failed (design §7.3 BACKOFF). The per-key phase keeps many failing keys from
-// retrying in lockstep without making a single key's schedule unpredictable.
-uint64_t createBackoffNs(uint32_t attempts, uint32_t base_ms, uint32_t cap_ms,
-                         const PoolKey& key) {
-    const uint32_t capped = std::min<uint32_t>(attempts, 10);
-    uint64_t delay_ms = std::max<uint32_t>(1, base_ms);
-    const uint64_t cap = std::max<uint64_t>(1, cap_ms);
-    delay_ms = std::min<uint64_t>(delay_ms << capped, cap);
-    const size_t phase = PoolKeyHash{}(key);
-    delay_ms += phase % (delay_ms / 4 + 1);
-    return delay_ms * 1'000'000ULL;
 }
 
 }  // namespace
@@ -86,12 +72,14 @@ SendJettyPool::SendJettyPool(std::shared_ptr<UrmaAdapter> adapter,
       options_(options) {
     // Executor threads only touch fully initialized members: the initializer
     // list has already stored every dependency before the body runs. A failed
-    // thread start degrades to synchronous destruction / demand-driven
-    // creation instead of terminating the process later (RC-06).
+    // thread start degrades to synchronous destruction instead of terminating
+    // the process later (RC-06). Member creation has separate startup and
+    // shared-refill paths.
     //
     // A pool without a JFC can never create a member (the JFC rotation below
     // divides by jfcs_.size()), so its refill thread must not start at all:
-    // demand-driven tryLease() rejects such a pool before any division.
+    // initialization rejects such a pool before the JFC rotation divides by
+    // zero.
     const bool attachable = adapter_ != nullptr && context_handle_ != nullptr &&
                             !jfcs_.empty() && budget_ != nullptr &&
                             credits_ != nullptr;
@@ -123,6 +111,129 @@ SendJettyPool::~SendJettyPool() {
     }
 }
 
+uint64_t SendJettyPool::nowNs() const {
+    return options_.now_ns ? options_.now_ns() : steadyNowNs();
+}
+
+void SendJettyPool::setAvailabilityCallback(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(availability_mutex_);
+    availability_callback_ = std::move(callback);
+}
+
+void SendJettyPool::notifyAvailable() {
+    // Neither the pool nor coordinator mutex may be held across this callback.
+    // Holding its own mutex lets stop/clear fence a callback already in flight.
+    std::lock_guard<std::mutex> lock(availability_mutex_);
+    if (availability_callback_) availability_callback_();
+}
+
+Status SendJettyPool::initialize(const PoolKey& key) {
+    std::lock_guard<std::recursive_mutex> lifecycle(refill_lifecycle_mutex_);
+    const Status filled = prefill(key, options_.initial_size);
+    if (!options_.background_refill) return filled;
+    if (stopping()) return Status::TooManyRequests("pool stopped during prefill");
+    const auto owner = weak_from_this().lock();
+    if (!owner) {
+        return Status::InvalidArgument("shared refill requires a shared pool");
+    }
+    CHECK_STATUS(JettyRefillCoordinator::instance().registerPool(owner, key));
+    refill_registered_ = true;
+    if (!filled.ok()) {
+        LOG(WARNING) << "UB pool prefill failed; shared refill will retry: "
+                     << filled.ToString();
+    }
+    return Status::OK();
+}
+
+Status SendJettyPool::prefill(const PoolKey& key, size_t count) {
+    std::lock_guard<std::recursive_mutex> lifecycle(refill_lifecycle_mutex_);
+    if (!key.valid() || !adapter_ || !context_handle_ || jfcs_.empty() ||
+        !budget_ || !credits_ || count > options_.desired_serving) {
+        return Status::InvalidArgument("invalid Jetty pool prefill");
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& bucket = buckets_[key];
+        if (stopping_ || admissionBlockedLocked() || bucket.prefilling ||
+            bucket.in_use || bucket.creating || !bucket.idle.empty() ||
+            refill_registered_) {
+            return Status::InvalidArgument(
+                "prefill requires an empty unpublished pool");
+        }
+        bucket.prefilling = true;
+    }
+    Status result = Status::OK();
+    for (size_t i = 0; i < count; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                result = Status::TooManyRequests(
+                    "pool stopped during prefill");
+                break;
+            }
+            ++buckets_[key].creating;
+        }
+        result = createAndPublish(key);
+        if (!result.ok()) break;
+    }
+    std::vector<std::shared_ptr<PoolMember>> rollback;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& bucket = buckets_[key];
+        if (!result.ok()) {
+            rollback.assign(bucket.idle.begin(), bucket.idle.end());
+            bucket.idle.clear();
+        }
+        bucket.prefilling = false;
+    }
+    if (!rollback.empty()) destroyRetired(std::move(rollback));
+    return result;
+}
+
+uint64_t SendJettyPool::refillOne(const PoolKey& key) {
+    // Retained native deletion belongs to the delete executor when configured.
+    (void)retryRetainedDeletes();
+    const auto interval = std::max<uint32_t>(1, options_.refill_interval_ms) *
+                          1'000'000ULL;
+    const auto scheduleAfter = [](uint64_t delay_ns) {
+        return steadyNowNs() + delay_ns;
+    };
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = buckets_.find(key);
+        if (stopping_ || it == buckets_.end() || jfcs_.empty() ||
+            it->second.prefilling || admissionBlockedLocked()) {
+            return scheduleAfter(interval);
+        }
+        auto& bucket = it->second;
+        if (inCreateBackoffLocked(key)) {
+            return scheduleAfter(bucket.backoff_until_ns - nowNs());
+        }
+        if (bucket.creating != 0 ||
+            bucket.idle.size() + bucket.in_use >= options_.desired_serving) {
+            return scheduleAfter(interval);
+        }
+        ++bucket.creating;
+    }
+    const Status created = createAndPublish(key);
+    bool ready = false;
+    uint64_t next = scheduleAfter(interval);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& bucket = buckets_[key];
+        if (inCreateBackoffLocked(key)) {
+            next = scheduleAfter(bucket.backoff_until_ns - nowNs());
+        } else if (created.ok() &&
+                   bucket.idle.size() + bucket.in_use <
+                       options_.desired_serving) {
+            next = steadyNowNs();
+        }
+        ready = created.ok() && !stopping_;
+    }
+    if (ready) notifyAvailable();
+    return next;
+}
+
 Status SendJettyPool::tryLease(const PoolKey& pool_key,
                                    const AttemptKey& attempt,
                                    LeaseWithCredit& out) {
@@ -137,12 +248,11 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
             "UB send pool is not fully attached" LOC_MARK);
     }
 
-    for (;;) {
+    {
         std::shared_ptr<PoolMember> chosen;
         size_t chosen_jfc = 0;
         uint64_t credit_token = 0;
         uint64_t chosen_error_epoch = 0;
-        bool can_create = false;
         size_t idle_before = 0;
         size_t in_use_before = 0;
         PooledLeaseIdentity identity;
@@ -167,7 +277,8 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
             in_use_before = bucket.in_use;
             // LIFO scan: newest returned member first; JFC credit matching
             // happens inside the LIFO order (non-blocking reservation).
-            for (auto it = bucket.idle.begin(); it != bucket.idle.end(); ++it) {
+            for (auto it = bucket.idle.begin();
+                 !bucket.prefilling && it != bucket.idle.end(); ++it) {
                 auto token = credits_->tryReserve((*it)->jfc_index, 1);
                 if (!token.has_value()) continue;
                 chosen = std::move(*it);
@@ -188,12 +299,6 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
                                                chosen_error_epoch, chosen};
                 ++bucket.in_use;
                 ++total_leases_;
-            } else {
-                const size_t serving = bucket.idle.size() + bucket.in_use;
-                can_create =
-                    serving + bucket.creating < options_.desired_serving &&
-                    bucket.creating < options_.max_creating;
-                if (can_create) ++bucket.creating;
             }
         }
 
@@ -250,7 +355,7 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
             return Status::OK();
         }
 
-        if (!can_create) {
+        {
             std::lock_guard<std::mutex> lock(mutex_);
             ++pool_misses_;
             if (options_.verbose_events || VLOG_IS_ON(1)) {
@@ -278,20 +383,6 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
                 "UB send pool has no leaseable member; defer the "
                 "attempt" LOC_MARK);
         }
-
-        // Creation happens outside the pool lock; the slot was claimed
-        // above so concurrent leases cannot double count it.
-        const Status created = createAndPublish(pool_key);
-        if (!created.ok()) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++pool_misses_;
-            return Status::TooManyRequests(
-                "UB send pool could not create a member this round; defer "
-                "the attempt" LOC_MARK);
-        }
-        // Loop back: the published member is at the LIFO tail and the scan
-        // will find it (or another concurrent leaser may have taken it, in
-        // which case we re-evaluate deficit/miss).
     }
 }
 
@@ -300,7 +391,7 @@ bool SendJettyPool::admissionBlockedLocked() const {
     // A full tombstone table is the same recovery-budget exhaustion as a full
     // quarantine: eraseTombstone would fail for the next unproven owner and
     // its budget could never be released, so admission stops here too (design
-    // §7.2, mirrored from refillPass()). The table is shared across pools, so
+    // §7.2, mirrored from refillOne()). The table is shared across pools, so
     // it is read live instead of trusting the cached flag.
     if (tombstone_backpressure_ ||
         (options_.tombstones != nullptr && options_.tombstones->full())) {
@@ -385,10 +476,8 @@ bool SendJettyPool::eraseTombstoneForProvenDestruction(PoolMember& member) {
 void SendJettyPool::noteCreateFailureLocked(const PoolKey& pool_key) {
     PoolBucket& bucket = buckets_[pool_key];
     ++bucket.backoff_attempts;
-    bucket.backoff_until_ns =
-        steadyNowNs() + createBackoffNs(bucket.backoff_attempts,
-                                        options_.refill_interval_ms,
-                                        options_.cooldown_ms, pool_key);
+    bucket.backoff_until_ns = nowNs() +
+        std::max<uint32_t>(1, options_.refill_interval_ms) * 1'000'000ULL;
     ++create_backoffs_;
 }
 
@@ -402,12 +491,12 @@ void SendJettyPool::clearCreateBackoffLocked(const PoolKey& pool_key) {
 bool SendJettyPool::inCreateBackoffLocked(const PoolKey& pool_key) const {
     auto bucket = buckets_.find(pool_key);
     return bucket != buckets_.end() && bucket->second.backoff_attempts != 0 &&
-           steadyNowNs() < bucket->second.backoff_until_ns;
+           nowNs() < bucket->second.backoff_until_ns;
 }
 
 Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
-    // refillPass() reaches this without the tryLease() attachment check, and
-    // the JFC rotation below divides by jfcs_.size(): reject explicitly.
+    // The coordinator reaches this without the tryLease() attachment check,
+    // and the JFC rotation below divides by jfcs_.size(): reject explicitly.
     if (adapter_ == nullptr || context_handle_ == nullptr || jfcs_.empty()) {
         return Status::InvalidArgument(
             "UB send pool is not fully attached" LOC_MARK);
@@ -486,6 +575,7 @@ Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
             --bucket->second.creating;
         }
         ++create_failures_;
+        noteCreateFailureLocked(pool_key);
         return Status::InternalError(
             "URMA adapter returned an invalid Jetty" LOC_MARK);
     }
@@ -1051,7 +1141,6 @@ void SendJettyPool::enqueueRetirementLocked(
         retire_worker_->enqueue(std::move(member));
         // A retirement opens a refill deficit; wake the refill pass instead of
         // waiting for its interval.
-        if (refill_worker_) refill_worker_->requestWake();
         return;
     }
     retired_.push_back(std::move(member));
@@ -1327,10 +1416,16 @@ ClaimVerdict SendJettyPool::tryClaimPost(
 }
 
 void SendJettyPool::beginStop() {
+    std::lock_guard<std::recursive_mutex> lifecycle(refill_lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
     }
+    if (refill_registered_) {
+        JettyRefillCoordinator::instance().unregisterPool(this);
+        refill_registered_ = false;
+    }
+    setAvailabilityCallback({});
     // No creation or native destruction may happen on executor threads after
     // the stop; joining bounds the window in which an executor owns a
     // provider call. Retirements after this point destroy synchronously.
@@ -1450,85 +1545,6 @@ Status SendJettyPool::drainQuarantined() {
     return Status::OK();
 }
 
-void SendJettyPool::refillPass() {
-    // A retained native delete is retried on this periodic pass so a busy
-    // provider never pins a member forever without a bounded backoff.
-    (void)retryRetainedDeletes();
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (stopping_) return;
-    // No JFC means no member can ever be created (and the JFC rotation in
-    // createAndPublish divides by jfcs_.size()).
-    if (jfcs_.empty()) return;
-    // A full tombstone table pauses refill: creating more members cannot free
-    // an unproven owner and would only add pressure (design §7.2).
-    if (options_.tombstones != nullptr && options_.tombstones->full()) {
-        refreshBackpressureLocked();
-        return;
-    }
-    // The same holds when the provider proved unable to drain (§9): new
-    // members could never be retired either.
-    if (admissionBlockedLocked()) {
-        refreshBackpressureLocked();
-        return;
-    }
-    // Claim creation slots under the lock, then call the provider outside it.
-    // Every known PoolKey is topped back up to the static Serving size even
-    // while no business attempt is in flight.
-    std::vector<PoolKey> batch;
-    struct RefillSnapshot {
-        PoolKey key;
-        size_t desired;
-        size_t idle;
-        size_t in_use;
-        size_t creating;
-        size_t deficit;
-    };
-    std::vector<RefillSnapshot> refill_logs;
-    for (auto& entry : buckets_) {
-        PoolBucket& bucket = entry.second;
-        // BACKOFF: a failed creation must not be mistaken for an immediate
-        // deficit, or refill would storm the provider.
-        if (inCreateBackoffLocked(entry.first)) continue;
-        const size_t serving = bucket.idle.size() + bucket.in_use;
-        if (serving + bucket.creating >= options_.desired_serving) {
-            continue;
-        }
-        if (bucket.creating >= options_.max_creating) continue;
-        size_t slots = options_.desired_serving - serving - bucket.creating;
-        slots = std::min(slots, options_.max_creating - bucket.creating);
-        refill_logs.push_back(RefillSnapshot{
-            entry.first, options_.desired_serving, bucket.idle.size(),
-            bucket.in_use, bucket.creating, slots});
-        bucket.creating += slots;
-        for (size_t slot = 0; slot < slots; ++slot) {
-            batch.push_back(entry.first);
-        }
-    }
-    lock.unlock();
-    if (options_.verbose_events || VLOG_IS_ON(1)) {
-        for (const auto& log : refill_logs) {
-            if (options_.verbose_events) {
-                LOG(INFO) << "UB pool refill: device_key=" << device_key_
-                          << " pool_gen=" << log.key.context_incarnation
-                          << " desired=" << log.desired << " idle=" << log.idle
-                          << " in_use=" << log.in_use
-                          << " creating=" << log.creating
-                          << " deficit=" << log.deficit;
-            } else {
-                VLOG(1) << "UB pool refill: device_key=" << device_key_
-                        << " pool_gen=" << log.key.context_incarnation
-                        << " desired=" << log.desired << " idle=" << log.idle
-                        << " in_use=" << log.in_use
-                        << " creating=" << log.creating
-                        << " deficit=" << log.deficit;
-            }
-        }
-    }
-    for (const auto& pool_key : batch) {
-        (void)createAndPublish(pool_key);
-    }
-}
-
 void SendJettyPool::startWorkers() {
     if (options_.background_delete) {
         auto worker = std::make_unique<JettyRetireWorker>(
@@ -1539,13 +1555,7 @@ void SendJettyPool::startWorkers() {
             retire_worker_ = std::move(worker);
         }
     }
-    if (options_.background_refill) {
-        auto worker = std::make_unique<JettyRefillWorker>(
-            [this] { refillPass(); }, options_.refill_interval_ms);
-        if (worker->start()) {
-            refill_worker_ = std::move(worker);
-        }
-    }
+
 }
 
 void SendJettyPool::stopWorkers() {
@@ -1553,10 +1563,7 @@ void SendJettyPool::stopWorkers() {
         retire_worker_->stop();
         retire_worker_.reset();
     }
-    if (refill_worker_) {
-        refill_worker_->stop();
-        refill_worker_.reset();
-    }
+
 }
 
 std::optional<BudgetDeviceSnapshot> SendJettyPool::budgetSnapshot() const {

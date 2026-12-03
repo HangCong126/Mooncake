@@ -73,6 +73,10 @@ TEST(UbAdmissionTest, PooledRuntimeRequiresTheFullKeyMatrix) {
     ASSERT_TRUE(UbParams::FromConfig(rm_pool, params).ok());
     EXPECT_TRUE(params.pooledSendPoolRequested());
 
+    rm_pool.set("transports/ub/send_pool/background_refill", false);
+    EXPECT_FALSE(UbParams::FromConfig(rm_pool, params).ok());
+    rm_pool.set("transports/ub/send_pool/background_refill", true);
+
     // The runtime brake always wins.
     rm_pool.set("transports/ub/jetty_pool/force_disable", true);
     EXPECT_FALSE(UbParams::FromConfig(rm_pool, params).ok());

@@ -5,9 +5,8 @@
 //
 // This file owns the native send resource of one attempt: the lease. The
 // business path holds it, posts exactly one WR through it and hands it back
-// exactly once (design §8/§10). The parking/refill executor split lives in
-// jetty_refill_worker.h and jetty_retire_worker.h; both run provider calls
-// outside the pool lock.
+// exactly once (design §8/§10). Refill is shared process-wide; retirement uses
+// a per-pool worker. Both run provider calls outside the pool lock.
 //
 // Unified naming (merge of business_jetty_pool.h and the former tent_rm
 // send_jetty_pool.h): the class is canonically `SendJettyPool` and lives in
@@ -147,7 +146,7 @@ struct PoolMember {
 
 class SendJettyPool;
 class JettyRetireWorker;
-class JettyRefillWorker;
+class JettyRefillCoordinator;
 
 // Move-only exclusive lease for one attempt (D03). The lease is returned
 // exactly once through SendJettyPool::returnOnce() (normal or retire path).
@@ -183,8 +182,6 @@ class SliceJettyLease {
 
    private:
     friend class SendJettyPool;
-    class JettyRetireWorker;
-    class JettyRefillWorker;
     friend class ::UbSendJettyPoolTest_DoubleReturnRejected_Test;
     SliceJettyLease(std::weak_ptr<SendJettyPool> pool,
                     std::shared_ptr<PoolMember> member, AttemptKey attempt)
@@ -311,10 +308,9 @@ struct SendJettyPoolOptions {
     // Bound on concurrent creations per PoolKey so refill cannot storm the
     // provider.
     size_t max_creating = 2;
-    // Background refill executor: periodically tops every known PoolKey back
-    // up to desired_serving while idle and replaces retired members without
-    // waiting for the next business attempt. Disabled by default so
-    // deterministic direct-pool users keep synchronous accounting.
+    // Installation prefill and the shared coordinator are the only creation
+    // sources. Direct pool users may prefill explicitly without a coordinator.
+    size_t initial_size = 0;
     bool background_refill = false;
     // Background delete executor: reset+delete of retired members happens off
     // the completion/return path. Disabled by default for the same reason.
@@ -351,6 +347,8 @@ struct SendJettyPoolOptions {
     // Event-level observability (verification guide O-1/O-2). Logging only.
     bool verbose_events = false;
     uint32_t sample_every = 1024;
+    // Optional clock for deterministic backoff verification.
+    std::function<uint64_t()> now_ns;
 };
 
 struct SendJettyPoolStats {
@@ -451,6 +449,13 @@ class SendJettyPool final
     //   InvalidArgument  bad key/attempt or pool not attached
     Status tryLease(const PoolKey& pool_key, const AttemptKey& attempt,
                     LeaseWithCredit& out);
+
+    // Before publication to business workers: create exactly initial_size,
+    // rolling back the whole batch on failure. Registers shared refill only
+    // after that attempt, so installation never races a partial prefill.
+    Status initialize(const PoolKey& pool_key);
+    Status prefill(const PoolKey& pool_key, size_t count);
+    void setAvailabilityCallback(std::function<void()> callback);
 
     // The pool's authority on "may this attempt be posted now" (design §5.2
     // rule 3). Pure read: no member state change, no counter, no provider
@@ -612,17 +617,18 @@ class SendJettyPool final
 
    private:
     friend class SliceJettyLease;  // reports dropped leases
+    friend class JettyRefillCoordinator;
 
     struct PoolBucket {
         std::deque<std::shared_ptr<PoolMember>> idle;  // front = newest
         size_t in_use = 0;
         size_t creating = 0;
-        // Creation backoff (design §7.3 BACKOFF). The refill executor must not
-        // treat a failed creation as an immediate deficit, or it storms the
-        // provider. A demand-driven tryLease stays bounded by max_creating and
-        // is allowed to retry, so a transient failure still recovers at once.
+        // Creation backoff (design §7.3 BACKOFF). Refill notifications can
+        // wake the coordinator early, but a failed key remains paused until
+        // this deadline.
         uint64_t backoff_until_ns = 0;
         uint32_t backoff_attempts = 0;
+        bool prefilling = false;
     };
 
     Status createAndPublish(const PoolKey& pool_key);
@@ -680,7 +686,9 @@ class SendJettyPool final
     // Background executors (design §10.2). The pool keeps the deficit/tombstone
     // logic and hands the thread ownership to the two workers, so no provider
     // call ever runs under the pool lock.
-    void refillPass();
+    uint64_t refillOne(const PoolKey& key);
+    uint64_t nowNs() const;
+    void notifyAvailable();
     void startWorkers();
     void stopWorkers();
 
@@ -718,10 +726,15 @@ class SendJettyPool final
     // its provider fence runs, so the count is kept explicitly.
     size_t flushing_ = 0;
 
-    // Owned executors; null means "not started" and the pool degrades to
-    // synchronous destruction / demand-driven creation.
+    // Owned executors; null means "not started" and destruction runs
+    // synchronously. Member creation belongs to startup prefill and the shared
+    // refill coordinator.
     std::unique_ptr<JettyRetireWorker> retire_worker_;
-    std::unique_ptr<JettyRefillWorker> refill_worker_;
+    // Serializes install/prefill with the stop barrier (never the pool lock).
+    std::recursive_mutex refill_lifecycle_mutex_;
+    bool refill_registered_ = false;
+    mutable std::mutex availability_mutex_;
+    std::function<void()> availability_callback_;
     // Null means "not attached": every retirement uses the synchronous fence.
     std::shared_ptr<JettyDrainController> drain_controller_;
 

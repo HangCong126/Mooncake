@@ -57,6 +57,7 @@ class PoolFixture {
         pool_ = std::make_shared<SendJettyPool>(adapter_, context_handle_,
                                                 jfcs_, budget_, kDeviceKey,
                                                 credits_, options);
+        (void)pool_->prefill(key(), desired_serving);
     }
 
     ~PoolFixture() {

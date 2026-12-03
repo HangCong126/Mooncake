@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -33,6 +34,7 @@
 #include "tent/transport/ub/native_budget.h"
 #include "tent/transport/ub/params.h"
 #include "tent/transport/ub/jetty_refill_worker.h"
+#include "tent/transport/ub/jetty_refill_coordinator.h"
 #include "tent/transport/ub/jetty_retire_worker.h"
 #include "tent/transport/ub/send_jetty_pool.h"
 #include "tent/transport/ub/urma_adapter.h"
@@ -145,6 +147,7 @@ class PooledFakeAdapter final : public UrmaAdapter {
         std::function<void()> hook;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            ++create_calls_;
             if (!jfc) return Status::InvalidArgument("bad JFC");
             if (partial_create_failure_) {
                 partial_create_failure_ = false;
@@ -309,6 +312,10 @@ class PooledFakeAdapter final : public UrmaAdapter {
         std::lock_guard<std::mutex> lock(mutex_);
         return created_;
     }
+    int createCalls() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return create_calls_;
+    }
     int deleted() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return deleted_;
@@ -334,6 +341,7 @@ class PooledFakeAdapter final : public UrmaAdapter {
     int quiesce_failures_remaining_ = 0;
     bool partial_create_failure_ = false;
     int created_ = 0;
+    int create_calls_ = 0;
     int deleted_ = 0;
     bool invalid_next_create_ = false;
     bool enforce_retire_state_machine_ = false;
@@ -370,7 +378,7 @@ struct PoolHarness {
     Status init(size_t desired, size_t max_creating, uint64_t budget_jetties,
                 uint64_t reserve, size_t jfc_count, uint64_t jfc_capacity,
                 std::shared_ptr<TombstoneTable> tombstones = nullptr,
-                bool background_refill = false) {
+                bool background_refill = false, bool prefill = true) {
         CHECK_STATUS(budget->configure("dev0", 0, budget_jetties, reserve));
         for (size_t index = 0; index < jfc_count; ++index) {
             CHECK_STATUS(credits->install(index, jfc_capacity));
@@ -386,6 +394,13 @@ struct PoolHarness {
         options.background_refill = background_refill;
         pool = std::make_shared<SendJettyPool>(adapter, context, jfcs, budget,
                                                "dev0", credits, options);
+        if (prefill) {
+            const uint64_t capacity = budget_jetties > reserve
+                                          ? budget_jetties - reserve
+                                          : 0;
+            CHECK_STATUS(pool->prefill(
+                makePoolKey(), std::min<uint64_t>(desired, capacity)));
+        }
         return Status::OK();
     }
 };
@@ -623,7 +638,7 @@ TEST(UbAdmissionTest, JfcCreditRejectsOversizedReservation) {
 // SendJettyPool (T-09 / C06)
 // ---------------------------------------------------------------------------
 
-TEST(UbSendJettyPoolTest, LeaseCreatesUpToDesiredServing) {
+TEST(UbSendJettyPoolTest, LeasesUseOnlyPrefilledMembers) {
     PoolHarness harness;
     ASSERT_TRUE(harness
                     .init(/*desired=*/3, /*max_creating=*/2,
@@ -631,6 +646,7 @@ TEST(UbSendJettyPoolTest, LeaseCreatesUpToDesiredServing) {
                           /*jfc_capacity=*/16)
                     .ok());
     const auto key = makePoolKey();
+    const int prefilled_creates = harness.adapter->createCalls();
 
     std::vector<LeaseWithCredit> leases;
     for (uint64_t generation = 1; generation <= 3; ++generation) {
@@ -652,6 +668,7 @@ TEST(UbSendJettyPoolTest, LeaseCreatesUpToDesiredServing) {
     }
     EXPECT_EQ(lanes.size(), 3u);
     EXPECT_EQ(harness.adapter->created(), 3);
+    EXPECT_EQ(harness.adapter->createCalls(), prefilled_creates);
     EXPECT_EQ(harness.pool->servingCount(key), 3u);
 
     // All-IN_USE does not expand the pool: the next lease defers.
@@ -776,27 +793,182 @@ TEST(UbSendJettyPoolTest, BudgetExhaustionDefersWithoutCreation) {
 
     const auto snapshot = harness.budget->snapshot("dev0");
     EXPECT_EQ(snapshot.active_jetties, 2u);
-    EXPECT_LT(0u, snapshot.rejected_reservations);
+    EXPECT_EQ(snapshot.rejected_reservations, 0U);
 }
 
 TEST(UbSendJettyPoolTest, CreateFailureDefersAndReleasesBudget) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16, nullptr, false, false).ok());
     const auto key = makePoolKey();
     harness.adapter->failNextCreates(1);
 
-    LeaseWithCredit grant;
-    EXPECT_TRUE(harness.pool->tryLease(key, makeAttemptKey(1, 1, 1), grant)
-                    .IsTooManyRequests());
+    EXPECT_FALSE(harness.pool->prefill(key, 1).ok());
     EXPECT_EQ(harness.pool->stats().create_failures, 1u);
     // The failed creation released its budget reservation.
     const auto snapshot = harness.budget->snapshot("dev0");
     EXPECT_EQ(snapshot.total_jetties, 0u);
 
-    // The next round succeeds: the pool recovered without a restart.
-    ASSERT_TRUE(
-        harness.pool->tryLease(key, makeAttemptKey(1, 2, 1), grant).ok());
+    // An explicit prefill attempt can recover after the provider clears.
+    ASSERT_TRUE(harness.pool->prefill(key, 1).ok());
+    LeaseWithCredit grant;
+    ASSERT_TRUE(harness.pool->tryLease(key, makeAttemptKey(1, 2, 1), grant).ok());
     EXPECT_TRUE(grant.lease.valid());
+}
+
+TEST(UbSendJettyPoolTest, PrefillCreatesExactlyTheRequestedTarget) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(4, 1, 8, 0, 2, 16).ok());
+    EXPECT_EQ(harness.pool->idleCount(makePoolKey()), 4U);
+    EXPECT_EQ(harness.pool->stats().creating_members, 0U);
+    EXPECT_EQ(harness.adapter->created(), 4);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 4U);
+}
+
+TEST(UbSendJettyPoolTest, PrefillFailureRollsBackTheWholeBatch) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(3, 2, 8, 0, 1, 16, nullptr, false, false).ok());
+    bool first = true;
+    harness.adapter->setCreateJettyHook([&] {
+        if (first) {
+            first = false;
+            harness.adapter->failNextCreates(1);
+        }
+    });
+    EXPECT_FALSE(harness.pool->prefill(makePoolKey(), 3).ok());
+    EXPECT_EQ(harness.pool->idleCount(makePoolKey()), 0U);
+    EXPECT_EQ(harness.pool->servingCount(makePoolKey()), 0U);
+    EXPECT_EQ(harness.adapter->created(), 1);
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0U);
+}
+
+TEST(UbSendJettyPoolTest, SharedCoordinatorUsesOneThreadAndRefillsEachPool) {
+    PoolHarness first;
+    PoolHarness second;
+    ASSERT_TRUE(first.init(1, 1, 8, 0, 1, 16, nullptr, true, false).ok());
+    ASSERT_TRUE(second.init(1, 1, 8, 0, 1, 16, nullptr, true, false).ok());
+    ASSERT_TRUE(first.pool->initialize(makePoolKey()).ok());
+    ASSERT_TRUE(second.pool->initialize(makePoolKey()).ok());
+    EXPECT_EQ(JettyRefillCoordinator::instance().threadCount(), 1U);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((first.pool->idleCount(makePoolKey()) == 0 ||
+            second.pool->idleCount(makePoolKey()) == 0) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(first.pool->idleCount(makePoolKey()), 1U);
+    EXPECT_EQ(second.pool->idleCount(makePoolKey()), 1U);
+    first.pool->beginStop();
+    EXPECT_EQ(JettyRefillCoordinator::instance().threadCount(), 1U);
+    second.pool->beginStop();
+    EXPECT_EQ(JettyRefillCoordinator::instance().registrationCount(), 0U);
+    EXPECT_EQ(JettyRefillCoordinator::instance().threadCount(), 0U);
+}
+
+TEST(UbSendJettyPoolTest, SharedCoordinatorRotatesAcrossPoolKeys) {
+    PoolHarness first;
+    PoolHarness second;
+    ASSERT_TRUE(first.init(2, 1, 8, 0, 1, 16, nullptr, true, false).ok());
+    ASSERT_TRUE(second.init(1, 1, 8, 0, 1, 16, nullptr, true, false).ok());
+
+    std::mutex events_mutex;
+    std::condition_variable events_cv;
+    std::vector<int> events;
+    bool first_entered = false;
+    bool release_first = false;
+    first.adapter->setCreateJettyHook([&] {
+        std::unique_lock<std::mutex> lock(events_mutex);
+        events.push_back(1);
+        first_entered = true;
+        events_cv.notify_all();
+        events_cv.wait(lock, [&] { return release_first; });
+    });
+    second.adapter->setCreateJettyHook([&] {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        events.push_back(2);
+        events_cv.notify_all();
+    });
+
+    ASSERT_TRUE(first.pool->initialize(makePoolKey()).ok());
+    bool entered = false;
+    {
+        std::unique_lock<std::mutex> lock(events_mutex);
+        entered = events_cv.wait_for(lock, std::chrono::seconds(2),
+                                     [&] { return first_entered; });
+    }
+    const Status second_initialized = second.pool->initialize(makePoolKey());
+    {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        release_first = true;
+    }
+    events_cv.notify_all();
+    ASSERT_TRUE(entered);
+    ASSERT_TRUE(second_initialized.ok());
+    {
+        std::unique_lock<std::mutex> lock(events_mutex);
+        ASSERT_TRUE(events_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return events.size() >= 3;
+        }));
+        EXPECT_EQ(events[0], 1);
+        EXPECT_EQ(events[1], 2);
+        EXPECT_EQ(events[2], 1);
+    }
+    first.pool->beginStop();
+    second.pool->beginStop();
+}
+
+TEST(UbSendJettyPoolTest, FixedBackoffIgnoresWakeUntilDeadline) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, nullptr, true, false).ok());
+    std::atomic<uint64_t> clock{1'000'000'000ULL};
+    harness.adapter->failNextCreates(1);
+    SendJettyPoolOptions options;
+    options.desired_serving = 1;
+    options.max_creating = 1;
+    options.background_refill = true;
+    options.initial_size = 0;
+    options.refill_interval_ms = 50;
+    options.now_ns = [&] { return clock.load(std::memory_order_acquire); };
+    auto retry_pool = std::make_shared<SendJettyPool>(
+        harness.adapter, harness.context, harness.jfcs, harness.budget, "dev0",
+        harness.credits, options);
+    ASSERT_TRUE(retry_pool->initialize(makePoolKey()).ok());
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (retry_pool->stats().create_failures == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(retry_pool->stats().create_failures, 1U);
+    const int failed_calls = harness.adapter->createCalls();
+    JettyRefillCoordinator::instance().notifyPool(retry_pool.get());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_EQ(harness.adapter->createCalls(), failed_calls);
+    clock.fetch_add(51'000'000ULL, std::memory_order_release);
+    JettyRefillCoordinator::instance().notifyPool(retry_pool.get());
+    const auto retry_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (harness.adapter->created() == 0 &&
+           std::chrono::steady_clock::now() < retry_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(harness.adapter->created(), 1);
+    retry_pool->beginStop();
+}
+
+TEST(UbSendJettyPoolTest, EmptyBusinessLeaseDoesNotCreateJetty) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, nullptr, false, false).ok());
+    const auto calls_before = harness.adapter->createCalls();
+
+    LeaseWithCredit grant;
+    EXPECT_TRUE(harness.pool
+                    ->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1), grant)
+                    .IsTooManyRequests());
+    EXPECT_FALSE(grant.lease.valid());
+    EXPECT_EQ(harness.adapter->createCalls(), calls_before);
+    EXPECT_EQ(harness.pool->stats().pool_misses, 1U);
 }
 
 // G-1 (T-09): createJetty returning OK with a partially allocated (invalid)
@@ -807,17 +979,13 @@ TEST(UbSendJettyPoolTest, CreateFailureDefersAndReleasesBudget) {
 // so the next round can succeed.
 TEST(UbSendJettyPoolTest, CreateOkInvalidJettyFailsClosedAndDefers) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16, nullptr, false, false).ok());
     const auto key = makePoolKey();
 
     // OK + invalid Jetty: wrapper-only retirement, budget proven-released.
     harness.adapter->setNextCreateJettyInvalid(
         PooledFakeAdapter::InvalidJettyMode::kNotValid);
-    LeaseWithCredit deferred;
-    EXPECT_TRUE(harness.pool
-                    ->tryLease(key, makeAttemptKey(1, 1, 1), deferred)
-                    .IsTooManyRequests());
-    EXPECT_FALSE(deferred.lease.valid());
+    EXPECT_FALSE(harness.pool->prefill(key, 1).ok());
     EXPECT_EQ(harness.pool->stats().create_failures, 1u);
     EXPECT_EQ(harness.pool->stats().created_members, 0u);
     EXPECT_EQ(harness.pool->servingCount(key), 0u);
@@ -830,9 +998,7 @@ TEST(UbSendJettyPoolTest, CreateOkInvalidJettyFailsClosedAndDefers) {
     // outcome through the RESET-before-delete retirement.
     harness.adapter->setNextCreateJettyInvalid(
         PooledFakeAdapter::InvalidJettyMode::kZeroId);
-    EXPECT_TRUE(harness.pool
-                    ->tryLease(key, makeAttemptKey(1, 2, 1), deferred)
-                    .IsTooManyRequests());
+    EXPECT_FALSE(harness.pool->prefill(key, 1).ok());
     EXPECT_EQ(harness.pool->stats().create_failures, 2u);
     EXPECT_EQ(harness.adapter->deleted(), 2);
     snapshot = harness.budget->snapshot("dev0");
@@ -840,9 +1006,9 @@ TEST(UbSendJettyPoolTest, CreateOkInvalidJettyFailsClosedAndDefers) {
     EXPECT_EQ(snapshot.quarantined_jetties, 0u);
 
     // The next round succeeds: the pool recovered without a restart.
+    ASSERT_TRUE(harness.pool->prefill(key, 1).ok());
     LeaseWithCredit grant;
-    ASSERT_TRUE(
-        harness.pool->tryLease(key, makeAttemptKey(1, 3, 1), grant).ok());
+    ASSERT_TRUE(harness.pool->tryLease(key, makeAttemptKey(1, 3, 1), grant).ok());
     EXPECT_TRUE(grant.lease.valid());
     EXPECT_NE(grant.lease.lane().jetty_id, 0u);
 }
@@ -851,32 +1017,29 @@ TEST(UbSendJettyPoolTest, CreateOkInvalidJettyFailsClosedAndDefers) {
 // is needed, the reservation is released and the next round succeeds.
 TEST(UbSendJettyPoolTest, CreateOkNullJettyFailsClosedAndDefers) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16, nullptr, false, false).ok());
     const auto key = makePoolKey();
 
     harness.adapter->setNextCreateJettyInvalid(
         PooledFakeAdapter::InvalidJettyMode::kNull);
-    LeaseWithCredit deferred;
-    EXPECT_TRUE(harness.pool
-                    ->tryLease(key, makeAttemptKey(1, 1, 1), deferred)
-                    .IsTooManyRequests());
-    EXPECT_FALSE(deferred.lease.valid());
+    EXPECT_FALSE(harness.pool->prefill(key, 1).ok());
     EXPECT_EQ(harness.pool->stats().create_failures, 1u);
     EXPECT_EQ(harness.adapter->created(), 0);
     EXPECT_EQ(harness.adapter->deleted(), 0);
     const auto snapshot = harness.budget->snapshot("dev0");
     EXPECT_EQ(snapshot.total_jetties, 0u);
 
+    ASSERT_TRUE(harness.pool->prefill(key, 1).ok());
     LeaseWithCredit grant;
-    ASSERT_TRUE(
-        harness.pool->tryLease(key, makeAttemptKey(1, 2, 1), grant).ok());
+    ASSERT_TRUE(harness.pool->tryLease(key, makeAttemptKey(1, 2, 1), grant).ok());
     EXPECT_TRUE(grant.lease.valid());
 }
 
 TEST(UbSendJettyPoolTest, StopRejectsNewLeasesAndRetiresOutstanding) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16, nullptr, false, false).ok());
     const auto key = makePoolKey();
+    ASSERT_TRUE(harness.pool->prefill(key, 1).ok());
 
     LeaseWithCredit grant;
     ASSERT_TRUE(
@@ -905,16 +1068,12 @@ TEST(UbSendJettyPoolTest, StopRejectsNewLeasesAndRetiresOutstanding) {
 // permanently rejects later leases.
 TEST(UbSendJettyPoolTest, StopInterleavedWithCreationRollsBackWithoutPublishing) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(1, 2, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(1, 2, 8, 0, 1, 16, nullptr, false, false).ok());
     const auto key = makePoolKey();
 
-    // The stop lands inside createJetty, i.e. while tryLease is mid-creation.
+    // The stop lands inside createJetty during the explicit startup prefill.
     harness.adapter->setCreateJettyHook([&] { harness.pool->beginStop(); });
-    LeaseWithCredit deferred;
-    EXPECT_TRUE(harness.pool
-                    ->tryLease(key, makeAttemptKey(1, 1, 1), deferred)
-                    .IsTooManyRequests());
-    EXPECT_FALSE(deferred.lease.valid());
+    EXPECT_FALSE(harness.pool->prefill(key, 1).ok());
     EXPECT_TRUE(harness.pool->stopping());
 
     // The member created inside the window was deleted, never published.
@@ -950,8 +1109,8 @@ TEST(UbSendJettyPoolTest, FaultRetiresPermanently) {
         harness.pool->retireFaulted(std::move(grant.lease), "cqe error").ok());
     EXPECT_EQ(harness.adapter->deleted(), 1);
 
-    // The retired member never returns to circulation: fresh leases create
-    // a new native Jetty with a new lane generation.
+    // The other prefilled member remains available; retirement does not
+    // synchronously create a replacement on the business lease path.
     LeaseWithCredit next;
     ASSERT_TRUE(
         harness.pool->tryLease(key, makeAttemptKey(1, 2, 1), next).ok());
@@ -974,7 +1133,7 @@ TEST(UbSendJettyPoolTest, GateFailedReturnRetiresMember) {
     // was reported (Unknown responsibility is never reused, INV08/INV09).
     ASSERT_TRUE(harness.pool->returnOnce(std::move(grant.lease), false).ok());
     EXPECT_EQ(harness.adapter->deleted(), 1);
-    EXPECT_EQ(harness.pool->servingCount(key), 0u);
+    EXPECT_EQ(harness.pool->servingCount(key), 1u);
 }
 
 TEST(UbSendJettyPoolTest, DoubleReturnRejected) {
@@ -1021,7 +1180,8 @@ TEST(UbSendJettyPoolTest, DroppedLeaseQuarantinesAndKeepsBudget) {
 
     // Shutdown drains the quarantine: proven deletion releases the budget.
     ASSERT_TRUE(harness.pool->drainQuarantined().ok());
-    EXPECT_EQ(harness.adapter->deleted(), 1);
+    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.adapter->deleted(), 2);
     snapshot = harness.budget->snapshot("dev0");
     EXPECT_EQ(snapshot.total_jetties, 0u);
 }
@@ -1045,7 +1205,8 @@ TEST(UbSendJettyPoolTest, DeleteFailureQuarantinesRetiredMember) {
 
     // A later drain attempt succeeds and releases the budget.
     ASSERT_TRUE(harness.pool->drainQuarantined().ok());
-    EXPECT_EQ(harness.adapter->deleted(), 1);
+    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.adapter->deleted(), 2);
     snapshot = harness.budget->snapshot("dev0");
     EXPECT_EQ(snapshot.total_jetties, 0u);
 }
@@ -1151,15 +1312,13 @@ TEST(UbSendJettyPoolTest, IdleRetirementFencesBeforeReset) {
 // because the member never posted a WR.
 TEST(UbSendJettyPoolTest, UnpublishedCreationRetirementFencesBeforeReset) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, nullptr, false, false).ok());
     harness.adapter->enforceRetireStateMachine(true);
     harness.adapter->setNextCreateJettyInvalid(
         PooledFakeAdapter::InvalidJettyMode::kZeroId);
     const auto key = makePoolKey();
 
-    LeaseWithCredit grant;
-    EXPECT_FALSE(
-        harness.pool->tryLease(key, makeAttemptKey(1, 1, 1), grant).ok());
+    EXPECT_FALSE(harness.pool->prefill(key, 1).ok());
     EXPECT_EQ(harness.adapter->illegalResetAttempts(), 0);
     EXPECT_EQ(harness.adapter->deleted(), 1);
     EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0u);
@@ -1250,7 +1409,7 @@ class ExclusiveTargetFactory final : public UbLocalPortTargetFactory {
 
 TEST(UbLocalTargetRetirementTest, LastReferencePassesExclusiveHandle) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, nullptr, false, false).ok());
     harness.adapter->enforceRetireStateMachine(true);
     NodeTargetQuota::resetRegistryForTest();
     std::shared_ptr<NodeTargetQuota> quota;
@@ -1284,7 +1443,7 @@ TEST(UbLocalTargetRetirementTest, LastReferencePassesExclusiveHandle) {
 TEST(UbLocalTargetRetirementTest,
      PartialCreationRetainsQuotaAndBudgetForRetry) {
     PoolHarness harness;
-    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, nullptr, false, false).ok());
     harness.adapter->enforceRetireStateMachine(true);
     NodeTargetQuota::resetRegistryForTest();
     std::shared_ptr<NodeTargetQuota> quota;
@@ -1357,6 +1516,7 @@ TEST(UbSendJettyPoolTest, DistinctPoolKeysNeverShareMembers) {
     const auto key_a = makePoolKey(1);
     auto key_b = makePoolKey(1);
     key_b.priority = 3;  // different LocalSendProfile
+    ASSERT_TRUE(harness.pool->prefill(key_b, 1).ok());
 
     LeaseWithCredit lease_a;
     ASSERT_TRUE(
@@ -1424,7 +1584,7 @@ TEST(UbSendJettyPoolTest, FullTombstoneTableBlocksAdmission) {
     stone.generation = 1;
     ASSERT_TRUE(tombstones->insert(stone).ok());
     ASSERT_TRUE(tombstones->full());
-    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, tombstones).ok());
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, tombstones, false, false).ok());
 
     LeaseWithCredit grant;
     const Status status =
@@ -1680,6 +1840,10 @@ TEST(UbPooledDataPathTest, DegradedAttemptRetiresAndRebuilds) {
     ASSERT_TRUE(
         harness.pool->retireFaulted(std::move(grant.lease), "failed cqe").ok());
     gate.discard(token);
+
+    // In the installed runtime the shared refill coordinator owns rebuilds;
+    // this direct pool fixture asks for its replacement explicitly.
+    ASSERT_TRUE(harness.pool->prefill(key, 1).ok());
 
     // The replacement attempt gets a fresh member; budget reserve allowed
     // the rebuild while the retired object was still accounted.

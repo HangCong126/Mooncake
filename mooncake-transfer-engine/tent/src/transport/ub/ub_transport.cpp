@@ -1011,6 +1011,8 @@ struct UbTransport::Impl {
                 ub::SendJettyPoolOptions pool_options;
                 pool_options.desired_serving =
                     params.jetty_pool.business_desired_serving;
+                pool_options.initial_size =
+                    params.jetty_pool.business_initial_size;
                 pool_options.max_creating =
                     params.send_pool.max_creating_per_key;
                 pool_options.background_refill =
@@ -1046,6 +1048,13 @@ struct UbTransport::Impl {
                     adapter, context->handle(), context->jfcs(), native_budget,
                     ub::physicalDeviceKey(device), credits, pool_options);
                 context->attachPooledSendPool(pool);
+                const auto pool_key = ub::makePoolKey(
+                    context->incarnation(),
+                    ub::nativeTransportMode(ub::isReliableMessage(
+                        pool_options.jetty_options)),
+                    static_cast<uint8_t>(pool_options.jetty_options.priority));
+                status = pool->initialize(pool_key);
+                if (!status.ok()) return failInstall(status);
                 if (pool_options.async_drain) {
                     // The pool owns the verdicts; the workers own the two
                     // settlement queries. Both are resolved lazily at call time

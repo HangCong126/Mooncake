@@ -116,6 +116,7 @@ class DrainHarness {
         pool_ = std::make_shared<SendJettyPool>(adapter_, context_, jfcs_,
                                                     budget_, kDeviceKey,
                                                     credits_, pool_options);
+        (void)pool_->prefill(key(), 1);
         if (with_controller) attachController();
     }
 
@@ -177,8 +178,13 @@ class DrainHarness {
     // same call the workers make on a real error completion.
     Status retireFaulted(bool fence_hardware = true) {
         LeaseWithCredit grant;
-        const Status leased =
-            pool_->tryLease(key(), AttemptKey{1, next_slice_++, 1}, grant);
+        const AttemptKey attempt{1, next_slice_++, 1};
+        Status leased = pool_->tryLease(key(), attempt, grant);
+        if (leased.IsTooManyRequests() && !pool_->stopping()) {
+            const Status refill = pool_->prefill(key(), 1);
+            if (!refill.ok()) return refill;
+            leased = pool_->tryLease(key(), attempt, grant);
+        }
         if (!leased.ok()) return leased;
         if (grant.lease.valid()) {
             last_jetty_id_ = grant.lease.lane().jetty_id;

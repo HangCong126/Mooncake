@@ -153,9 +153,12 @@ class PooledDataPath {
         uint64_t queue_budget = 65536, size_t jfc_count = 1,
         size_t jetty_per_endpoint = 1,
         std::shared_ptr<ControlExecutor> control_executor = nullptr,
-        LocalDeviceFailureHandler device_failure_handler = {})
+        LocalDeviceFailureHandler device_failure_handler = {},
+        uint32_t refill_interval_ms = 50)
         : adapter_(std::make_shared<FakeUrmaAdapter>(fakeDevice())),
           context_(std::make_shared<UbContext>(0, fakeDevice(), adapter_)),
+          control_executor_(std::move(control_executor)),
+          device_failure_handler_(std::move(device_failure_handler)),
           slice_timeout_ms_(slice_timeout_ms),
           desired_serving_(desired_serving),
           credit_capacity_(credit_capacity),
@@ -164,8 +167,7 @@ class PooledDataPath {
           queue_budget_(queue_budget),
           jfc_count_(jfc_count),
           jetty_per_endpoint_(jetty_per_endpoint),
-          control_executor_(std::move(control_executor)),
-          device_failure_handler_(std::move(device_failure_handler)) {
+          refill_interval_ms_(refill_interval_ms) {
         (void)adapter_->initialize();
         adapter_->setAutoBindCreatedJetties(true);
 
@@ -234,6 +236,9 @@ class PooledDataPath {
         SendJettyPoolOptions pool_options;
         pool_options.desired_serving = desired_serving_;
         pool_options.max_creating = 2;
+        pool_options.initial_size = desired_serving_;
+        pool_options.background_refill = true;
+        pool_options.refill_interval_ms = refill_interval_ms_;
         if (rm_mode_) {
             pool_options.jetty_options.transport_mode = JettyTransportMode::kRm;
         }
@@ -241,6 +246,12 @@ class PooledDataPath {
             adapter_, context_->handle(), context_->jfcs(), budget_, kDeviceKey,
             credits_, pool_options);
         context_->attachPooledSendPool(pool_);
+        if (!pool_->initialize(makePoolKey(
+                context_->incarnation(),
+                nativeTransportMode(isReliableMessage(pool_options.jetty_options)),
+                static_cast<uint8_t>(pool_options.jetty_options.priority))).ok()) {
+            return false;
+        }
 
         JettyOptions endpoint_options;
         if (rm_mode_) endpoint_options.transport_mode = JettyTransportMode::kRm;
@@ -392,6 +403,7 @@ class PooledDataPath {
     uint64_t queue_budget_{65536};
     size_t jfc_count_{1};
     size_t jetty_per_endpoint_{1};
+    uint32_t refill_interval_ms_{50};
     std::array<char, 64> source_{};
     std::array<char, 64> target_{};
     BufferDesc source_desc_{};
@@ -404,6 +416,8 @@ class PooledDataPath {
 TEST(UbPoolIntegrationTest, SuccessfulPostReturnsTheMemberAndTheCredit) {
     PooledDataPath path;
     ASSERT_TRUE(path.start());
+    EXPECT_EQ(path.pool().stats().idle_members, 2U);
+    EXPECT_EQ(path.pool().stats().created_members, 2U);
     auto task = path.makeTask(/*slice_count=*/2);
     ASSERT_TRUE(path.workers().submit(task).ok());
     ASSERT_TRUE(PooledDataPath::waitFor(
@@ -450,7 +464,7 @@ TEST(UbPoolIntegrationTest, SuccessfulPostReturnsTheMemberAndTheCredit) {
 // First real error: the member is retired (INV07), never reused, and the
 // endpoint is not blamed for a pooled failure.
 TEST(UbPoolIntegrationTest, FirstErrorRetiresTheMember) {
-    PooledDataPath path;
+    PooledDataPath path(/*slice_timeout_ms=*/5000, /*desired_serving=*/1);
     ASSERT_TRUE(path.start());
     path.adapter()->failNextCompletion(CompletionCategory::REMOTE_PATH_ERROR);
     auto task = path.makeTask(/*slice_count=*/1);
@@ -522,7 +536,7 @@ TEST(UbPoolIntegrationTest, TimeoutFenceRetiresTheLeasedMemberUnderStop) {
     // 300ms instead of a few ms: beginStop() must happen while the lease is
     // still in flight, and a very short timeout could fire first under load or
     // TSan (review note).
-    PooledDataPath path(/*slice_timeout_ms=*/300);
+    PooledDataPath path(/*slice_timeout_ms=*/300, /*desired_serving=*/1);
     ASSERT_TRUE(path.start());
     // The completion never arrives on its own: the record has to be fenced.
     path.adapter()->holdNextCompletion();
@@ -749,6 +763,37 @@ TEST(UbPoolIntegrationTest, DeferredSliceBeforeAttemptIsReflowedNotCanceled) {
     EXPECT_TRUE(path.stop());
 }
 
+TEST(UbPoolIntegrationTest, RefillPublicationReflowsParkedBusiness) {
+    PooledDataPath path(/*slice_timeout_ms=*/5000, /*desired_serving=*/1,
+                        /*credit_capacity=*/8, /*rm_mode=*/false,
+                        /*task_k=*/2, /*queue_budget=*/65536,
+                        /*jfc_count=*/1, /*jetty_per_endpoint=*/1,
+                        /*control_executor=*/nullptr,
+                        /*device_failure_handler=*/{},
+                        /*refill_interval_ms=*/250);
+    ASSERT_TRUE(path.start());
+    path.adapter()->failNextCompletion(CompletionCategory::REMOTE_PATH_ERROR);
+
+    auto failed = path.makeTask(/*slice_count=*/1, /*max_retries=*/0);
+    ASSERT_TRUE(path.workers().submit(failed).ok());
+    ASSERT_TRUE(PooledDataPath::waitFor(
+        [&] { return failed->transferStatus().s == FAILED; }));
+    ASSERT_TRUE(PooledDataPath::waitFor(
+        [&] { return path.pool().stats().idle_members == 0; }));
+
+    auto waiting = path.makeTask(/*slice_count=*/1);
+    ASSERT_TRUE(path.workers().submit(waiting).ok());
+    ASSERT_TRUE(PooledDataPath::waitFor(
+        [&] { return path.workers().parkedCount() == 1; }));
+    EXPECT_EQ(waiting->slices().front()->snapshot().retry_count, 0U);
+
+    ASSERT_TRUE(PooledDataPath::waitFor(
+        [&] { return waiting->transferStatus().s == COMPLETED; }));
+    EXPECT_EQ(path.pool().stats().created_members, 2U);
+    EXPECT_EQ(path.workers().businessStats().reflow_cancelled, 0U);
+    EXPECT_TRUE(path.stop());
+}
+
 // W3c end-to-end: K=1 with two slices. The second attempt finds K exhausted,
 // must defer (not fail, not consume retry) and must resume once the first
 // attempt's record dies and releases the slot.
@@ -784,7 +829,7 @@ TEST(UbPoolIntegrationTest, TaskKFullDefersWithoutChargingRetry) {
 // order, hands the clean member back (never retires it) and does not charge the
 // pool's double-return guard.
 TEST(UbPoolIntegrationTest, NotAcceptedRollsBackAndReturnsTheMember) {
-    PooledDataPath path;
+    PooledDataPath path(/*slice_timeout_ms=*/5000, /*desired_serving=*/1);
     ASSERT_TRUE(path.start());
     // !ok with zero posted WRs is the only case the post side may roll back.
     path.adapter()->setNextPostOutcome(
@@ -854,7 +899,7 @@ TEST(UbPoolIntegrationTest, ErrorWithoutFailingWrIsUnknownNotRolledBack) {
 // rolled back. The record drains until the timeout fence, then finalizes and
 // retires the member.
 TEST(UbPoolIntegrationTest, UnknownAcceptanceDrainsUntilTheFence) {
-    PooledDataPath path(/*slice_timeout_ms=*/20);
+    PooledDataPath path(/*slice_timeout_ms=*/20, /*desired_serving=*/1);
     ASSERT_TRUE(path.start());
     // Success status with nothing posted is self-contradictory -> kUnknown.
     path.adapter()->setNextPostOutcome(Status::OK(), 0);
@@ -1253,7 +1298,7 @@ TEST(UbPoolIntegrationTest, ShutdownBottomOutSettlesAnUnprovenLease) {
 // its budget) and the next drain retries it. The budget must reach zero only
 // after the deletion is proven.
 TEST(UbPoolIntegrationTest, DrainQuarantinesFailedDeletesAndReleasesBudget) {
-    PooledDataPath path;
+    PooledDataPath path(/*slice_timeout_ms=*/5000, /*desired_serving=*/1);
     ASSERT_TRUE(path.start());
     auto task = path.makeTask(/*slice_count=*/1);
     ASSERT_TRUE(path.workers().submit(task).ok());
