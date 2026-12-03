@@ -132,6 +132,12 @@ struct PoolMember {
     // destruction. Native budget may only be released after that entry is
     // erased (design §5.3/§7.2).
     bool tombstone_recorded = false;
+    // True once the provider flush fence for this generation was proven
+    // (asynchronous drain chain reached DELETE_READY, or the legacy blocking
+    // quiesce succeeded). resetAndDeleteMember() only runs the fence itself
+    // when this is false, so the asynchronous hot path never pays for a
+    // second blocking quiesce.
+    bool fence_proven = false;
     std::string retire_reason;
     // Native delete attempts that the provider answered with "still valid"
     // (DeleteOutcome::kRetained). Only drives the retry backoff; it is not a
@@ -491,8 +497,16 @@ class SendJettyPool final
     // once: no second S decrement, no second R increment, no return to Idle.
     //
     // Status codes:
-    //   OK               retirement started, or the member is already
-    //                    retired/settled (idempotent no-op)
+    //   OK               retirement started, or the member is already in a
+    //                    chain whose fence proof is still pending (idempotent
+    //                    no-op: kDraining/kFlushing)
+    //   TooManyRequests  the member was kept (quarantined with its handle,
+    //                    tombstone and budget - the identity is honored), but
+    //                    no chain fence proof will ever arrive for its record
+    //                    (drain registration failed, or the chain already
+    //                    ended without publishing one). The caller must fall
+    //                    back to another fence for the record instead of
+    //                    waiting for a proof that will never come
     //   InvalidArgument  the identity is stale (member re-leased, epoch or
     //                    generation moved): the caller keeps the record's
     //                    timeout mark as-is, it is not fence evidence
@@ -542,11 +556,26 @@ class SendJettyPool final
     // background executors: the refill and delete threads are joined before
     // any native destruction here, so the caller may close the parent JFC
     // afterwards. Precondition (RC-03): every posting/polling consumer must
-    // already be stopped (workers->stop()); drainIdle verifies that no lease
-    // is outstanding or mid-creation and logs an error on violation. Handles
-    // whose delete fails stay owned by the pool for the next drain attempt;
-    // their budget stays charged until destruction is proven.
+    // already be stopped (workers->stop()).
+    //
+    // Returns OK only when nothing is left whose destruction is unproven:
+    // quarantined or retained members still own their native handle and budget
+    // hold, and a live lease or a mid-creation means a consumer outlived the
+    // barrier. Otherwise the call returns an error and keeps every handle,
+    // tombstone and budget charge, so the caller (transport uninstall) can tell
+    // that the pool was not cleanly torn down and retry instead of closing the
+    // parent JFC under live members.
     Status drainIdle();
+
+    // Members and leases still owned after the shutdown barrier whose
+    // destruction has not been proven: draining + quarantined + in-use +
+    // mid-creation + unsettled phase-one retirements. Zero is the only value
+    // that authorizes closing the parent JFC.
+    //
+    // A kRetained delete is deliberately not counted: the pool still owns that
+    // member on purpose (handle and budget kept, retry scheduled), and a
+    // transient "provider busy" must not fail an otherwise clean shutdown.
+    [[nodiscard]] size_t unprovenCount() const;
 
     // Attempts to delete quarantined members (e.g. during shutdown after
     // their responsibilities drained). Successful deletes release budget.
@@ -604,6 +633,22 @@ class SendJettyPool final
     void clearCreateBackoffLocked(const PoolKey& pool_key);
     [[nodiscard]] bool inCreateBackoffLocked(const PoolKey& pool_key) const;
     void destroyRetired(std::vector<std::shared_ptr<PoolMember>> members);
+    // Breakdown behind unprovenCount(); requires mutex_ to be held.
+    struct UnprovenCounts {
+        size_t draining = 0;
+        size_t quarantined = 0;
+        size_t in_use = 0;
+        size_t creating = 0;
+        uint64_t async_outstanding = 0;
+        // Diagnostics only: a retained delete keeps its handle and budget on
+        // purpose and is retried, so it never fails the shutdown barrier.
+        size_t retained = 0;
+        [[nodiscard]] size_t total() const {
+            return draining + quarantined + in_use + creating +
+                   static_cast<size_t>(async_outstanding);
+        }
+    };
+    [[nodiscard]] UnprovenCounts unprovenLocked() const;
     // Applies one classified native delete outcome (design §8.2). Only
     // kConsumed releases the budget and erases the tombstone.
     void finishDelete(const std::shared_ptr<PoolMember>& member,
@@ -614,8 +659,12 @@ class SendJettyPool final
     void onLeaseLeaked(const std::shared_ptr<PoolMember>& member);
     // Records unproven destruction for one member. Called whenever a member
     // leaves circulation; a full table raises tombstone backpressure instead of
-    // evicting an unproven owner.
-    void noteTombstoneLocked(const std::shared_ptr<PoolMember>& member);
+    // evicting an unproven owner. Returns false when the entry could not be
+    // recorded (full table / rejected insert): the member then carries no
+    // tombstone, and the eventual proven destruction must re-insert before it
+    // can erase; a caller that relies on the entry existing must keep the
+    // member (and its budget) retryable until that succeeds.
+    bool noteTombstoneLocked(const std::shared_ptr<PoolMember>& member);
     // True only when native budget may be released: a tombstone was recorded
     // (and is erased now) or no table is attached.
     bool eraseTombstoneForProvenDestruction(PoolMember& member);

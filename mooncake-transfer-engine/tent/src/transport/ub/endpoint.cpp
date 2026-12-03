@@ -43,6 +43,12 @@ uint64_t generationSeed() {
 
 std::atomic<uint64_t> g_next_endpoint_generation{generationSeed()};
 
+// Retire fence budget used when the endpoint is torn down without an explicit
+// quiesce() (e.g. a never-used endpoint). The provider requires the ERROR +
+// flush transition even when no WR was ever posted, so retirement always
+// issues the fence first.
+constexpr uint32_t kRetireFenceTimeoutMs = 1000;
+
 bool samePeer(const UbBootstrapDesc& lhs, const UbBootstrapDesc& rhs) {
     return lhs.protocol_version == rhs.protocol_version &&
            lhs.local_eid == rhs.local_eid && lhs.jetty_ids == rhs.jetty_ids &&
@@ -245,6 +251,20 @@ Status UbEndpoint::failLocked(Status status) {
     // Roll back native dependencies in reverse creation order. Imported RM
     // targets are released only after every Jetty that could reference them
     // has been deleted.
+    //
+    // The rollback follows the same retirement state machine as shutdown: the
+    // Jetties may never have entered ERROR, and the provider rejects
+    // READY -> RESET (and consequently delete) on an unfenced Jetty.
+    {
+        std::vector<Completion> drained;
+        const Status fence = quiesceLocked(kRetireFenceTimeoutMs, drained);
+        if (!fence.ok()) {
+            // Keep every handle owned: no RESET and no delete without a fence.
+            // A later retire() retries the same sequence.
+            rememberFirstError(fence, retire_status_);
+            return lifecycle_status_;
+        }
+    }
     rememberFirstError(resetAndUnbindLocked(), retire_status_);
     rememberFirstError(deleteJettysLocked(), retire_status_);
     // Pooled receive side: the shared target is registry-owned, so this
@@ -856,8 +876,18 @@ Status UbEndpoint::finishRetireLocked() {
         return retire_status_;
     }
 
-    // With no outstanding WR, RESET itself is a sufficient fence. When
-    // quiesce() ran earlier this is an idempotent cleanup pass.
+    // No outstanding WR does NOT make RESET legal: the provider rejects
+    // READY -> RESET regardless of traffic, so the ERROR + flush fence must
+    // still be proven first. When quiesce() ran earlier this is a no-op.
+    if (!native_quiesced_) {
+        std::vector<Completion> drained;
+        const Status fence = quiesceLocked(kRetireFenceTimeoutMs, drained);
+        if (!fence.ok()) {
+            // No fence, no RESET/delete: the Jetties stay intact for a retry.
+            retire_status_ = fence;
+            return fence;
+        }
+    }
     auto reset_status = resetAndUnbindLocked();
     if (!reset_status.ok()) {
         retire_status_ = reset_status;
@@ -920,6 +950,18 @@ Status UbEndpoint::quiesce(uint32_t timeout_ms,
     }
 
     state_.store(State::kDestroying, std::memory_order_release);
+    const Status fenced = quiesceLocked(timeout_ms, completions);
+    if (!fenced.ok()) return fenced;
+    auto reset_status = resetAndUnbindLocked();
+    if (!reset_status.ok()) return reset_status;
+    if (outstanding_wrs_.load(std::memory_order_relaxed) == 0) {
+        return finishRetireLocked();
+    }
+    return Status::OK();
+}
+
+Status UbEndpoint::quiesceLocked(uint32_t timeout_ms,
+                                 std::vector<Completion>& completions) {
     Status fence_error = Status::OK();
     if (!native_quiesced_) {
         const auto deadline = std::chrono::steady_clock::now() +
@@ -952,12 +994,6 @@ Status UbEndpoint::quiesce(uint32_t timeout_ms,
             return fence_error;
         }
         native_quiesced_ = true;
-    }
-
-    auto reset_status = resetAndUnbindLocked();
-    if (!reset_status.ok()) return reset_status;
-    if (outstanding_wrs_.load(std::memory_order_relaxed) == 0) {
-        return finishRetireLocked();
     }
     return Status::OK();
 }

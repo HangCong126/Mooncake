@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -49,6 +50,26 @@ namespace mooncake {
 namespace tent {
 namespace ub {
 namespace {
+
+// Counts RESET requests refused because the Jetty was not in the ERROR state
+// with a proven flush fence. See jettyResetStateViolations().
+std::atomic<uint64_t>& resetStateViolations() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+}  // namespace
+
+uint64_t jettyResetStateViolations() {
+    return resetStateViolations().load(std::memory_order_relaxed);
+}
+
+void resetJettyResetStateViolations() {
+    resetStateViolations().store(0, std::memory_order_relaxed);
+}
+
+namespace {
+
 
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 static_assert(kUrmaTransportModeRm == URMA_TM_RM);
@@ -1032,21 +1053,54 @@ class RealJetty final : public Jetty {
         targets_.clear();
     }
 
+    // Unified retirement state machine (READY -> ERROR -> flush -> RESET).
+    //
+    // The field provider rejects READY -> RESET and logs a kernel error for
+    // every attempt, so this is the single gate every caller must pass: a
+    // Jetty may only be reset after beginError() moved it to ERROR and the
+    // flush fence (flush-done marker + software SQ drain) was proven. A Jetty
+    // that never posted a WR still takes this path - the driver requires the
+    // transition, not the traffic.
     Status reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (native_ == nullptr) return invalidHandle("Jetty");
         if (state_ == State::RESET) return Status::OK();
-        if (state_ == State::ERROR && !flush_fenced_) {
+        if (reset_rejected_) {
+            // The destructor already failed to move this Jetty to ERROR, so
+            // neither RESET nor delete can be issued on it any more. The handle
+            // stays owned (leaked on purpose) instead of repeating an illegal
+            // transition.
             return Status::InvalidArgument(
-                "cannot reset an ERROR Jetty before its flush fence");
+                "Jetty retirement state machine could not be satisfied; native "
+                "handle retained for out-of-band reclaim");
+        }
+        if (state_ != State::ERROR) {
+            resetStateViolations().fetch_add(1, std::memory_order_relaxed);
+            return Status::InvalidArgument(
+                std::string("refusing to reset a Jetty in state ") +
+                stateName(state_) +
+                "; retirement must begin with beginError() and a proven flush "
+                "fence (READY -> RESET is rejected by the provider)");
+        }
+        if (!flush_fenced_) {
+            resetStateViolations().fetch_add(1, std::memory_order_relaxed);
+            return Status::InvalidArgument(
+                "cannot reset an ERROR Jetty before its flush fence is proven");
         }
 
         urma_jetty_attr_t attributes{};
         attributes.mask = JETTY_STATE;
         attributes.state = URMA_JETTY_STATE_RESET;
         const int rc = urma_modify_jetty(native_, &attributes);
-        if (rc != URMA_SUCCESS) return nativeError("urma_modify_jetty", rc);
+        if (rc != URMA_SUCCESS) {
+            // The transition was legal (ERROR + proven flush), so a provider
+            // rejection may be transient: the handle stays owned and a later
+            // retry may legitimately reissue it. Nothing illegal is resubmitted
+            // by cleanup(), which re-walks ERROR before any RESET.
+            return nativeError("urma_modify_jetty", rc);
+        }
         state_ = State::RESET;
+        flush_fenced_ = false;
         return Status::OK();
     }
 
@@ -1075,7 +1129,10 @@ class RealJetty final : public Jetty {
         }
         remote_ = nullptr;
         needs_native_unbind_ = false;
-        if (state_ != State::RESET) state_ = State::CREATED;
+        // Only a still-serving binding returns to READY. ERROR/RESET are
+        // retirement states and must never be downgraded here, or a later
+        // reset() would be refused for the wrong reason.
+        if (state_ == State::BOUND) state_ = State::CREATED;
         return Status::OK();
     }
 
@@ -1096,15 +1153,88 @@ class RealJetty final : public Jetty {
    private:
     enum class State : uint8_t { CREATED, BOUND, ERROR, RESET };
 
+    static const char* stateName(State state) noexcept {
+        switch (state) {
+            case State::CREATED:
+                return "READY(created)";
+            case State::BOUND:
+                return "READY(bound)";
+            case State::ERROR:
+                return "ERROR";
+            case State::RESET:
+                return "RESET";
+        }
+        return "unknown";
+    }
+
     void cleanup() noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         if (native_ == nullptr) return;
 
+        // The destructor follows the same retirement state machine as the
+        // explicit path: ERROR, then a bounded software-SQ flush, then RESET.
+        // A direct READY -> RESET here was one of the field "no in-flight WR"
+        // shortcuts the provider rejects.
+        if (state_ != State::RESET && !reset_rejected_) {
+            if (state_ != State::ERROR) {
+                urma_jetty_attr_t attributes{};
+                attributes.mask = JETTY_STATE;
+                attributes.state = URMA_JETTY_STATE_ERROR;
+                if (urma_modify_jetty(native_, &attributes) == URMA_SUCCESS) {
+                    state_ = State::ERROR;
+                    flush_fenced_ = false;
+                } else {
+                    // The provider refused the ERROR transition: no RESET and
+                    // no delete may follow on this handle.
+                    reset_rejected_ = true;
+                }
+            }
+            if (state_ == State::ERROR && !flush_fenced_) {
+                std::array<urma_cr_t, 64> polled{};
+                const size_t batch = std::min<size_t>(depth_, polled.size());
+                // Bounded best effort: the destructor cannot wait for a
+                // marker, and a Jetty that never posted returns zero on the
+                // first flush.
+                for (size_t attempt = 0; batch != 0 && attempt < 8; ++attempt) {
+                    const int count = urma_flush_jetty(
+                        native_, static_cast<int>(batch), polled.data());
+                    if (count < 0) break;
+                    if (count == 0) {
+                        flush_fenced_ = true;
+                        break;
+                    }
+                    for (int i = 0; i < count; ++i) {
+                        if (jfc_ != nullptr) {
+                            jfc_->releaseSegment(
+                                polled[static_cast<size_t>(i)].user_ctx);
+                        }
+                    }
+                }
+            }
+            if (state_ == State::ERROR && flush_fenced_) {
+                urma_jetty_attr_t attributes{};
+                attributes.mask = JETTY_STATE;
+                attributes.state = URMA_JETTY_STATE_RESET;
+                if (urma_modify_jetty(native_, &attributes) == URMA_SUCCESS) {
+                    state_ = State::RESET;
+                } else {
+                    reset_rejected_ = true;
+                }
+            }
+        }
+
         if (state_ != State::RESET) {
-            urma_jetty_attr_t attributes{};
-            attributes.mask = JETTY_STATE;
-            attributes.state = URMA_JETTY_STATE_RESET;
-            (void)urma_modify_jetty(native_, &attributes);
+            // The legal sequence could not be completed (provider refusal, or
+            // a RESET already rejected earlier). Do not submit another illegal
+            // transition: keep the handle owned and leak it on purpose so the
+            // owner can reclaim it out of band.
+            LOG_EVERY_N(ERROR, 10)
+                << "RealJetty cleanup could not satisfy the retirement state "
+                   "machine (state="
+                << stateName(state_) << ", reset_rejected=" << reset_rejected_
+                << "); retaining the native handle instead of issuing an "
+                   "illegal RESET/delete";
+            return;
         }
 
         if (remote_ != nullptr) {
@@ -1157,6 +1287,10 @@ class RealJetty final : public Jetty {
     State state_ = State::CREATED;
     bool rm_mode_{false};
     bool flush_fenced_{false};
+    // Sticky: set when cleanup() cannot move the Jetty to ERROR (the provider
+    // refused the only legal path to RESET). The handle then stays owned and
+    // neither the destructor nor reset() ever submits a transition again.
+    bool reset_rejected_{false};
     mutable std::mutex mutex_;
 };
 

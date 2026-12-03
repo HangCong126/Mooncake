@@ -49,6 +49,25 @@ uint64_t steadyNowNs() {
 // contract freezes the probe-area token.
 constexpr uint32_t kProbeAreaToken = 0xACFE;
 
+// Default fence budget for a probe Jetty that is retired without a caller
+// timeout (rollback / shutdown paths). The provider requires the retirement
+// state machine (READY -> ERROR -> flush fence -> RESET) even when the probe
+// Jetty never posted a WR.
+constexpr uint32_t kProbeRetireTimeoutMs = 1000;
+
+// One retirement step: fence (ERROR + flush-done marker + software SQ drain)
+// and only then RESET. A caller that gets a non-OK status must keep the native
+// handle - the provider has not proven the fence, so neither RESET nor delete
+// may follow.
+Status retireProbeJetty(const std::shared_ptr<UrmaAdapter>& adapter,
+                        const JettyPtr& jetty, uint32_t timeout_ms) {
+    if (!adapter || !jetty) return Status::OK();
+    std::vector<Completion> drained;
+    const Status fenced = adapter->quiesceJetty(jetty, timeout_ms, drained);
+    if (!fenced.ok()) return fenced;
+    return adapter->resetJetty(jetty);
+}
+
 }  // namespace
 
 StandaloneProbeResourceProvider::StandaloneProbeResourceProvider(
@@ -491,6 +510,10 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
     const size_t page = pageSize();
     void* memory = nullptr;
     if (::posix_memalign(&memory, page, page) != 0 || memory == nullptr) {
+        // Rollback retirement must pass the same state machine as shutdown:
+        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
+        // is rejected by the provider.
+        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
         (void)adapter_->deleteJetty(jetty);
         if (owns_jfc) (void)adapter_->deleteJfc(jfc);
         return Status::InternalError("Cannot allocate the probe source page");
@@ -510,6 +533,10 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
                                             reinterpret_cast<uint64_t>(memory),
                                             page, segment_options, segment);
     if (!status.ok() || !segment) {
+        // Rollback retirement must pass the same state machine as shutdown:
+        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
+        // is rejected by the provider.
+        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
         (void)adapter_->deleteJetty(jetty);
         if (owns_jfc) (void)adapter_->deleteJfc(jfc);
         std::free(memory);
@@ -524,6 +551,10 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
     void* area_memory = nullptr;
     if (::posix_memalign(&area_memory, page, page) != 0 ||
         area_memory == nullptr) {
+        // Rollback retirement must pass the same state machine as shutdown:
+        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
+        // is rejected by the provider.
+        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
         (void)adapter_->deleteJetty(jetty);
         if (owns_jfc) (void)adapter_->deleteJfc(jfc);
         (void)adapter_->unregisterLocalSegment(segment);
@@ -546,6 +577,10 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
         port.config.context, reinterpret_cast<uint64_t>(area_memory), page,
         area_options, area_segment);
     if (!status.ok() || !area_segment) {
+        // Rollback retirement must pass the same state machine as shutdown:
+        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
+        // is rejected by the provider.
+        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
         (void)adapter_->deleteJetty(jetty);
         if (owns_jfc) (void)adapter_->deleteJfc(jfc);
         (void)adapter_->unregisterLocalSegment(segment);
@@ -598,9 +633,12 @@ Status StandaloneProbeResourceProvider::destroyPortLocked(PortState& port) {
     // Stage 1: fence the Jetty. If it cannot be proven gone, delete is not
     // attempted and the pages are not touched (INV-1).
     if (!port.jetty_destroyed) {
-        // deleteJetty requires a reset Jetty. Probe has no in-flight WRs at
-        // this point: the transport drains the PLM before provider shutdown.
-        const Status reset = adapter_->resetJetty(port.probe_jetty);
+        // deleteJetty requires the retirement state machine. Probe has no
+        // in-flight WRs at this point (the transport drains the PLM before
+        // provider shutdown), but the provider still rejects READY -> RESET:
+        // the ERROR + flush fence runs first.
+        const Status reset = retireProbeJetty(
+            adapter_, port.probe_jetty, kProbeRetireTimeoutMs);
         if (!reset.ok()) return orphanLocked(port, "resetJetty", reset);
         const Status del = adapter_->deleteJetty(port.probe_jetty);
         if (!del.ok()) return orphanLocked(port, "deleteJetty", del);
@@ -616,7 +654,7 @@ Status StandaloneProbeResourceProvider::destroyPortLocked(PortState& port) {
     std::vector<JettyPtr> still_retained;
     for (auto& jetty : port.retained_jetties) {
         if (!jetty) continue;
-        if (adapter_->resetJetty(jetty).ok() &&
+        if (retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs).ok() &&
             adapter_->deleteJetty(jetty).ok()) {
             continue;
         }
@@ -1344,7 +1382,7 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     if (!status.ok()) {
         if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
         if (new_source_memory) std::free(new_source_memory);
-        (void)adapter_->resetJetty(new_jetty);
+        (void)retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs);
         (void)adapter_->deleteJetty(new_jetty);
         return status;
     }
@@ -1375,7 +1413,7 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     if (!status.ok()) {
         if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
         if (new_source_memory) std::free(new_source_memory);
-        (void)adapter_->resetJetty(new_jetty);
+        (void)retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs);
         (void)adapter_->deleteJetty(new_jetty);
         return status;
     }
@@ -1401,11 +1439,12 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     // instead of waiting for the periodic handshake (design §6.6).
     bumpPublicationEpochLocked();
     // The replacement is published, so the old generation is no longer
-    // reachable. Retire it through the provider contract (reset -> delete);
-    // a failure here only affects reclamation and must never roll back the
-    // published generation. Keep the handle for a shutdown retry instead of
-    // dropping an unproven native object.
-    auto reset_status = adapter_->resetJetty(old_jetty);
+    // reachable. Retire it through the provider state machine (fence ->
+    // reset -> delete); a failure here only affects reclamation and must never
+    // roll back the published generation. Keep the handle for a shutdown retry
+    // instead of dropping an unproven native object.
+    auto reset_status =
+        retireProbeJetty(adapter_, old_jetty, kProbeRetireTimeoutMs);
     if (reset_status.ok()) {
         auto delete_status = adapter_->deleteJetty(old_jetty);
         if (delete_status.ok()) {

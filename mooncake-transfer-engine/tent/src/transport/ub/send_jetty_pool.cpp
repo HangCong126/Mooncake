@@ -302,10 +302,12 @@ void SendJettyPool::refreshBackpressureLocked() {
         options_.tombstones != nullptr && options_.tombstones->full();
 }
 
-void SendJettyPool::noteTombstoneLocked(
+bool SendJettyPool::noteTombstoneLocked(
     const std::shared_ptr<PoolMember>& member) {
-    if (!member || options_.tombstones == nullptr) return;
-    if (member->tombstone_recorded) return;
+    // No member or no table: nothing to record, and no entry will ever block a
+    // later release, so report success ("recorded or recordable").
+    if (!member || options_.tombstones == nullptr) return true;
+    if (member->tombstone_recorded) return true;
     JettyTombstone stone;
     stone.context_incarnation = member->pool_key.context_incarnation;
     stone.kind = EntityKind::kJetty;
@@ -316,10 +318,11 @@ void SendJettyPool::noteTombstoneLocked(
     stone.budget_hold = member->budget.quantities.jetties;
     if (options_.tombstones->insert(stone).ok()) {
         member->tombstone_recorded = true;
-    } else {
-        ++tombstone_insert_failures_;
-        refreshBackpressureLocked();
+        return true;
     }
+    ++tombstone_insert_failures_;
+    refreshBackpressureLocked();
+    return false;
 }
 
 bool SendJettyPool::eraseTombstoneForProvenDestruction(PoolMember& member) {
@@ -527,15 +530,25 @@ Status SendJettyPool::retireUnpublished(JettyPtr jetty,
                                         BudgetReservation reservation,
                                         const PoolKey& pool_key) {
     // Destroys a Jetty that never published (failed or stopped creation).
-    // A live handle must pass the RESET-before-delete contract required by
-    // the provider; a partially allocated handle without a native resource
-    // only needs its wrapper released.
+    // A live handle must pass the provider's retirement state machine
+    // (READY -> ERROR -> flush fence -> RESET) before delete; a partially
+    // allocated handle without a native resource only needs its wrapper
+    // released. Even a Jetty that never posted a WR takes the ERROR step: the
+    // driver requires the transition, and skipping it produces the field
+    // READY -> RESET rejection.
     budget_->transition(reservation, BudgetObjectState::kQuarantined);
     Status destroyed = Status::OK();
     if (jetty != nullptr) {
         if (jetty->valid()) {
-            const Status reset = adapter_->resetJetty(jetty);
-            destroyed = reset.ok() ? adapter_->deleteJetty(jetty) : reset;
+            std::vector<Completion> drained;
+            const Status fenced = adapter_->quiesceJetty(
+                jetty, options_.retire_timeout_ms, drained);
+            if (!fenced.ok()) {
+                destroyed = fenced;
+            } else {
+                const Status reset = adapter_->resetJetty(jetty);
+                destroyed = reset.ok() ? adapter_->deleteJetty(jetty) : reset;
+            }
         } else {
             destroyed = adapter_->deleteJetty(jetty);
         }
@@ -784,6 +797,7 @@ Status SendJettyPool::retireFaulted(SliceJettyLease lease,
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (fence_hardware && flushing_ > 0) --flushing_;
+        if (fence_hardware) member->fence_proven = true;
         enqueueRetirementLocked(member);
         to_destroy = std::move(retired_);
         retired_.clear();
@@ -811,14 +825,34 @@ Status SendJettyPool::beginAsyncRetire(const PooledLeaseIdentity& identity,
         }
         if (member->async_retire_started) {
             // Idempotent: a repeated scan or a racing fence proof. Phase one
-            // already ran; the lease settles through phase two.
-            return Status::OK();
+            // already ran; the lease settles through phase two. The answer
+            // still tells the caller whether a fence proof is coming: a
+            // phase-one member whose chain ended without publishing one
+            // (registration failed, chain quarantined it) must not be waited
+            // for, so the caller falls back instead (R2).
+            if (member->state == PoolMemberState::kDraining ||
+                member->state == PoolMemberState::kFlushing) {
+                return Status::OK();
+            }
+            return Status::TooManyRequests(
+                "UB send pool async retire already finished without a "
+                "pending fence" LOC_MARK);
         }
         if (member->state != PoolMemberState::kInUse) {
-            // Already retired or settled through another path (for example
-            // the record completed naturally and returned the lease). The
-            // scan's evidence is stale but the member needs no retirement.
-            return Status::OK();
+            // Retired or settled through another path. kDraining/kFlushing
+            // means a hardware fence for this member is in flight through the
+            // chain it is registered with, so the scan's registration is
+            // satisfied; every other state (quarantined, delete-ready,
+            // deleting, destroyed) has no fence left to publish for this
+            // record, and the caller must fall back rather than wait for a
+            // proof that will never arrive.
+            if (member->state == PoolMemberState::kDraining ||
+                member->state == PoolMemberState::kFlushing) {
+                return Status::OK();
+            }
+            return Status::TooManyRequests(
+                "UB send pool async retire names a member with no pending "
+                "fence" LOC_MARK);
         }
         if (member->error_epoch != identity.lease_epoch ||
             !(member->lease_attempt == identity.attempt)) {
@@ -880,9 +914,17 @@ Status SendJettyPool::beginAsyncRetire(const PooledLeaseIdentity& identity,
                 << "UB pooled member async retire could not register its "
                    "drain; keeping it quarantined: "
                 << begun.ToString();
-            return quarantineDrain(member->lane,
-                                   "async retire drain begin rejected: " +
-                                       begun.ToString());
+            const Status quarantined =
+                quarantineDrain(member->lane,
+                                "async retire drain begin rejected: " +
+                                    begun.ToString());
+            // R2: surface the registration failure. The member is kept and
+            // quarantined either way, but the record that started this retire
+            // is still marked provisionally timed out and no chain proof will
+            // ever settle it; a non-OK return tells the timeout registration
+            // to fall back to the legacy fence job instead of waiting.
+            (void)quarantined;
+            return begun;
         }
     }
     return Status::OK();
@@ -940,6 +982,9 @@ Status SendJettyPool::markDrainDeleteReady(const PoolLaneKey& lane,
         }
         draining_.erase(it);
         ++drain_delete_ready_;
+        // The controller proved marker + empty software SQ + finishDrain for
+        // this generation, so the retirement needs no second blocking fence.
+        member->fence_proven = true;
         // Only the pool moves the member and enqueues it; the native delete
         // still runs on the retire executor (or synchronously on this thread
         // when no executor is running).
@@ -1023,10 +1068,29 @@ DeleteOutcome SendJettyPool::resetAndDeleteMember(PoolMember& member) {
         outcome.kind = DeleteOutcome::Kind::kConsumed;
         return outcome;
     }
-    // The native delete requires a RESET Jetty in the verified UMDK contract.
-    // A reset failure (for example an ERROR Jetty without a trusted barrier)
-    // never authorizes the delete: keep the handle for a retry.
+    // The retirement state machine: READY -> ERROR -> flush fence -> RESET ->
+    // delete. A READY -> RESET is rejected (and logged by the kernel), and an
+    // ERROR Jetty may only be reset after its flush fence. The asynchronous
+    // drain (or a successful legacy quiesce) already proved the fence for this
+    // generation, so the hot path only resets; a member that never got a proof
+    // (idle shutdown retirement, a fault without a drain, a quarantined retry)
+    // runs the fence here.
     if (options_.reset_before_delete && jetty->valid()) {
+        if (!member.fence_proven) {
+            std::vector<Completion> drained;
+            const Status fenced = adapter_->quiesceJetty(
+                jetty, options_.retire_timeout_ms, drained);
+            if (!fenced.ok()) {
+                // No fence, no RESET, no delete: keep the handle for a retry.
+                outcome.status = fenced;
+                outcome.kind = fenced.IsTooManyRequests()
+                                   ? DeleteOutcome::Kind::kRetained
+                                   : DeleteOutcome::Kind::kUnknown;
+                member.jetty = std::move(jetty);
+                return outcome;
+            }
+            member.fence_proven = true;
+        }
         const Status reset = adapter_->resetJetty(jetty);
         if (!reset.ok()) {
             outcome.status = reset;
@@ -1052,9 +1116,31 @@ void SendJettyPool::finishDelete(const std::shared_ptr<PoolMember>& member,
             // No release without evidence: the tombstone entry is erased only
             // now that the provider proved destruction.
             if (!eraseTombstoneForProvenDestruction(*member)) {
+                // R1: the destruction is proven but its tombstone entry cannot
+                // be cleared (full table, or the entry was never recorded).
+                // Dropping the member here would leak its budget reservation
+                // forever, so park it in quarantined_ instead: drainQuarantined
+                // retries the erase-then-release through the same classified
+                // path (the native handle is already gone, so the retry is a
+                // pure bookkeeping pass).
                 LOG_EVERY_N(WARNING, 100)
                     << "UB pooled member was deleted but its tombstone could "
-                       "not be cleared; keeping its budget charged";
+                       "not be cleared; keeping the member for a retry: "
+                       "device_key="
+                    << device_key_ << " pool_gen="
+                    << member->pool_key.context_incarnation << " lane_gen="
+                    << member->lane.lane_generation;
+                (void)budget_->transition(member->budget,
+                                          BudgetObjectState::kQuarantined);
+                std::lock_guard<std::mutex> lock(mutex_);
+                member->state.store(PoolMemberState::kQuarantined,
+                                    std::memory_order_release);
+                member->retire_reason =
+                    "consumed delete with unerasable tombstone";
+                delete_retry_at_ns_.erase(member->lane.lane_generation);
+                retained_.erase(member->lane.lane_generation);
+                quarantined_.push_back(member);
+                refreshBackpressureLocked();
                 return;
             }
             {
@@ -1275,36 +1361,49 @@ Status SendJettyPool::drainIdle() {
             }
             entry.second.idle.clear();
         }
-        // RC-03 guard: with every consumer stopped and both executors
-        // joined, nothing may still be leased or mid-creation. A non-zero
-        // count means the shutdown ordering contract was violated; surface
-        // it instead of silently closing the parent JFC under live members.
-        // S1-1: a phase-one async retire that has not settled yet is the
-        // same "lease still outstanding" fact; the drain controller (or its
-        // synchronous shutdown fallback below) owns that member, but the
-        // record that holds the lease must have settled by now, so a
-        // non-zero difference is surfaced the same way.
-        size_t in_use = 0;
-        size_t creating = 0;
-        for (const auto& entry : buckets_) {
-            in_use += entry.second.in_use;
-            creating += entry.second.creating;
-        }
-        const uint64_t async_outstanding =
-            async_retire_begun_.load(std::memory_order_relaxed) -
-            async_retire_settled_.load(std::memory_order_relaxed);
-        if (in_use != 0 || creating != 0 || async_outstanding != 0) {
-            LOG(ERROR) << "UB send pool drainIdle found " << in_use
-                       << " in-use and " << creating
-                       << " creating members after the shutdown barrier"
-                       << " (async-retired leases outstanding: "
-                       << async_outstanding << "); stop every posting/polling "
-                          "consumer before the context shutdown"
-                       << LOC_MARK;
-        }
     }
     destroyRetired(std::move(to_destroy));
-    return Status::OK();
+
+    // Post-condition (design §11, RC-03): the shutdown barrier only counts as a
+    // success when nothing is left whose destruction is unproven: a quarantined
+    // or still-draining member owns its native handle and budget hold, and a
+    // live lease or mid-creation means a consumer outlived the barrier. A
+    // kRetained delete is excluded on purpose - the pool keeps that member with
+    // a scheduled retry, and a transient provider "busy" must not turn an
+    // otherwise clean shutdown into a failure. The verdict is taken after
+    // destroyRetired() so a delete that fails just now is classified first.
+    const size_t unproven = unprovenCount();
+    if (unproven == 0) return Status::OK();
+    // Fail closed: every handle, tombstone and budget charge stays owned so the
+    // caller keeps the ownership graph and retries instead of closing the
+    // parent JFC under live members.
+    std::string message =
+        "UB send pool drainIdle found " + std::to_string(unproven) +
+        " unproven member(s)/lease(s) at the shutdown barrier; handles and "
+        "budget stay charged until destruction is proven" LOC_MARK;
+    LOG(ERROR) << message;
+    return Status::InternalError(std::move(message));
+}
+
+size_t SendJettyPool::unprovenCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return unprovenLocked().total();
+}
+
+SendJettyPool::UnprovenCounts SendJettyPool::unprovenLocked() const {
+    UnprovenCounts counts;
+    counts.draining = draining_.size();
+    counts.quarantined = quarantined_.size();
+    counts.retained = retained_.size();
+    for (const auto& entry : buckets_) {
+        counts.in_use += entry.second.in_use;
+        counts.creating += entry.second.creating;
+    }
+    const uint64_t begun = async_retire_begun_.load(std::memory_order_relaxed);
+    const uint64_t settled =
+        async_retire_settled_.load(std::memory_order_relaxed);
+    if (begun > settled) counts.async_outstanding = begun - settled;
+    return counts;
 }
 
 Status SendJettyPool::drainQuarantined() {

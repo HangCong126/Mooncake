@@ -77,6 +77,28 @@ constexpr size_t kMaxPendingColdPaths = 256;
 // vice versa), and a failed handshake is not retried before the cooldown.
 constexpr size_t kColdResolveQueueCapacity = 64;
 constexpr uint64_t kColdResolveRetryCooldownNs = 50'000'000ULL;
+// Receive-target retirement fence budget. A receive Jetty never posts a WR,
+// but the provider still requires READY -> ERROR -> flush fence -> RESET; the
+// flush-done marker for an empty SQ arrives immediately, so this bound only
+// covers a provider that stops answering.
+constexpr uint32_t kReceiveTargetRetireTimeoutMs = 1000;
+
+// Receive-target retirement: ERROR + flush fence, then RESET, then delete.
+// The provider rejects READY -> RESET even for a Jetty that never posted a WR,
+// so rollback of a partially created target takes the same path as shutdown.
+Status retireReceiveTarget(const std::shared_ptr<ub::UrmaAdapter>& adapter,
+                           ub::JettyPtr& target) {
+    if (!adapter || !target) return Status::OK();
+    if (target->valid()) {
+        std::vector<ub::Completion> drained;
+        const Status fenced = adapter->quiesceJetty(
+            target, kReceiveTargetRetireTimeoutMs, drained);
+        if (!fenced.ok()) return fenced;
+        const Status reset = adapter->resetJetty(target);
+        if (!reset.ok()) return reset;
+    }
+    return adapter->deleteJetty(target);
+}
 
 bool filterAllows(const std::vector<std::string>& filter,
                   const ub::DeviceInfo& device) {
@@ -123,14 +145,14 @@ class ContextLocalPortTargetFactory final
             // The factory contract: a failed create fully cleans up any
             // partially allocated handle before returning.
             if (out) {
-                (void)adapter_->deleteJetty(out);
+                (void)retireReceiveTarget(adapter_, out);
                 out.reset();
             }
             return status;
         }
         if (!out || !out->valid() || out->id() == 0) {
             if (out) {
-                (void)adapter_->deleteJetty(out);
+                (void)retireReceiveTarget(adapter_, out);
                 out.reset();
             }
             return Status::InternalError(
@@ -154,9 +176,7 @@ class ContextLocalPortTargetFactory final
         // allocated one), so destroy through a local copy of the registry's
         // handle.
         ub::JettyPtr owned = target;
-        auto status = adapter_->resetJetty(owned);
-        if (!status.ok()) return status;
-        status = adapter_->deleteJetty(owned);
+        const Status status = retireReceiveTarget(adapter_, owned);
         destruction_proven = status.ok();
         return status;
     }
@@ -1618,6 +1638,16 @@ struct UbTransport::Impl {
             pool->beginStop();
             (void)pool->drainIdle();
             (void)pool->drainQuarantined();
+            // The authoritative "was the pool cleanly torn down" verdict is
+            // taken by context->shutdown() below, which propagates a non-OK
+            // drainIdle() into its first_error. Log it here as well so a retry
+            // of the uninstall is diagnosable without reordering teardown.
+            const size_t unproven = pool->unprovenCount();
+            if (unproven != 0) {
+                LOG(ERROR) << "UB transport teardown found " << unproven
+                           << " unproven pooled send member(s)/lease(s)"
+                           << LOC_MARK;
+            }
         }
         // The trace reporter owns a formatting thread: stop it last, after the
         // workers that push completed tasks into it (yuanhao-1113).

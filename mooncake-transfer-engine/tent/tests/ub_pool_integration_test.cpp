@@ -591,24 +591,32 @@ TEST(UbPoolIntegrationTest, ShutdownSettlesAnInflightLeaseWithoutLeaking) {
     (void)path.adapter()->shutdown();
 }
 
-// S1-3: the drain controller's hardware fence proof settles the matching
+// S1-3/R4: the drain controller's hardware fence proof settles the matching
 // pooled record through the completion gate (production wiring:
 // ub_transport.cpp passes UbWorkers::onPooledFenceProven as
-// DrainCallbacks::onHardwareFenceProven). Direct invocation here. The proof
-// settles TIMEOUT without any WR completion, releases the credit and the
-// lease exactly once, and a repeated proof for the settled lane is a no-op
-// (no double settle, no double release).
-TEST(UbPoolIntegrationTest, FenceProofSettlesTheMatchingRecord) {
-    PooledDataPath path(/*slice_timeout_ms=*/5000);
+// DrainCallbacks::onHardwareFenceProven). Direct invocation here, but the
+// record is claimed by the *real* timeout scan first (the manual control
+// executor keeps the legacy fence job queued, so the proof - not the fence -
+// is what settles). The proof releases the credit and the lease exactly
+// once, and a repeated proof for the settled lane is a no-op (no double
+// settle, no double release).
+TEST(UbPoolIntegrationTest, FenceProofSettlesTheScanMarkedRecord) {
+    auto executor = std::make_shared<ManualControlExecutor>();
+    PooledDataPath path(/*slice_timeout_ms=*/20, /*desired_serving=*/2,
+                        /*credit_capacity=*/8, /*rm_mode=*/false, /*task_k=*/2,
+                        /*queue_budget=*/65536, /*jfc_count=*/1,
+                        /*jetty_per_endpoint=*/1, executor);
     ASSERT_TRUE(path.start());
     path.adapter()->holdNextCompletion();
 
     auto task = path.makeTask(/*slice_count=*/1);
     ASSERT_TRUE(path.workers().submit(task).ok());
-    // Wait for the published record, not just the lease: in_use_members is
-    // set inside tryLease before the record is registered.
     ASSERT_TRUE(PooledDataPath::waitFor(
         [&] { return task->inflightAttempts() == 1; }));
+    // The real scan claimed the provisional TIMEOUT and queued the legacy
+    // fence job; the job never runs, so the proof below is the settlement.
+    ASSERT_TRUE(executor->waitPending(1));
+    EXPECT_EQ(task->transferStatus().s, PENDING);
     // The first leased member of a fresh pool is lane generation 1 with
     // lease epoch 0, so the published retirement epoch is 1.
     const LaneRefKey lane{path.contextIncarnation(), 1};
@@ -644,11 +652,51 @@ TEST(UbPoolIntegrationTest, FenceProofSettlesTheMatchingRecord) {
     path.workers().onPooledFenceProven(lane2, /*retirement_epoch=*/7);
     EXPECT_EQ(second->transferStatus().s, PENDING);
     EXPECT_EQ(path.pool().stats().in_use_members, 1U);
-    // The correct epoch settles it.
+    // Wait until the real scan marked the second record as well (its fence job
+    // queues behind the first one), then the correct epoch settles it.
+    ASSERT_TRUE(executor->waitPending(2));
     path.workers().onPooledFenceProven(lane2, /*retirement_epoch=*/1);
     EXPECT_TRUE(PooledDataPath::waitFor(
         [&] { return second->transferStatus().s != PENDING; }));
+    EXPECT_EQ(second->transferStatus().s, TIMEOUT);
 
+    // The queued legacy fence jobs see settled records only; running them
+    // must not double-settle or double-release anything.
+    EXPECT_GT(executor->runAll(), 0U);
+    EXPECT_EQ(path.pool().stats().double_returns, 0U);
+    EXPECT_EQ(path.credits().outstanding(0), 0U);
+    EXPECT_TRUE(path.workers().stop().ok());
+    (void)path.adapter()->shutdown();
+}
+
+// R4: the fence proof is fence evidence, never timeout evidence by itself. A
+// record the timeout scan has not claimed yet must stay in flight when a
+// proof arrives: marking it TIMEOUT would swallow the fault side effects of
+// the natural completion that may still arrive (IN-11).
+TEST(UbPoolIntegrationTest, FenceProofDoesNotSettleAnUnmarkedRecord) {
+    PooledDataPath path(/*slice_timeout_ms=*/5000);
+    ASSERT_TRUE(path.start());
+    path.adapter()->holdNextCompletion();
+
+    auto task = path.makeTask(/*slice_count=*/1);
+    ASSERT_TRUE(path.workers().submit(task).ok());
+    ASSERT_TRUE(PooledDataPath::waitFor(
+        [&] { return task->inflightAttempts() == 1; }));
+
+    const LaneRefKey lane{path.contextIncarnation(), 1};
+    path.workers().onPooledFenceProven(lane, /*retirement_epoch=*/1);
+    // Not scan-claimed (the 5s deadline is far away) and no natural CQE was
+    // delivered: the proof alone settles nothing.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(task->transferStatus().s, PENDING);
+    EXPECT_EQ(path.pool().stats().in_use_members, 1U);
+    EXPECT_EQ(task->inflightAttempts(), 1U);
+    // The lease is untouched: a natural completion still settles normally.
+    ASSERT_EQ(path.adapter()->completePending(), 1U);
+    EXPECT_TRUE(PooledDataPath::waitFor(
+        [&] { return task->transferStatus().s == COMPLETED; }));
+    EXPECT_EQ(path.pool().stats().total_returns, 1U);
+    EXPECT_EQ(path.pool().stats().leaked_leases, 0U);
     EXPECT_TRUE(path.workers().stop().ok());
     (void)path.adapter()->shutdown();
 }
@@ -1216,7 +1264,11 @@ TEST(UbPoolIntegrationTest, DrainQuarantinesFailedDeletesAndReleasesBudget) {
 
     // Two consecutive failures: drainIdle() and the retry right after it.
     path.adapter()->failJettyDeletes(2);
-    ASSERT_TRUE(path.workers().stop().ok());
+    // S1-R3: the shutdown barrier must *report* a member whose destruction is
+    // still unproven instead of claiming a clean teardown. Everything it needs
+    // for the retry below (handle, tombstone, budget charge) is kept.
+    EXPECT_FALSE(path.workers().stop().ok());
+    EXPECT_EQ(path.pool().unprovenCount(), 1U);
     const auto quarantined = path.budget().snapshot(kDeviceKey);
     EXPECT_EQ(quarantined.total_jetties, 1U);
     EXPECT_EQ(quarantined.quarantined_jetties, 1U);
@@ -1225,6 +1277,7 @@ TEST(UbPoolIntegrationTest, DrainQuarantinesFailedDeletesAndReleasesBudget) {
     // The third attempt is not injected: the member is deleted and the budget
     // is released only now.
     ASSERT_TRUE(path.pool().drainQuarantined().ok());
+    EXPECT_EQ(path.pool().unprovenCount(), 0U);
     EXPECT_EQ(path.budget().snapshot(kDeviceKey).total_jetties, 0U);
     EXPECT_EQ(path.pool().stats().quarantined_members, 0U);
     (void)path.adapter()->shutdown();

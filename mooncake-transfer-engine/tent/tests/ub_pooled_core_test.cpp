@@ -68,10 +68,26 @@ class PooledFakeJetty final : public Jetty {
     uint32_t id() const noexcept override { return id_; }
     uint32_t uasid() const noexcept override { return 0; }
     void close() { valid_ = false; }
+    // Driver retirement-state model: the provider rejects READY -> RESET, so a
+    // Jetty is only resettable after it entered ERROR and its flush fence was
+    // proven. Tests that opt in enforce this and fail on any caller that skips
+    // the transition.
+    void markErrorStarted() { error_started_ = true; }
+    void markFlushFenced() { flush_fenced_ = true; }
+    bool errorStarted() const { return error_started_; }
+    bool flushFenced() const { return flush_fenced_; }
+    void markReset() {
+        reset_ = true;
+        flush_fenced_ = false;
+    }
+    bool reset() const { return reset_; }
 
    private:
     uint32_t id_;
     bool valid_{true};
+    bool error_started_{false};
+    bool flush_fenced_{false};
+    bool reset_{false};
 };
 
 // Minimal fake provider for the pooled core. createJetty/deleteJetty carry
@@ -185,9 +201,26 @@ class PooledFakeAdapter final : public UrmaAdapter {
         return Status::OK();
     }
     Status unbindJetty(const JettyPtr&) override { return Status::OK(); }
-    Status resetJetty(const JettyPtr&) override { return Status::OK(); }
-    Status quiesceJetty(const JettyPtr&, uint32_t,
+    Status resetJetty(const JettyPtr& jetty) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (enforce_retire_state_machine_) {
+            auto fake = std::dynamic_pointer_cast<PooledFakeJetty>(jetty);
+            if (!fake || !fake->errorStarted() || !fake->flushFenced()) {
+                ++illegal_reset_attempts_;
+                return Status::InvalidArgument(
+                    "injected provider rejection: READY -> RESET");
+            }
+            fake->markReset();
+        }
+        return Status::OK();
+    }
+    Status quiesceJetty(const JettyPtr& jetty, uint32_t,
                         std::vector<Completion>& completions) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto fake = std::dynamic_pointer_cast<PooledFakeJetty>(jetty)) {
+            fake->markErrorStarted();
+            fake->markFlushFenced();
+        }
         completions.clear();
         return Status::OK();
     }
@@ -238,6 +271,16 @@ class PooledFakeAdapter final : public UrmaAdapter {
         std::lock_guard<std::mutex> lock(mutex_);
         return deleted_;
     }
+    // Models the field provider's retirement state machine: a RESET is only
+    // accepted after the Jetty entered ERROR and its flush fence was proven.
+    void enforceRetireStateMachine(bool enabled) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        enforce_retire_state_machine_ = enabled;
+    }
+    int illegalResetAttempts() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return illegal_reset_attempts_;
+    }
 
    private:
     mutable std::mutex mutex_;
@@ -247,6 +290,8 @@ class PooledFakeAdapter final : public UrmaAdapter {
     int created_ = 0;
     int deleted_ = 0;
     bool invalid_next_create_ = false;
+    bool enforce_retire_state_machine_ = false;
+    int illegal_reset_attempts_ = 0;
     InvalidJettyMode invalid_create_mode_ = InvalidJettyMode::kNotValid;
     std::function<void()> create_jetty_hook_;
 };
@@ -978,12 +1023,100 @@ TEST(UbSendJettyPoolTest, DrainIdleDeletesOnlyIdleMembers) {
         harness.pool->returnOnce(std::move(leases[0].lease), true).ok());
     ASSERT_TRUE(
         harness.pool->returnOnce(std::move(leases[1].lease), true).ok());
-    // One member remains leased.
-    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    // One member remains leased. S1-R3: a lease that outlived the shutdown
+    // barrier is exactly the RC-03 violation, so drainIdle() must report it
+    // rather than claim a clean teardown - while still deleting every member
+    // it does own and leaving the leased one untouched.
+    EXPECT_FALSE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.pool->unprovenCount(), 1U);
     EXPECT_EQ(harness.adapter->deleted(), 2);
     EXPECT_EQ(harness.pool->servingCount(key), 1u);
     ASSERT_TRUE(
         harness.pool->returnOnce(std::move(leases[2].lease), true).ok());
+}
+
+// S1-R3: the drainIdle() verdict must track the ownership that is actually
+// unproven, not a one-shot flag. A live lease keeps the barrier non-OK with its
+// budget charged; settling it clears both, and the next barrier is clean.
+TEST(UbSendJettyPoolTest, DrainIdleVerdictTracksUnprovenOwnership) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(2, 1, 8, 0, 1, 16).ok());
+    const auto key = makePoolKey();
+    LeaseWithCredit first;
+    LeaseWithCredit second;
+    ASSERT_TRUE(harness.pool->tryLease(key, makeAttemptKey(1, 1, 1), first).ok());
+    ASSERT_TRUE(
+        harness.pool->tryLease(key, makeAttemptKey(1, 2, 1), second).ok());
+    // One member returns to idle: the barrier owns it and proves it.
+    ASSERT_TRUE(harness.pool->returnOnce(std::move(first.lease), true).ok());
+    harness.credits->release(first.jfc_index, first.jfc_credit_token);
+
+    EXPECT_FALSE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.pool->unprovenCount(), 1U);
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    // The leased member keeps its handle and its budget charge.
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 1u);
+
+    // The pool is stopping now, so settling the lease retires the member
+    // synchronously; that removes the last unproven owner.
+    ASSERT_TRUE(harness.pool->returnOnce(std::move(second.lease), true).ok());
+    harness.credits->release(second.jfc_index, second.jfc_credit_token);
+    EXPECT_EQ(harness.pool->unprovenCount(), 0u);
+    EXPECT_EQ(harness.adapter->deleted(), 2);
+    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0u);
+}
+
+// The provider rejects READY -> RESET and logs a kernel error for every
+// attempt. With the fake provider modelling that rule, a normal retirement of
+// idle members (which never entered ERROR on their own) must still pass
+// ERROR -> flush fence -> RESET: zero illegal RESET attempts, every member
+// deleted and its budget released.
+TEST(UbSendJettyPoolTest, IdleRetirementFencesBeforeReset) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(2, 2, 8, 0, 1, 16).ok());
+    harness.adapter->enforceRetireStateMachine(true);
+    const auto key = makePoolKey();
+
+    std::vector<LeaseWithCredit> leases;
+    for (uint64_t generation = 1; generation <= 2; ++generation) {
+        LeaseWithCredit grant;
+        ASSERT_TRUE(harness.pool
+                        ->tryLease(key,
+                                   makeAttemptKey(1, generation, generation),
+                                   grant)
+                        .ok());
+        leases.push_back(std::move(grant));
+    }
+    for (auto& grant : leases) {
+        ASSERT_TRUE(harness.pool->returnOnce(std::move(grant.lease), true).ok());
+        harness.credits->release(grant.jfc_index, grant.jfc_credit_token);
+    }
+    EXPECT_EQ(harness.pool->stats().idle_members, 2u);
+
+    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.adapter->illegalResetAttempts(), 0);
+    EXPECT_EQ(harness.adapter->deleted(), 2);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0u);
+}
+
+// The same rule applies to a provider contract violation: an OK create with an
+// unusable (zero-id) Jetty. The rollback must not shortcut to RESET just
+// because the member never posted a WR.
+TEST(UbSendJettyPoolTest, UnpublishedCreationRetirementFencesBeforeReset) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    harness.adapter->enforceRetireStateMachine(true);
+    harness.adapter->setNextCreateJettyInvalid(
+        PooledFakeAdapter::InvalidJettyMode::kZeroId);
+    const auto key = makePoolKey();
+
+    LeaseWithCredit grant;
+    EXPECT_FALSE(
+        harness.pool->tryLease(key, makeAttemptKey(1, 1, 1), grant).ok());
+    EXPECT_EQ(harness.adapter->illegalResetAttempts(), 0);
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0u);
 }
 
 TEST(UbSendJettyPoolTest, InvalidArgumentsRejected) {
@@ -1514,6 +1647,76 @@ TEST(UbSendJettyPoolConcurrencyTest, HammerWithStopDrainsSafely) {
     EXPECT_EQ(harness.adapter->deleted(), harness.adapter->created());
     const auto snapshot = harness.budget->snapshot("dev0");
     EXPECT_EQ(snapshot.total_jetties, 0u);
+}
+
+// S1-R3: the shutdown barrier may be reached while other threads are still
+// settling leases. drainIdle() runs concurrently with returnOnce()/
+// retireFaulted(); the barrier is allowed to report an unproven owner (it can
+// legitimately observe a lease or a delete that has not settled yet), but it
+// must never double-settle a lease, lose a handle, or leak budget. Once the
+// settlements finish, the pool must still converge to a clean teardown.
+TEST(UbSendJettyPoolConcurrencyTest, DrainIdleRacingSettlementIsSafe) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(4, 2, 8, 0, 2, 1024).ok());
+    const auto key = makePoolKey();
+
+    std::vector<LeaseWithCredit> grants;
+    grants.reserve(4);
+    for (uint64_t generation = 1; generation <= 4; ++generation) {
+        LeaseWithCredit grant;
+        ASSERT_TRUE(harness.pool
+                        ->tryLease(key,
+                                   makeAttemptKey(1, generation, generation),
+                                   grant)
+                        .ok());
+        grants.push_back(std::move(grant));
+    }
+
+    std::atomic<bool> keep_draining{true};
+    std::thread drainer([&] {
+        while (keep_draining.load(std::memory_order_acquire)) {
+            // The verdict is deliberately ignored: this test is about the
+            // interleaving, not about what a single barrier observed.
+            (void)harness.pool->drainIdle();
+            std::this_thread::yield();
+        }
+    });
+
+    // Half the leases return normally, half retire as faulted; every credit is
+    // released exactly once. EXPECT (not ASSERT) so a failure cannot unwind
+    // past the join and terminate on a joinable thread.
+    for (size_t index = 0; index < grants.size(); ++index) {
+        if (index % 2 == 0) {
+            EXPECT_TRUE(
+                harness.pool->returnOnce(std::move(grants[index].lease), true)
+                    .ok());
+        } else {
+            EXPECT_TRUE(harness.pool
+                            ->retireFaulted(std::move(grants[index].lease),
+                                            "concurrent fault")
+                            .ok());
+        }
+        harness.credits->release(grants[index].jfc_index,
+                                 grants[index].jfc_credit_token);
+    }
+    keep_draining.store(false, std::memory_order_release);
+    drainer.join();
+
+    const auto stats = harness.pool->stats();
+    EXPECT_EQ(stats.leaked_leases, 0u);
+    EXPECT_EQ(stats.double_returns, 0u);
+    EXPECT_EQ(stats.in_use_members, 0u);
+    EXPECT_EQ(stats.draining_members, 0u);
+    EXPECT_EQ(stats.quarantined_members, 0u);
+    EXPECT_EQ(stats.total_returns, stats.total_leases);
+    // A member returned after the drainer's last pass is still idle and owned,
+    // which is not "unproven" - the final barrier below destroys it. Only then
+    // is the teardown clean (plan §3 acceptance).
+    EXPECT_EQ(harness.pool->unprovenCount(), 0u);
+    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.pool->stats().idle_members, 0u);
+    EXPECT_EQ(harness.adapter->deleted(), harness.adapter->created());
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0u);
 }
 
 // ---------------------------------------------------------------------------

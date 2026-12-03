@@ -6,6 +6,27 @@
 #include <utility>
 
 namespace mooncake::tent::ub {
+namespace {
+
+// The provider rejects READY -> RESET. A never-published member must still
+// pass ERROR + flush fence before RESET/delete, so rollback retirement reuses
+// the same sequence the pooled path uses.
+constexpr uint32_t kPoolRetireTimeoutMs = 1000;
+
+Status retireCreatedJetty(const std::shared_ptr<UrmaAdapter>& adapter,
+                          JettyPtr& jetty) {
+    if (!adapter || !jetty) return Status::OK();
+    if (!jetty->valid()) return adapter->deleteJetty(jetty);
+    std::vector<Completion> drained;
+    const Status fenced =
+        adapter->quiesceJetty(jetty, kPoolRetireTimeoutMs, drained);
+    if (!fenced.ok()) return fenced;
+    const Status reset = adapter->resetJetty(jetty);
+    if (!reset.ok()) return reset;
+    return adapter->deleteJetty(jetty);
+}
+
+}  // namespace
 
 UbSendJettyPool::UbSendJettyPool(std::shared_ptr<UrmaAdapter> adapter,
                                  const ContextPtr& context_handle,
@@ -59,9 +80,9 @@ Status UbSendJettyPool::acquire(size_t count, std::vector<JettyPtr>& jetties,
             if (jetty) {
                 // Provider contract: a failed createJetty may still return a
                 // partially allocated handle. It was never posted, so a single
-                // best-effort delete is the natural cleanup; it must never be
-                // published or kept pending as a reusable member.
-                (void)adapter_->deleteJetty(jetty);
+                // best-effort retirement is the natural cleanup; it must never
+                // be published or kept pending as a reusable member.
+                (void)retireCreatedJetty(adapter_, jetty);
             }
             if (first_error.ok()) first_error = std::move(status);
             break;
@@ -87,7 +108,7 @@ Status UbSendJettyPool::acquire(size_t count, std::vector<JettyPtr>& jetties,
         std::vector<std::pair<JettyPtr, size_t>> pending;
         for (auto& entry : created) {
             if (!entry.first) continue;
-            auto status = adapter_->deleteJetty(entry.first);
+            auto status = retireCreatedJetty(adapter_, entry.first);
             if (!status.ok()) {
                 if (first_error.ok()) first_error = std::move(status);
                 pending.push_back(std::move(entry));

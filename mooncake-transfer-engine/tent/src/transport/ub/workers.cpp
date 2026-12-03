@@ -503,14 +503,32 @@ Status UbWorkers::stop() {
     // member's JFC may still have marker/flush completions to consume
     // (design §11.2, RK6). Quarantined members are retried last; a delete that
     // still fails stays quarantined and keeps its budget.
+    Status pool_error = Status::OK();
     for (const auto& context : contexts_) {
         if (!context) continue;
         auto pool = context->pooledSendPool();
         if (!pool) continue;
         (void)pool->drainIdle();
         (void)pool->drainQuarantined();
+        // S1-R3: drainIdle() reports what it could not prove and
+        // drainQuarantined() just retried those deletes, so the verdict is the
+        // ownership that actually remains. A non-zero count means a native
+        // handle, its budget hold or a live lease survived the shutdown
+        // barrier; the caller must keep the ownership graph and retry instead
+        // of closing the parent JFC under live members.
+        const size_t unproven = pool->unprovenCount();
+        if (unproven == 0) continue;
+        LOG(ERROR) << "UB worker shutdown left " << unproven
+                   << " unproven pooled send member(s)/lease(s); keeping the "
+                      "ownership graph alive for a retry"
+                   << LOC_MARK;
+        if (pool_error.ok()) {
+            pool_error = Status::InternalError(
+                "UB worker shutdown could not prove every pooled send member "
+                "destroyed" LOC_MARK);
+        }
     }
-    return Status::OK();
+    return pool_error;
 }
 
 Status UbWorkers::submit(const UbTask::Ptr& task, uint64_t device_mask) {
@@ -2472,21 +2490,19 @@ bool UbWorkers::poolCandidateUsable(
 }
 
 PoolKey UbWorkers::poolKeyFor(const std::shared_ptr<UbEndpoint>& endpoint) {
-    PoolKey key;
-    if (!endpoint) return key;
+    if (!endpoint) return PoolKey{};
+    uint64_t context_incarnation = 0;
     if (const auto& context = endpoint->context()) {
-        key.context_incarnation = context->incarnation();
+        context_incarnation = context->incarnation();
     }
     const auto& options = endpoint->jettyOptions();
-    key.trans_mode = options.transport_mode == JettyTransportMode::kRm
-                         ? kUrmaTransportModeRm
-                         : kUrmaTransportModeRc;
-    key.priority = options.priority;
-    // This baseline has no CTP bind mask (it derives the transport mode from
-    // JettyOptions instead), so the field stays zero and the PoolKey keeps its
-    // shape for a later LocalSendProfile.
-    key.bind_tp_type_mask = 0;
-    return key;
+    // S2-1: the single shared constructor keeps the install-time pre-fill key
+    // and the business/Poller lease key identical by construction.
+    return makePoolKey(context_incarnation,
+                       options.transport_mode == JettyTransportMode::kRm
+                           ? kUrmaTransportModeRm
+                           : kUrmaTransportModeRc,
+                       options.priority);
 }
 
 UbWorkers::ClaimDecision UbWorkers::claimPost(
@@ -3912,11 +3928,17 @@ void UbWorkers::registerPooledTimeoutRetire(
         pooled_async_retire_submitted_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    // Stale identity (member re-leased / epoch moved): the record is settling
-    // or settled through its natural path, so the timeout mark stays as-is;
-    // this is not fence evidence and no revoke is needed. Counted for
-    // observability only.
     pooled_async_retire_rejected_.fetch_add(1, std::memory_order_relaxed);
+    // R2/R5: no chain fence proof will arrive for this record - the pool kept
+    // the member (quarantined with its handle, tombstone and budget) but the
+    // registration failed, or the identity is stale (member re-leased / epoch
+    // moved), or the member's chain already ended without a pending fence.
+    // Leaving the record with the provisional timeout mark would strand it
+    // until shutdown, so fall back to the legacy fence job: it quiesces the
+    // leased member's own Jetty on the control executor and settles the record
+    // through the same gate path as before S1. A submit failure inside that
+    // job revokes the provisional mark itself, so a later scan retries.
+    enqueueTimeoutFence(record);
 }
 
 void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
@@ -3925,8 +3947,12 @@ void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
     // (marker + empty software SQ + successful finishDrain). Settle the
     // matching record through the same gate path a proven timeout fence
     // used; the fence evidence then settles TIMEOUT and finalizes once
-    // (§6.7). Idempotent: a record that already settled through a natural
-    // CQE is not registered any more and this call is a no-op.
+    // (§6.7). Only a record the timeout scan already marked is settled: the
+    // proof alone is fence evidence, never timeout evidence (R4/IN-11), so
+    // a record that is still unmarked (its drain was started by the fault
+    // path) keeps waiting for its natural error completion. Idempotent: a
+    // record that already settled through a natural CQE is not registered
+    // any more and this call is a no-op.
     std::shared_ptr<BusinessRecord> record;
     {
         std::lock_guard<std::mutex> lock(records_mutex_);
@@ -3958,12 +3984,19 @@ void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
             1, std::memory_order_relaxed);
         return;
     }
+    if (!record->core.timed_out.load(std::memory_order_acquire)) {
+        // R4: the timeout scan never claimed this record, so the proof belongs
+        // to a retirement the fault path started (retireFaulted after a real
+        // error completion). The record settles through its natural error
+        // completion; claiming the provisional TIMEOUT here would decide the
+        // record as timed out and swallow the real fault's side effects
+        // (IN-11). The proof is fence evidence, never timeout evidence by
+        // itself.
+        return;
+    }
     // Production always arrives here already marked: the timeout scan
     // claimed the provisional TIMEOUT before beginAsyncRetire() registered
-    // the drain. Claiming it here too makes the proof self-contained (the
-    // fence evidence settles TIMEOUT by itself) and stays idempotent when
-    // the scan already claimed it.
-    (void)gate::onTimeout(record->core);
+    // the drain (the scan is the only timed_out writer on this path).
     // The erase and the "is this record still mine?" check happen in one
     // critical section: if a drained completion already claimed and disposed
     // of the record, this proof must not release the owners again (IN-4).

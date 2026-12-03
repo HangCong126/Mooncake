@@ -311,9 +311,12 @@ class UbWorkers final : public gate::Sink {
     // settled it, false when the token was already claimed and disposed.
     bool settleDrainedWr(const Completion& completion, uint64_t jfc_index);
     // S1-3: the drain controller published the hardware fence proof for one
-    // pooled lane. Validates identity/epoch, settles the matching record
-    // through the completion gate and drops its lane reference. Idempotent.
-    // Runs on the drain control executor with no controller lock held.
+    // pooled lane. Validates identity/epoch and settles the matching record
+    // through the completion gate only when the timeout scan already marked
+    // it provisionally timed out (the proof is fence evidence, never timeout
+    // evidence by itself); an unmarked record keeps waiting for its natural
+    // error completion. Idempotent. Runs on the drain control executor with
+    // no controller lock held.
     void onPooledFenceProven(const LaneRefKey& lane,
                               uint64_t retirement_epoch);
     // True once no registered record still holds the lane's lease, i.e. the

@@ -874,6 +874,16 @@ class UrmaAdapter {
 // report Status::NotImplemented with an explicit unavailable message.
 std::shared_ptr<UrmaAdapter> createDefaultUrmaAdapter();
 
+// Observability for the unified retirement state machine. A real Jetty only
+// accepts RESET after beginError() moved it to ERROR and its flush fence was
+// proven; the field driver rejects (and logs) READY -> RESET. Every request
+// that would have issued such a transition is refused in userspace and counted
+// here. The value must stay zero in production: a non-zero count proves a
+// caller skipped the ERROR/flush step, and the benchmark fault-recovery check
+// asserts it (kernel READY -> RESET errors are zero iff this is zero).
+uint64_t jettyResetStateViolations();
+void resetJettyResetStateViolations();
+
 }  // namespace ub
 }  // namespace tent
 }  // namespace mooncake

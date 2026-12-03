@@ -66,6 +66,17 @@ JettyOptions rmJettyOptions() {
     return options;
 }
 
+// Test-side retirement helper: the provider rejects READY -> RESET, so the
+// ERROR + flush fence must run before the reset even for a Jetty that never
+// posted a WR.
+Status fenceAndReset(const std::shared_ptr<UrmaAdapter>& adapter,
+                     const JettyPtr& jetty, uint32_t timeout_ms = 1000) {
+    std::vector<Completion> drained;
+    const Status fenced = adapter->quiesceJetty(jetty, timeout_ms, drained);
+    if (!fenced.ok()) return fenced;
+    return adapter->resetJetty(jetty);
+}
+
 // The first active device advertising RM with a CTP bind mask (B-01: RM
 // binds CTP targets only). Mirrors buildLocalSendProfile: the per-priority
 // tp-type table is the authoritative local signal and rm_tp_cap is advisory
@@ -219,9 +230,10 @@ TEST_F(UbRealDeviceTest, RmLegacyJettyLifecycleOverRealUrma) {
     ASSERT_TRUE(st.ok());
     ASSERT_NE(jetty, nullptr);
 
-    // RESET fences in-flight WRs; a fresh Jetty must reset cleanly, and a
-    // delete on the reset Jetty must release the native handle.
-    EXPECT_TRUE(adapter_->resetJetty(jetty).ok());
+    // RESET fences in-flight WRs; a fresh Jetty must pass the retirement state
+    // machine (ERROR + flush fence) before the reset, and a delete on the reset
+    // Jetty must release the native handle.
+    EXPECT_TRUE(fenceAndReset(adapter_, jetty).ok());
     EXPECT_TRUE(adapter_->deleteJetty(jetty).ok());
 
     EXPECT_TRUE(context->shutdown().ok());
@@ -366,7 +378,7 @@ TEST_F(UbRealDeviceTest, RmLegacyJettyPoolRetireAndRecreateOverRealUrma) {
     // RESET fences in-flight WRs; release then retires (deletes) every drained
     // member because the ProviderContract carries no RESET-rearm proof.
     for (auto& jetty : first) {
-        ASSERT_TRUE(adapter_->resetJetty(jetty).ok());
+        ASSERT_TRUE(fenceAndReset(adapter_, jetty).ok());
     }
     jetty_pool->release(std::move(first), std::move(first_jfc_indices));
     EXPECT_EQ(jetty_pool->idleCount(), 0U)
@@ -383,7 +395,7 @@ TEST_F(UbRealDeviceTest, RmLegacyJettyPoolRetireAndRecreateOverRealUrma) {
         << "the second lease must create replacements, not reuse RESET";
     EXPECT_EQ(jetty_pool->idleCount(), 0U);
     for (auto& jetty : second) {
-        ASSERT_TRUE(adapter_->resetJetty(jetty).ok());
+        ASSERT_TRUE(fenceAndReset(adapter_, jetty).ok());
     }
     jetty_pool->release(std::move(second), std::move(second_jfc_indices));
     EXPECT_EQ(jetty_pool->idleCount(), 0U);

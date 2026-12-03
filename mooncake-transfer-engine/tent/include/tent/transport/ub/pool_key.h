@@ -35,6 +35,25 @@ struct PoolKey {
     }
 };
 
+// Shared construction entry (S2-1). Every pool key in the transport is built
+// here so the pool that pre-fills/serves a bucket and the business/Poller paths
+// that lease from it can never disagree about the identity partitioning.
+// `trans_mode` is the UMDK transport-mode constant (kUrmaTransportModeRm/Rc),
+// not JettyTransportMode, so this leaf header stays free of adapter types.
+[[nodiscard]] inline PoolKey makePoolKey(uint64_t context_incarnation,
+                                         uint16_t trans_mode,
+                                         uint8_t priority) noexcept {
+    PoolKey key;
+    key.context_incarnation = context_incarnation;
+    key.trans_mode = trans_mode;
+    key.priority = priority;
+    // This baseline has no CTP bind mask (the transport mode is derived from
+    // JettyOptions instead), so the field stays zero and the PoolKey keeps its
+    // shape for a later LocalSendProfile.
+    key.bind_tp_type_mask = 0;
+    return key;
+}
+
 struct PoolKeyHash {
     size_t operator()(const PoolKey& key) const noexcept {
         size_t seed = std::hash<uint64_t>{}(key.context_incarnation);
