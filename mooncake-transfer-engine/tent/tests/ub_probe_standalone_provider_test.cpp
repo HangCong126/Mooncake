@@ -517,6 +517,24 @@ TEST_F(ProbeCloseTest, ResetFailureKeepsPageAndRetries) {
     EXPECT_TRUE(provider->portViews().empty());
 }
 
+TEST_F(ProbeCloseTest, PartialCreateRollbackKeepsJettyAndParentForRetry) {
+    StubPeerDirectory directory({makeEdge(0, 42, 0)});
+    auto provider = makeProvider(&directory);
+    adapter_->failNextCreateJettyWithHandle();
+    adapter_->failResets();
+    ProbeGraph graph;
+    EXPECT_FALSE(provider->snapshot(graph).ok());
+    EXPECT_EQ(adapter_->liveJettyCount(), 1U);
+    EXPECT_EQ(adapter_->liveJfcCount(), 1U);
+    EXPECT_EQ(provider->closeStats().orphaned_ports, 1U);
+    EXPECT_FALSE(provider->shutdown().ok());
+    adapter_->allowResets();
+    ASSERT_TRUE(provider->shutdown().ok());
+    EXPECT_EQ(adapter_->liveJettyCount(), 0U);
+    EXPECT_EQ(adapter_->liveJfcCount(), 0U);
+    EXPECT_EQ(provider->closeStats().orphaned_ports, 0U);
+}
+
 TEST_F(ProbeCloseTest, DeleteFailureKeepsPageAndRetries) {
     StubPeerDirectory directory({makeEdge(0, 42, 0)});
     auto provider = makeProvider(&directory);

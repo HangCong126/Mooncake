@@ -141,26 +141,18 @@ class ContextLocalPortTargetFactory final
         const Status status =
             adapter_->createJetty(handle_, jfc->handle(), options_, out);
         if (!status.ok()) {
-            // The factory contract: a failed create fully cleans up any
-            // partially allocated handle before returning.
-            if (out) {
-                (void)retireReceiveTarget(adapter_, out);
-                out.reset();
-            }
+            // Return a partial handle to the registry, which keeps its quota,
+            // budget and native dependencies until retirement succeeds.
             return status;
         }
         if (!out || !out->valid() || out->id() == 0) {
-            if (out) {
-                (void)retireReceiveTarget(adapter_, out);
-                out.reset();
-            }
             return Status::InternalError(
                 "URMA adapter returned an invalid receive target" LOC_MARK);
         }
         return Status::OK();
     }
 
-    Status destroyTarget(const ub::JettyPtr& target,
+    Status destroyTarget(ub::JettyPtr& target,
                          bool& destruction_proven) override {
         destruction_proven = false;
         if (!target) {
@@ -171,11 +163,7 @@ class ContextLocalPortTargetFactory final
             return Status::InternalError(
                 "UB receive target cannot be destroyed without an adapter" LOC_MARK);
         }
-        // The provider APIs take a mutable handle (they may adopt a partially
-        // allocated one), so destroy through a local copy of the registry's
-        // handle.
-        ub::JettyPtr owned = target;
-        const Status status = retireReceiveTarget(adapter_, owned);
+        const Status status = retireReceiveTarget(adapter_, target);
         destruction_proven = status.ok();
         return status;
     }
@@ -837,6 +825,13 @@ struct UbTransport::Impl {
         // every WR carries its own imported target (design §5.2 / M-4).
         if (runtime_mode == ub::UbRuntimeMode::kRmPooled) {
             jetty_options.transport_mode = ub::JettyTransportMode::kRm;
+            // Both spellings must move together: `trans_mode` is the native
+            // value createJetty/JFR/JFS consume and the canonical test used by
+            // UbEndpoint::rmMode(), while `transport_mode` is the adapter-level
+            // spelling. Setting only the latter left an RM pooled runtime whose
+            // endpoints reported rmMode()==false and whose PoolKey disagreed
+            // with the native Jetty.
+            jetty_options.trans_mode = ub::kUrmaTransportModeRm;
         }
         if (safe_slice_size == 0 || jetty_options.depth == 0 ||
             jetty_options.max_sge == 0) {

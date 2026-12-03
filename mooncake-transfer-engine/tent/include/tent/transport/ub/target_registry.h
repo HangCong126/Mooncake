@@ -441,7 +441,9 @@ class UbLocalPortTargetFactory {
     virtual Status createTarget(const UbLocalPortTargetDesc& desc,
                                 JettyPtr& out) = 0;
 
-    virtual Status destroyTarget(const JettyPtr& target,
+    // Receives the registry's sole owning handle. A failed release must leave
+    // it intact; a successful release may consume it.
+    virtual Status destroyTarget(JettyPtr& target,
                                  bool& destruction_proven) = 0;
 };
 
@@ -516,6 +518,7 @@ class UbLocalPortTargetRef {
 class UbLocalPortTargetRegistry final
     : public std::enable_shared_from_this<UbLocalPortTargetRegistry> {
    public:
+    ~UbLocalPortTargetRegistry();
     UbLocalPortTargetRegistry(const UbLocalPortTargetRegistry&) = delete;
     UbLocalPortTargetRegistry& operator=(const UbLocalPortTargetRegistry&) =
         delete;
@@ -544,6 +547,9 @@ class UbLocalPortTargetRegistry final
     // or in-flight creations are rejected; revoking twice is idempotent.
     Status retirePortTarget(const std::string& port_id,
                             uint64_t target_epoch);
+
+    // Retries failed destruction without releasing quota/budget early.
+    Status drainRetained();
 
     [[nodiscard]] UbLocalPortTargetRegistrySnapshot snapshot() const;
 
@@ -605,6 +611,7 @@ class UbLocalPortTargetRegistry final
     mutable std::mutex mutex_;
     std::unordered_map<PortEpochKey, Entry, PortEpochKeyHash> entries_;
     std::unordered_map<std::string, uint64_t> watermarks_;
+    std::vector<ReclaimWork> retained_;
     uint64_t successful_creations_ = 0;
     uint64_t failed_creations_ = 0;
     uint64_t proven_destructions_ = 0;

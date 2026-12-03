@@ -230,10 +230,23 @@ TEST_F(UbRealDeviceTest, RmLegacyJettyLifecycleOverRealUrma) {
     ASSERT_TRUE(st.ok());
     ASSERT_NE(jetty, nullptr);
 
-    // RESET fences in-flight WRs; a fresh Jetty must pass the retirement state
+    // Neither READY nor ERROR alone authorizes RESET. An empty software SQ
+    // without the provider marker also cannot authorize finishDrain.
+    EXPECT_FALSE(adapter_->resetJetty(jetty).ok());
+    ASSERT_TRUE(adapter_->modifyJettyError(jetty, 1).ok());
+    EXPECT_FALSE(adapter_->resetJetty(jetty).ok());
+    EXPECT_FALSE(adapter_->finishDrain(jetty).ok());
+    resetJettyResetStateViolations();
+
+    // A fresh Jetty must pass the retirement state
     // machine (ERROR + flush fence) before the reset, and a delete on the reset
     // Jetty must release the native handle.
     EXPECT_TRUE(fenceAndReset(adapter_, jetty).ok());
+    JettyPtr retained = jetty;
+    EXPECT_FALSE(adapter_->deleteJetty(jetty).ok());
+    // A busy delete must not force RESET -> ERROR on the next attempt.
+    EXPECT_TRUE(fenceAndReset(adapter_, jetty).ok());
+    retained.reset();
     EXPECT_TRUE(adapter_->deleteJetty(jetty).ok());
 
     EXPECT_TRUE(context->shutdown().ok());

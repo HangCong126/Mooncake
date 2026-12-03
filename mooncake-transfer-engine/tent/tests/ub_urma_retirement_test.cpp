@@ -112,6 +112,8 @@ TEST_F(NativeJettyRetirementTest, EmptySoftwareSqWithoutMarkerIsNotAFence) {
     ASSERT_TRUE(jetty->beginError().ok());
     urma_cr_t cr{};
     ASSERT_EQ(urma_flush_jetty(jetty->native(), 1, &cr), 0);
+    jetty->markSoftwareSqEmpty();
+    EXPECT_FALSE(jetty->markFlushFenced(false).ok());
     EXPECT_FALSE(jetty->reset().ok());
     expectRetainedDependencies();
     EXPECT_EQ(modifies, 1);
@@ -122,7 +124,8 @@ TEST_F(NativeJettyRetirementTest, EmptySoftwareSqWithoutMarkerIsNotAFence) {
 
 TEST_F(NativeJettyRetirementTest, ProvenRetirementDeletesExactlyOnce) {
     ASSERT_TRUE(jetty->beginError().ok());
-    jetty->markFlushFenced();
+    jetty->markSoftwareSqEmpty();
+    ASSERT_TRUE(jetty->markFlushFenced(true).ok());
     ASSERT_TRUE(jetty->reset().ok());
     ASSERT_TRUE(jetty->close().ok());
     jetty.reset();
@@ -135,13 +138,40 @@ TEST_F(NativeJettyRetirementTest, ProvenRetirementDeletesExactlyOnce) {
 
 TEST_F(NativeJettyRetirementTest, FailedDeleteIsNotRetriedByDestructor) {
     ASSERT_TRUE(jetty->beginError().ok());
-    jetty->markFlushFenced();
+    jetty->markSoftwareSqEmpty();
+    ASSERT_TRUE(jetty->markFlushFenced(true).ok());
     ASSERT_TRUE(jetty->reset().ok());
     fail_delete = true;
     EXPECT_FALSE(jetty->close().ok());
     expectRetainedDependencies();
     EXPECT_EQ(resets, 1);
     EXPECT_EQ(deletes, 1);
+}
+
+TEST_F(NativeJettyRetirementTest, MarkerWithoutEmptySoftwareSqIsNotAFence) {
+    ASSERT_TRUE(jetty->beginError().ok());
+    EXPECT_FALSE(jetty->markFlushFenced(true).ok());
+    EXPECT_FALSE(jetty->reset().ok());
+    expectRetainedDependencies();
+    EXPECT_EQ(resets, 0);
+    EXPECT_EQ(deletes, 0);
+}
+
+TEST_F(NativeJettyRetirementTest, FailedDeletePreservesTerminalFenceForRetry) {
+    ASSERT_TRUE(jetty->beginError().ok());
+    jetty->markSoftwareSqEmpty();
+    ASSERT_TRUE(jetty->markFlushFenced(true).ok());
+    ASSERT_TRUE(jetty->reset().ok());
+    fail_delete = true;
+    EXPECT_FALSE(jetty->close().ok());
+    EXPECT_TRUE(jetty->flushFenced());
+    ASSERT_TRUE(jetty->reset().ok());
+    fail_delete = false;
+    ASSERT_TRUE(jetty->close().ok());
+    jetty.reset();
+    EXPECT_EQ(modifies, 2);
+    EXPECT_EQ(resets, 1);
+    EXPECT_EQ(deletes, 2);
 }
 }  // namespace
 }  // namespace mooncake::tent::ub

@@ -717,6 +717,8 @@ class UrmaAdapter {
     // through their normal completion path before resetting or deleting the
     // Jetty. On failure no drain guarantee is made and native resources must
     // remain alive.
+    // A terminal RESET Jetty retains its completed fence and returns OK
+    // without re-entering ERROR, allowing a failed delete to be retried.
     //
     // This blocking form is the *legacy* fallback. The pooled error hot path
     // must not use it (source design §1.4): it holds the JFC poll lock across a

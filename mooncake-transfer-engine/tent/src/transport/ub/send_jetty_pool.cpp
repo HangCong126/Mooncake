@@ -99,8 +99,28 @@ SendJettyPool::SendJettyPool(std::shared_ptr<UrmaAdapter> adapter,
 }
 
 SendJettyPool::~SendJettyPool() {
-    stopWorkers();
+    (void)drainIdle();
     (void)drainQuarantined();
+    // Explicit shutdown normally empties these containers. If its caller
+    // abandons a failed shutdown, keep the members and budget owner alive.
+    std::vector<std::shared_ptr<PoolMember>> pending = std::move(quarantined_);
+    pending.insert(pending.end(), retired_.begin(), retired_.end());
+    for (auto& [_, member] : retained_) pending.push_back(std::move(member));
+    for (auto& [_, member] : draining_) pending.push_back(std::move(member));
+    for (auto& [_, bucket] : buckets_) {
+        pending.insert(pending.end(), bucket.idle.begin(), bucket.idle.end());
+    }
+    if (!pending.empty()) {
+        struct Retained {
+            std::shared_ptr<UrmaAdapter> adapter;
+            ContextPtr context;
+            std::vector<std::shared_ptr<UbJfc>> jfcs;
+            std::shared_ptr<NativeBudget> budget;
+            std::vector<std::shared_ptr<PoolMember>> members;
+        };
+        (void)new Retained{adapter_, context_handle_, jfcs_, budget_,
+                           std::move(pending)};
+    }
 }
 
 Status SendJettyPool::tryLease(const PoolKey& pool_key,

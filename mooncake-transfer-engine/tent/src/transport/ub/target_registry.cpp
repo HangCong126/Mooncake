@@ -657,6 +657,9 @@ void UbLocalPortTargetRef::reset() noexcept {
         registry_.reset();
         return;
     }
+    // releaseReference may immediately delete the last retired target. Drop
+    // this reference first so the registry can pass an exclusive handle.
+    jetty_.reset();
     if (registry_) {
         registry_->releaseReference(port_id_, target_epoch_, role_);
     }
@@ -717,6 +720,10 @@ Status UbLocalPortTargetRegistry::acquire(
     const UbLocalPortTargetDesc& desc, UbTargetReferenceRole role,
     UbLocalPortTargetRef& out, UbTargetAcquireDisposition& disposition) {
     CHECK_STATUS(validateUbLocalPortTargetDesc(desc));
+
+    // Retry outside the lock before admitting another allocation. A transient
+    // retirement failure must not permanently consume a target quota slot.
+    (void)drainRetained();
 
     std::unique_lock<std::mutex> lock(mutex_);
 
@@ -819,10 +826,20 @@ Status UbLocalPortTargetRegistry::acquire(
     lock.lock();
     auto it = entries_.find(port_epoch);
     if (!create_status.ok()) {
+        if (jetty && it != entries_.end()) {
+            ReclaimWork partial{std::move(jetty), std::move(it->second.ticket),
+                                std::move(it->second.budget)};
+            entries_.erase(it);
+            ++failed_creations_;
+            lock.unlock();
+            std::vector<ReclaimWork> work;
+            work.push_back(std::move(partial));
+            reclaimOutsideLock(std::move(work));
+            return create_status;
+        }
         if (it != entries_.end()) {
             // Proven-never-allocated rollback path: creation failed before
-            // any native handle was published (the factory contract fully
-            // cleans up partial handles on failure).
+            // any native handle was allocated (no partial handle returned).
             Status release_status =
                 quota_->releaseUnallocated(it->second.ticket);
             if (!release_status.ok()) {
@@ -848,7 +865,7 @@ Status UbLocalPortTargetRegistry::acquire(
 
     Entry& published = it->second;
     published.in_flight = false;
-    published.jetty = jetty;
+    published.jetty = std::move(jetty);
     published.references = 1;
     published.role_references[ubTargetReferenceRoleIndex(role)] = 1;
     ++successful_creations_;
@@ -874,6 +891,7 @@ Status UbLocalPortTargetRegistry::acquire(
         }
     }
 
+    jetty = published.jetty;
     uint64_t& watermark = watermarks_[desc.port_id];
     if (desc.target_epoch > watermark) {
         watermark = desc.target_epoch;
@@ -995,20 +1013,32 @@ UbLocalPortTargetRegistry::supersedeLocked(const std::string& port_id,
 void UbLocalPortTargetRegistry::reclaimOutsideLock(
     std::vector<ReclaimWork> work) {
     for (auto& item : work) {
-        if (!item.jetty) continue;
+        if (item.ticket.valid() &&
+            item.ticket.state() == TargetObjectState::kCreatingReserved) {
+            quota_->transition(item.ticket,
+                               TargetObjectState::kQuarantinedUnproven);
+        }
         if (budget_ && item.budget.valid()) {
             // kActive -> kRetiring at the destruction linearization point;
             // an unproven result quarantines the reservation below so the
             // device budget stays charged.
-            budget_->transition(item.budget, BudgetObjectState::kRetiring);
+            if (item.budget.state == BudgetObjectState::kCreating) {
+                budget_->transition(item.budget,
+                                    BudgetObjectState::kQuarantined);
+            } else if (item.budget.state == BudgetObjectState::kActive) {
+                budget_->transition(item.budget, BudgetObjectState::kRetiring);
+            }
         }
         bool destruction_proven = false;
         const Status destroy_status =
-            factory_->destroyTarget(item.jetty, destruction_proven);
+            item.jetty ? factory_->destroyTarget(item.jetty, destruction_proven)
+                       : Status::OK();
+        if (!item.jetty && destroy_status.ok()) destruction_proven = true;
         if (destroy_status.ok() && destruction_proven) {
             quota_->transition(item.ticket,
                                TargetObjectState::kRetiringDeleting);
             const bool quota_released =
+                !item.ticket.valid() ||
                 quota_->releaseAfterProvenDestruction(item.ticket, true).ok();
             bool budget_released = true;
             if (budget_ && item.budget.valid()) {
@@ -1032,8 +1062,40 @@ void UbLocalPortTargetRegistry::reclaimOutsideLock(
         }
         std::lock_guard<std::mutex> lock(mutex_);
         ++quarantined_destructions_;
+        retained_.push_back(std::move(item));
+    }
+}
+
+Status UbLocalPortTargetRegistry::drainRetained() {
+    std::vector<ReclaimWork> work;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        work.swap(retained_);
+    }
+    reclaimOutsideLock(std::move(work));
+    std::lock_guard<std::mutex> lock(mutex_);
+    return retained_.empty() ? Status::OK()
+                             : Status::TooManyRequests(
+                                   "receive targets still await deletion");
+}
+
+UbLocalPortTargetRegistry::~UbLocalPortTargetRegistry() {
+    // A destructor cannot report or safely retry a failed fence. Preserve the
+    // entire graph as a final safety net; normal shutdown drains explicitly.
+    for (auto& [_, entry] : entries_) {
+        retained_.push_back(ReclaimWork{std::move(entry.jetty),
+                                        std::move(entry.ticket),
+                                        std::move(entry.budget)});
+    }
+    if (!retained_.empty()) {
+        struct Retained {
+            std::shared_ptr<NodeTargetQuota> quota;
+            std::shared_ptr<UbLocalPortTargetFactory> factory;
+            std::shared_ptr<NativeBudget> budget;
+            std::vector<ReclaimWork> work;
+        };
+        (void)new Retained{quota_, factory_, budget_, std::move(retained_)};
     }
 }
 
 }  // namespace mooncake::tent::ub
-

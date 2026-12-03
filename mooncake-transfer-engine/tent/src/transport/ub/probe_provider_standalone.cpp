@@ -62,6 +62,7 @@ constexpr uint32_t kProbeRetireTimeoutMs = 1000;
 Status retireProbeJetty(const std::shared_ptr<UrmaAdapter>& adapter,
                         const JettyPtr& jetty, uint32_t timeout_ms) {
     if (!adapter || !jetty) return Status::OK();
+    if (!jetty->valid()) return Status::OK();
     const Status fenced = adapter->quiesceJettyAndDefer(jetty, timeout_ms);
     if (!fenced.ok()) return fenced;
     return adapter->resetJetty(jetty);
@@ -99,7 +100,18 @@ StandaloneProbeResourceProvider::StandaloneProbeResourceProvider(
 }
 
 StandaloneProbeResourceProvider::~StandaloneProbeResourceProvider() {
-    (void)shutdown();
+    if (!shutdown().ok()) {
+        // Keep pages, registrations, Jetties and their parent handles together
+        // if the caller drops the provider after an incomplete shutdown.
+        struct Retained {
+            std::shared_ptr<UrmaAdapter> adapter;
+            std::vector<PortState> ports;
+            std::vector<ProbeHandoff> handoffs;
+            std::vector<RetiredPage> pages;
+        };
+        (void)new Retained{adapter_, std::move(ports_), std::move(quarantine_),
+                           std::move(retired_pages_)};
+    }
 }
 
 Status StandaloneProbeResourceProvider::discover() {
@@ -462,9 +474,12 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
             "probe port generation must be non-zero");
     }
 
-    JfcPtr jfc;
-    bool owns_jfc = false;
+    // Adopt each allocation immediately. createLocalResourcesLocked rolls
+    // back through destroyPortLocked, preserving every failed phase for retry.
+    JfcPtr& jfc = port.probe_jfc;
+    bool& owns_jfc = port.owns_jfc;
     if (params_.jfc_mode == ProbeJfcMode::kDedicated) {
+        owns_jfc = true;
         JfcOptions options;
         options.depth = probeDepth(port);
         // The probe JFC only carries completions; mirror UMDK's health-probe
@@ -494,27 +509,25 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
     jetty_options.priority = 0;
     jetty_options.max_sge = 1;
     // Probe postings carry a per-WR remote target; RM keeps the probe Jetty
-    // unbound and independent of any endpoint binding.
+    // unbound and independent of any endpoint binding. Both spellings move
+    // together so a later PoolKey/rmMode() read cannot disagree with the
+    // native Jetty the adapter actually creates (see urma_adapter.h's
+    // isReliableMessage contract).
     jetty_options.transport_mode = JettyTransportMode::kRm;
-    JettyPtr jetty;
+    jetty_options.trans_mode = kUrmaTransportModeRm;
+    JettyPtr& jetty = port.probe_jetty;
     auto status =
         adapter_->createJetty(port.config.context, jfc, jetty_options, jetty);
     if (!status.ok() || !jetty) {
-        if (owns_jfc) (void)adapter_->deleteJfc(jfc);
         return status.ok() ? Status::InternalError(
                                  "URMA adapter returned no probe Jetty")
                            : status;
     }
 
     const size_t page = pageSize();
-    void* memory = nullptr;
+    void*& memory = port.source_memory;
+    port.source_size = page;
     if (::posix_memalign(&memory, page, page) != 0 || memory == nullptr) {
-        // Rollback retirement must pass the same state machine as shutdown:
-        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
-        // is rejected by the provider.
-        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
-        (void)adapter_->deleteJetty(jetty);
-        if (owns_jfc) (void)adapter_->deleteJfc(jfc);
         return Status::InternalError("Cannot allocate the probe source page");
     }
     // Content is irrelevant: the peer never reads it and the payload is a
@@ -524,7 +537,7 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
 
     SegmentOptions segment_options;
     segment_options.access = SEGMENT_ACCESS_LOCAL_ONLY;
-    LocalSegmentPtr segment;
+    LocalSegmentPtr& segment = port.source_segment;
     LOG(INFO) << "UB probe: register source page va=0x" << std::hex
               << reinterpret_cast<uint64_t>(memory) << " len=0x" << page
               << std::dec << " access=" << segment_options.access;
@@ -532,13 +545,6 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
                                             reinterpret_cast<uint64_t>(memory),
                                             page, segment_options, segment);
     if (!status.ok() || !segment) {
-        // Rollback retirement must pass the same state machine as shutdown:
-        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
-        // is rejected by the provider.
-        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
-        (void)adapter_->deleteJetty(jetty);
-        if (owns_jfc) (void)adapter_->deleteJfc(jfc);
-        std::free(memory);
         return status.ok()
                    ? Status::InternalError(
                          "URMA adapter returned no probe source segment")
@@ -547,17 +553,10 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
 
     // Local probe area page: the peer writes its 1-byte probes here. It needs
     // remote-write permission and its own token; the local side never reads it.
-    void* area_memory = nullptr;
+    void*& area_memory = port.area_memory;
+    port.area_size = page;
     if (::posix_memalign(&area_memory, page, page) != 0 ||
         area_memory == nullptr) {
-        // Rollback retirement must pass the same state machine as shutdown:
-        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
-        // is rejected by the provider.
-        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
-        (void)adapter_->deleteJetty(jetty);
-        if (owns_jfc) (void)adapter_->deleteJfc(jfc);
-        (void)adapter_->unregisterLocalSegment(segment);
-        std::free(memory);
         return Status::InternalError(
             "Cannot allocate the local probe area page");
     }
@@ -567,7 +566,7 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
     // page, but granting read as well keeps the registration portable.
     area_options.access = SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE;
     area_options.token = kProbeAreaToken;
-    LocalSegmentPtr area_segment;
+    LocalSegmentPtr& area_segment = port.area_segment;
     LOG(INFO) << "UB probe: register local area page va=0x" << std::hex
               << reinterpret_cast<uint64_t>(area_memory) << " len=0x" << page
               << std::dec << " access=" << area_options.access
@@ -576,30 +575,12 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
         port.config.context, reinterpret_cast<uint64_t>(area_memory), page,
         area_options, area_segment);
     if (!status.ok() || !area_segment) {
-        // Rollback retirement must pass the same state machine as shutdown:
-        // the fresh probe Jetty has never entered ERROR, and a READY -> RESET
-        // is rejected by the provider.
-        (void)retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs);
-        (void)adapter_->deleteJetty(jetty);
-        if (owns_jfc) (void)adapter_->deleteJfc(jfc);
-        (void)adapter_->unregisterLocalSegment(segment);
-        std::free(memory);
-        std::free(area_memory);
         return status.ok() ? Status::InternalError(
                                  "URMA adapter returned no probe area segment")
                            : status;
     }
 
-    port.probe_jfc = std::move(jfc);
-    port.owns_jfc = owns_jfc;
-    port.probe_jetty = std::move(jetty);
-    port.source_segment = std::move(segment);
-    port.source_memory = memory;
-    port.source_size = page;
     port.source_generation = port.config.generation;
-    port.area_segment = std::move(area_segment);
-    port.area_memory = area_memory;
-    port.area_size = page;
     port.area_epoch = port.config.generation;
     return Status::OK();
 }
@@ -660,6 +641,11 @@ Status StandaloneProbeResourceProvider::destroyPortLocked(PortState& port) {
         still_retained.push_back(std::move(jetty));
     }
     port.retained_jetties = std::move(still_retained);
+    if (!port.retained_jetties.empty()) {
+        return orphanLocked(port, "retainedJettys",
+                            Status::TooManyRequests(
+                                "replaced probe Jetties still await deletion"));
+    }
 
     // Stage 2: JFC and local segments. These are independent of the Jetty's
     // DMA reachability, so each can be retried on its own.
@@ -1334,16 +1320,40 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     jetty_options.priority = 0;
     jetty_options.max_sge = 1;
     jetty_options.transport_mode = JettyTransportMode::kRm;
+    jetty_options.trans_mode = kUrmaTransportModeRm;
     JettyPtr new_jetty;
+    LocalSegmentPtr new_source;
+    void* new_source_memory = nullptr;
+    const size_t page = pageSize();
+    auto rollback_replacement = [&] {
+        if (new_jetty) {
+            if (retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs)
+                    .ok()) {
+                (void)adapter_->deleteJetty(new_jetty);
+            }
+            if (new_jetty) {
+                port.retained_jetties.push_back(std::move(new_jetty));
+            }
+        }
+        if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
+        if (new_source) {
+            retired_pages_.push_back(
+                RetiredPage{std::move(new_source), new_source_memory, page,
+                            old_generation, port.config.local_nic});
+        } else if (new_source_memory) {
+            std::free(new_source_memory);
+        }
+        new_source_memory = nullptr;
+    };
     status = adapter_->createJetty(port.config.context, jfc, jetty_options,
                                    new_jetty);
     if (!status.ok() || !new_jetty) {
+        rollback_replacement();
         return status.ok()
                    ? Status::InternalError(
                          "URMA adapter returned no replacement probe Jetty")
                    : status;
     }
-    const size_t page = pageSize();
     auto allocate_page = [&](uint32_t access, uint32_t token, int fill,
                              LocalSegmentPtr& segment,
                              void*& memory) -> Status {
@@ -1353,6 +1363,7 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
                 "Cannot allocate a probe generation page");
         }
         std::memset(buffer, fill, page);
+        memory = buffer;
         SegmentOptions options;
         options.access = access;
         options.token = token;
@@ -1363,7 +1374,6 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
             port.config.context, reinterpret_cast<uint64_t>(buffer), page,
             options, segment);
         if (!registered.ok() || !segment) {
-            std::free(buffer);
             return registered.ok()
                        ? Status::InternalError(
                              "URMA adapter returned no probe generation "
@@ -1374,15 +1384,10 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
         return Status::OK();
     };
 
-    LocalSegmentPtr new_source;
-    void* new_source_memory = nullptr;
     status = allocate_page(SEGMENT_ACCESS_LOCAL_ONLY, 0, 0x5A, new_source,
                            new_source_memory);
     if (!status.ok()) {
-        if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
-        if (new_source_memory) std::free(new_source_memory);
-        (void)retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs);
-        (void)adapter_->deleteJetty(new_jetty);
+        rollback_replacement();
         return status;
     }
 
@@ -1410,10 +1415,9 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     // same old_generation (H2). Only the new resources are released here.
     status = emitHandleReplacedLocked(makePortSupplyLocked(next));
     if (!status.ok()) {
-        if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
-        if (new_source_memory) std::free(new_source_memory);
-        (void)retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs);
-        (void)adapter_->deleteJetty(new_jetty);
+        next.probe_jetty.reset();
+        next.source_segment.reset();
+        rollback_replacement();
         return status;
     }
 
@@ -1517,7 +1521,12 @@ void StandaloneProbeResourceProvider::releaseProvenRetiredPagesLocked() {
             continue;
         }
         if (page.segment) {
-            (void)adapter_->unregisterLocalSegment(page.segment);
+            const Status status =
+                adapter_->unregisterLocalSegment(page.segment);
+            if (!status.ok()) {
+                retained.push_back(std::move(page));
+                continue;
+            }
         }
         if (page.memory != nullptr) std::free(page.memory);
     }
@@ -1577,11 +1586,19 @@ Status StandaloneProbeResourceProvider::shutdown() {
     // quarantined or retired generation: release both under that proof.
     releaseProvenQuarantineLocked();
     releaseProvenRetiredPagesLocked();
+    if (!retired_pages_.empty()) {
+        shutdown_incomplete_ = true;
+        return Status::TooManyRequests("retired probe pages await unregister");
+    }
     if (owns_contexts_) {
         for (auto& port : ports_) {
             if (!port.config.context) continue;
             auto status = adapter_->closeContext(port.config.context);
             if (first_error.ok() && !status.ok()) first_error = status;
+        }
+        if (!first_error.ok()) {
+            shutdown_incomplete_ = true;
+            return first_error;
         }
         ports_.clear();
     }

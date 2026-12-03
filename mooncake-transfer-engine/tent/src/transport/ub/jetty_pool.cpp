@@ -36,6 +36,19 @@ UbSendJettyPool::UbSendJettyPool(std::shared_ptr<UrmaAdapter> adapter,
       jfcs_(std::move(jfcs)),
       options_(options) {}
 
+UbSendJettyPool::~UbSendJettyPool() {
+    if (!drain().ok()) {
+        struct Retained {
+            std::shared_ptr<UrmaAdapter> adapter;
+            ContextPtr context;
+            std::vector<std::shared_ptr<UbJfc>> jfcs;
+            std::vector<std::pair<JettyPtr, size_t>> jetties;
+        };
+        (void)new Retained{adapter_, std::move(context_handle_),
+                           std::move(jfcs_), std::move(retired_)};
+    }
+}
+
 Status UbSendJettyPool::acquire(size_t count, std::vector<JettyPtr>& jetties,
                                 std::vector<size_t>& jfc_indices) {
     jetties.clear();
@@ -81,7 +94,11 @@ Status UbSendJettyPool::acquire(size_t count, std::vector<JettyPtr>& jetties,
                 // partially allocated handle. It was never posted, so a single
                 // best-effort retirement is the natural cleanup; it must never
                 // be published or kept pending as a reusable member.
-                (void)retireCreatedJetty(adapter_, jetty);
+                const Status retired = retireCreatedJetty(adapter_, jetty);
+                if (!retired.ok()) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    retired_.emplace_back(std::move(jetty), jfc_index);
+                }
             }
             if (first_error.ok()) first_error = std::move(status);
             break;
@@ -169,7 +186,7 @@ Status UbSendJettyPool::drain() {
     std::vector<std::pair<JettyPtr, size_t>> retained;
     for (auto& entry : pending) {
         if (!entry.first) continue;
-        auto status = adapter_->deleteJetty(entry.first);
+        auto status = retireCreatedJetty(adapter_, entry.first);
         if (!status.ok()) {
             // The adapter keeps the handle for a retry on the next drain.
             if (first_error.ok()) first_error = std::move(status);

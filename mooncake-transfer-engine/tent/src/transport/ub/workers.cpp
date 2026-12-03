@@ -2518,12 +2518,16 @@ PoolKey UbWorkers::poolKeyFor(const std::shared_ptr<UbEndpoint>& endpoint) {
         context_incarnation = context->incarnation();
     }
     const auto& options = endpoint->jettyOptions();
+    // JettyOptions carries "is this RM?" in two spellings and a caller is
+    // allowed to set only one of them, so the key must be derived from the same
+    // predicate the adapter uses for the native decision (urma_adapter.h
+    // isReliableMessage/nativeTransportMode). Reading transport_mode directly
+    // made a trans_mode-only caller lease from an RC bucket while createJetty
+    // built an RM Jetty, so pre-fill and business traffic could never meet.
     // S2-1: the single shared constructor keeps the install-time pre-fill key
     // and the business/Poller lease key identical by construction.
     return makePoolKey(context_incarnation,
-                       options.transport_mode == JettyTransportMode::kRm
-                           ? kUrmaTransportModeRm
-                           : kUrmaTransportModeRc,
+                       nativeTransportMode(isReliableMessage(options)),
                        options.priority);
 }
 

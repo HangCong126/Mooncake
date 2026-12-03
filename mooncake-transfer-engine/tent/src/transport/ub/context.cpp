@@ -219,6 +219,12 @@ Status UbContext::shutdownLocked() {
                 entry.port_id, entry.target_epoch);
             if (!status.ok() && first_error.ok()) first_error = std::move(status);
         }
+        const Status drained = local_target_registry_->drainRetained();
+        if (!drained.ok()) return drained;
+        if (!local_target_registry_->snapshot().entries.empty()) {
+            return Status::TooManyRequests(
+                "receive targets still have live references at shutdown");
+        }
         local_target_registry_.reset();
     }
     for (size_t index = jfcs_.size(); index > 0;) {

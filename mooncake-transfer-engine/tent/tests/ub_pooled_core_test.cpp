@@ -36,6 +36,8 @@
 #include "tent/transport/ub/jetty_retire_worker.h"
 #include "tent/transport/ub/send_jetty_pool.h"
 #include "tent/transport/ub/urma_adapter.h"
+#include "tent/transport/ub/target_registry.h"
+#include "../src/transport/ub/jetty_pool.h"
 
 using mooncake::tent::Config;
 using mooncake::tent::Status;
@@ -78,10 +80,7 @@ class PooledFakeJetty final : public Jetty {
     void markFlushFenced() { flush_fenced_ = true; }
     bool errorStarted() const { return error_started_; }
     bool flushFenced() const { return flush_fenced_; }
-    void markReset() {
-        reset_ = true;
-        flush_fenced_ = false;
-    }
+    void markReset() { reset_ = true; }
     bool reset() const { return reset_; }
 
    private:
@@ -147,6 +146,13 @@ class PooledFakeAdapter final : public UrmaAdapter {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!jfc) return Status::InvalidArgument("bad JFC");
+            if (partial_create_failure_) {
+                partial_create_failure_ = false;
+                jetty =
+                    std::make_shared<PooledFakeJetty>(next_jetty_id_++, jfc);
+                ++created_;
+                return Status::RdmaError("partial create");
+            }
             if (create_failures_remaining_ > 0) {
                 --create_failures_remaining_;
                 jetty.reset();
@@ -189,6 +195,12 @@ class PooledFakeAdapter final : public UrmaAdapter {
     Status deleteJetty(JettyPtr& jetty) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!jetty) return Status::InvalidArgument("jetty is null");
+        if (enforce_retire_state_machine_ && jetty->valid()) {
+            auto fake = std::dynamic_pointer_cast<PooledFakeJetty>(jetty);
+            if (!fake || !fake->reset()) {
+                return Status::InvalidArgument("delete before RESET");
+            }
+        }
         if (delete_failures_remaining_ > 0) {
             --delete_failures_remaining_;
             return Status::InternalError("injected deleteJetty failure");
@@ -208,6 +220,7 @@ class PooledFakeAdapter final : public UrmaAdapter {
         std::lock_guard<std::mutex> lock(mutex_);
         if (enforce_retire_state_machine_) {
             auto fake = std::dynamic_pointer_cast<PooledFakeJetty>(jetty);
+            if (fake && fake->reset()) return Status::OK();
             if (!fake || !fake->errorStarted() || !fake->flushFenced()) {
                 ++illegal_reset_attempts_;
                 return Status::InvalidArgument(
@@ -224,7 +237,16 @@ class PooledFakeAdapter final : public UrmaAdapter {
         if (quiesce_failure_) {
             return Status::InternalError("injected fence failure");
         }
+        if (quiesce_failures_remaining_ > 0) {
+            --quiesce_failures_remaining_;
+            return Status::RdmaError("injected quiesce failure");
+        }
         if (auto fake = std::dynamic_pointer_cast<PooledFakeJetty>(jetty)) {
+            if (fake->reset()) {
+                return fake->flushFenced() ? Status::OK()
+                                           : Status::InvalidArgument(
+                                                 "RESET has no fence proof");
+            }
             fake->markErrorStarted();
             fake->markFlushFenced();
         }
@@ -254,6 +276,14 @@ class PooledFakeAdapter final : public UrmaAdapter {
     void failNextDeletes(int count) {
         std::lock_guard<std::mutex> lock(mutex_);
         delete_failures_remaining_ = count;
+    }
+    void failNextQuiesces(int count) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        quiesce_failures_remaining_ = count;
+    }
+    void failNextCreateWithHandle() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        partial_create_failure_ = true;
     }
     // Shape of the G-1 contract violation: what the next createJetty hands
     // back together with an OK status instead of a healthy Jetty.
@@ -301,6 +331,8 @@ class PooledFakeAdapter final : public UrmaAdapter {
     uint32_t next_jetty_id_ = 1;
     int create_failures_remaining_ = 0;
     int delete_failures_remaining_ = 0;
+    int quiesce_failures_remaining_ = 0;
+    bool partial_create_failure_ = false;
     int created_ = 0;
     int deleted_ = 0;
     bool invalid_next_create_ = false;
@@ -1131,6 +1163,177 @@ TEST(UbSendJettyPoolTest, UnpublishedCreationRetirementFencesBeforeReset) {
     EXPECT_EQ(harness.adapter->illegalResetAttempts(), 0);
     EXPECT_EQ(harness.adapter->deleted(), 1);
     EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0u);
+}
+
+TEST(UbSendJettyPoolTest, ResetThenFailedDeleteKeepsProofForRetry) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    harness.adapter->enforceRetireStateMachine(true);
+    LeaseWithCredit grant;
+    ASSERT_TRUE(
+        harness.pool->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1), grant)
+            .ok());
+    ASSERT_TRUE(harness.pool->returnOnce(std::move(grant.lease), true).ok());
+    harness.credits->release(grant.jfc_index, grant.jfc_credit_token);
+    harness.adapter->failNextDeletes(1);
+    EXPECT_FALSE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 1U);
+    ASSERT_TRUE(harness.pool->drainQuarantined().ok());
+    EXPECT_EQ(harness.pool->unprovenCount(), 0U);
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(harness.adapter->illegalResetAttempts(), 0);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0U);
+}
+
+TEST(UbLegacyJettyRetirementTest, PartialCreateKeepsHandleUntilDrain) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    harness.adapter->enforceRetireStateMachine(true);
+    UbSendJettyPool pool(harness.adapter, harness.context, harness.jfcs, {});
+    harness.adapter->failNextCreateWithHandle();
+    harness.adapter->failNextQuiesces(1);
+    std::vector<JettyPtr> handles;
+    std::vector<size_t> indices;
+    EXPECT_FALSE(pool.acquire(1, handles, indices).ok());
+    EXPECT_TRUE(handles.empty());
+    EXPECT_EQ(pool.idleCount(), 1U);
+    EXPECT_EQ(harness.adapter->deleted(), 0);
+    ASSERT_TRUE(pool.drain().ok());
+    EXPECT_EQ(pool.idleCount(), 0U);
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(harness.adapter->illegalResetAttempts(), 0);
+}
+
+TEST(UbLegacyJettyRetirementTest, BatchRollbackResumesFenceAtDrain) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    harness.adapter->enforceRetireStateMachine(true);
+    UbSendJettyPool pool(harness.adapter, harness.context, harness.jfcs, {});
+    harness.adapter->setCreateJettyHook([&] {
+        harness.adapter->failNextCreates(1);
+        harness.adapter->failNextQuiesces(1);
+    });
+    std::vector<JettyPtr> handles;
+    std::vector<size_t> indices;
+    EXPECT_FALSE(pool.acquire(2, handles, indices).ok());
+    EXPECT_EQ(pool.idleCount(), 1U);
+    ASSERT_TRUE(pool.drain().ok());
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(harness.adapter->illegalResetAttempts(), 0);
+}
+
+namespace {
+class ExclusiveTargetFactory final : public UbLocalPortTargetFactory {
+   public:
+    explicit ExclusiveTargetFactory(PoolHarness& harness) : harness_(harness) {}
+    Status createTarget(const UbLocalPortTargetDesc&, JettyPtr& out) override {
+        return harness_.adapter->createJetty(
+            harness_.context, harness_.jfcs[0]->handle(), {}, out);
+    }
+    Status destroyTarget(JettyPtr& target, bool& proven) override {
+        proven = false;
+        if (target.use_count() != 1) {
+            return Status::TooManyRequests("target is still retained");
+        }
+        std::vector<Completion> drained;
+        CHECK_STATUS(harness_.adapter->quiesceJetty(target, 1000, drained));
+        CHECK_STATUS(harness_.adapter->resetJetty(target));
+        CHECK_STATUS(harness_.adapter->deleteJetty(target));
+        proven = true;
+        return Status::OK();
+    }
+
+   private:
+    PoolHarness& harness_;
+};
+}  // namespace
+
+TEST(UbLocalTargetRetirementTest, LastReferencePassesExclusiveHandle) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    harness.adapter->enforceRetireStateMachine(true);
+    NodeTargetQuota::resetRegistryForTest();
+    std::shared_ptr<NodeTargetQuota> quota;
+    ASSERT_TRUE(NodeTargetQuota::acquire(1, quota).ok());
+    auto factory = std::make_shared<ExclusiveTargetFactory>(harness);
+    std::shared_ptr<UbLocalPortTargetRegistry> registry;
+    ASSERT_TRUE(UbLocalPortTargetRegistry::create(quota, factory, registry,
+                                                  harness.budget, "dev0")
+                    .ok());
+    UbLocalPortTargetRef ref;
+    UbTargetAcquireDisposition disposition;
+    const UbLocalPortTargetDesc desc{"port0", 1, "target0", {}};
+    ASSERT_TRUE(
+        registry
+            ->acquire(desc, UbTargetReferenceRole::kEndpoint, ref, disposition)
+            .ok());
+    ASSERT_TRUE(ref.valid());
+    auto external = ref.jetty();
+    ASSERT_TRUE(registry->retirePortTarget("port0", 1).ok());
+    ref = {};
+    EXPECT_FALSE(registry->drainRetained().ok());
+    EXPECT_EQ(quota->snapshot().total_occupied, 1U);
+    external.reset();
+    ASSERT_TRUE(registry->drainRetained().ok());
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(quota->snapshot().total_occupied, 0U);
+    EXPECT_EQ(quota->snapshot().leaked_tickets, 0U);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0U);
+}
+
+TEST(UbLocalTargetRetirementTest,
+     PartialCreationRetainsQuotaAndBudgetForRetry) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16).ok());
+    harness.adapter->enforceRetireStateMachine(true);
+    NodeTargetQuota::resetRegistryForTest();
+    std::shared_ptr<NodeTargetQuota> quota;
+    ASSERT_TRUE(NodeTargetQuota::acquire(1, quota).ok());
+    auto factory = std::make_shared<ExclusiveTargetFactory>(harness);
+    std::shared_ptr<UbLocalPortTargetRegistry> registry;
+    ASSERT_TRUE(UbLocalPortTargetRegistry::create(quota, factory, registry,
+                                                  harness.budget, "dev0")
+                    .ok());
+    harness.adapter->failNextCreateWithHandle();
+    harness.adapter->failNextQuiesces(1);
+    UbLocalPortTargetRef ref;
+    UbTargetAcquireDisposition disposition;
+    EXPECT_FALSE(registry
+                     ->acquire({"port0", 1, "target0", {}},
+                               UbTargetReferenceRole::kEndpoint, ref,
+                               disposition)
+                     .ok());
+    EXPECT_FALSE(ref.valid());
+    EXPECT_EQ(quota->snapshot().total_occupied, 1U);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 1U);
+    ASSERT_TRUE(registry->drainRetained().ok());
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(quota->snapshot().total_occupied, 0U);
+    EXPECT_EQ(quota->snapshot().leaked_tickets, 0U);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0U);
+}
+
+// S2-1 key consistency: JettyOptions carries "is this RM?" in two spellings and
+// a caller may set only one of them (the pooled runtime sets transport_mode,
+// the unpooled runtime sets trans_mode). The PoolKey must therefore be derived
+// from the shared predicate, or the pool that pre-fills a bucket and the
+// business path that leases from it can disagree about the RM bucket while
+// createJetty builds one and the same native Jetty for both.
+TEST(UbSendJettyPoolTest, PoolKeyIgnoresWhichTransportModeSpellingIsSet) {
+    const auto key_of = [](const JettyOptions& options) {
+        return makePoolKey(7, nativeTransportMode(isReliableMessage(options)),
+                           options.priority);
+    };
+    JettyOptions enum_only;  // pooled runtime shape
+    enum_only.transport_mode = JettyTransportMode::kRm;
+    JettyOptions native_only;  // unpooled runtime shape
+    native_only.trans_mode = kUrmaTransportModeRm;
+    JettyOptions rc_default;
+
+    EXPECT_EQ(key_of(enum_only), key_of(native_only));
+    EXPECT_EQ(key_of(enum_only).trans_mode, kUrmaTransportModeRm);
+    EXPECT_EQ(key_of(rc_default).trans_mode, kUrmaTransportModeRc);
+    EXPECT_EQ(key_of(enum_only).context_incarnation, 7u);
 }
 
 TEST(UbSendJettyPoolTest, InvalidArgumentsRejected) {

@@ -39,6 +39,7 @@ class UbSendJettyPool {
                     const ContextPtr& context_handle,
                     std::vector<std::shared_ptr<UbJfc>> jfcs,
                     JettyOptions options);
+    ~UbSendJettyPool();
 
     UbSendJettyPool(const UbSendJettyPool&) = delete;
     UbSendJettyPool& operator=(const UbSendJettyPool&) = delete;

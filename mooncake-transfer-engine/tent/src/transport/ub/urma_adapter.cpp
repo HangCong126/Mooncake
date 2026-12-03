@@ -914,9 +914,19 @@ class RealJetty final : public Jetty {
         return Status::OK();
     }
 
-    void markFlushFenced() noexcept {
+    void markSoftwareSqEmpty() noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
+        software_sq_empty_ = true;
+    }
+
+    Status markFlushFenced(bool marker_seen) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != State::ERROR || !marker_seen || !software_sq_empty_) {
+            return Status::InvalidArgument(
+                "Jetty fence requires ERROR, flush-done and an empty SQ");
+        }
         flush_fenced_ = true;
+        return Status::OK();
     }
 
     bool flushFenced() const noexcept {
@@ -942,8 +952,8 @@ class RealJetty final : public Jetty {
                 "RM Jetties never bind a remote Jetty; every RM work "
                 "request carries an explicit imported target");
         }
-        if (state_ == State::RESET) {
-            return Status::InvalidArgument("cannot bind a reset Jetty");
+        if (state_ == State::ERROR || state_ == State::RESET) {
+            return Status::InvalidArgument("cannot bind a retiring Jetty");
         }
         if (remote_ != nullptr) {
             if (!needs_native_unbind_ || state_ != State::BOUND) {
@@ -1088,10 +1098,15 @@ class RealJetty final : public Jetty {
         attributes.state = URMA_JETTY_STATE_RESET;
         const int rc = urma_modify_jetty(native_, &attributes);
         if (rc != URMA_SUCCESS) {
+            // The transition was legal (ERROR + proven flush), so a provider
+            // rejection may be transient: the handle stays owned and a later
+            // retry may legitimately reissue it. Nothing illegal is resubmitted
+            // by a destructor, which never submits provider transitions.
             return nativeError("urma_modify_jetty", rc);
         }
         state_ = State::RESET;
-        flush_fenced_ = false;
+        // RESET is terminal, never rearmed. Preserve the proven fence so a
+        // delete retry can pass quiesce without trying RESET -> ERROR.
         return Status::OK();
     }
 
@@ -1215,6 +1230,7 @@ class RealJetty final : public Jetty {
     State state_ = State::CREATED;
     bool rm_mode_{false};
     bool flush_fenced_{false};
+    bool software_sq_empty_{false};
     mutable std::mutex mutex_;
 };
 
@@ -1996,9 +2012,10 @@ class RealUrmaAdapter final : public UrmaAdapter {
                 completions.push_back(completion);
             }
         }
+        real_jetty->markSoftwareSqEmpty();
+        CHECK_STATUS(real_jetty->markFlushFenced(flush_done));
         real_jfc->clearFlushDone(real_jetty->id());
         real_jfc->releaseSegmentsForJetty(real_jetty->id());
-        real_jetty->markFlushFenced();
         return Status::OK();
     }
 
@@ -2088,6 +2105,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
         const int count = urma_flush_jetty(
             real_jetty->native(), static_cast<int>(batch), polled.data());
         if (count < 0) return nativeError("urma_flush_jetty", count);
+        if (count == 0) real_jetty->markSoftwareSqEmpty();
         for (int i = 0; i < count; ++i) {
             auto completion = convertCompletion(polled[static_cast<size_t>(i)]);
             if (completion.token == 0) {
@@ -2111,10 +2129,12 @@ class RealUrmaAdapter final : public UrmaAdapter {
         if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
         {
             std::lock_guard<std::mutex> poll_lock(real_jfc->pollMutex());
+            if (real_jetty->flushFenced()) return Status::OK();
+            CHECK_STATUS(real_jetty->markFlushFenced(
+                real_jfc->hasFlushDone(real_jetty->id())));
             real_jfc->clearFlushDone(real_jetty->id());
         }
         real_jfc->releaseSegmentsForJetty(real_jetty->id());
-        real_jetty->markFlushFenced();
         return Status::OK();
     }
 
