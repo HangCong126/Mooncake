@@ -925,15 +925,14 @@ struct UbTransport::Impl {
                         status.ToString()));
                 }
                 // Every drain step runs here, never on a JFC poller and never
-                // on the error-return path. A refused thread degrades to the
-                // synchronous fence instead of terminating the process.
+                // on the error-return path. A refused executor fails install;
+                // it must not enable synchronous runtime retirement.
                 drain_executor = std::make_unique<ub::ThreadedControlExecutor>(
                     "ub-jetty-drain");
                 if (!drain_executor->start()) {
-                    LOG(WARNING)
-                        << "UB cannot start the Jetty drain control executor; "
-                           "falling back to the synchronous retirement fence";
                     drain_executor.reset();
+                    return failInstall(Status::InternalError(
+                        "cannot start the pooled Jetty drain control executor"));
                 }
             }
             std::unordered_set<std::string> configured_devices;
@@ -1023,6 +1022,8 @@ struct UbTransport::Impl {
                     params.jetty_pool.refill_interval_ms;
                 pool_options.retire_timeout_ms =
                     params.jetty_pool.retire_timeout_ms;
+                pool_options.stop_timeout_ms =
+                    params.jetty_pool.stop_timeout_ms;
                 pool_options.cooldown_ms = params.jetty_pool.cooldown_ms;
                 pool_options.quarantine_budget = params.quarantine_budget;
                 pool_options.tombstones = tombstones;
@@ -1035,9 +1036,8 @@ struct UbTransport::Impl {
                     params.observability.verbose_events;
                 pool_options.sample_every =
                     params.observability.leaseSampleEvery();
-                // Asynchronous drain (design §4.4). The chain is only armed
-                // when a control executor exists; otherwise the pool keeps the
-                // synchronous fence and says so once at install.
+                // Asynchronous drain (design §4.4). When requested, executor
+                // startup is mandatory and has already succeeded above.
                 pool_options.async_drain =
                     params.jetty_pool.async_drain && drain_executor != nullptr;
                 pool_options.drain_flush_batch =
@@ -1331,8 +1331,8 @@ struct UbTransport::Impl {
                         return Status::InvalidArgument(
                             "probe manager is gone" LOC_MARK);
                     }
-                    // Quiesce is per probe Jetty, so every completion here
-                    // belongs to the probe namespace.
+                    // Shared-JFC rebuild results go through the JFC inbox.
+                    // This sink serves only an independently owned probe JFC.
                     if (!ub::isProbeToken(completion.token)) {
                         return Status::InvalidArgument(
                             "non-probe completion on a probe lane" LOC_MARK);
@@ -1639,8 +1639,8 @@ struct UbTransport::Impl {
             auto pool = context->pooledSendPool();
             if (!pool) continue;
             pool->beginStop();
-            (void)pool->drainIdle();
-            (void)pool->drainQuarantined();
+            const Status drained = pool->drainIdle();
+            if (!drained.ok()) return drained;
             // The authoritative "was the pool cleanly torn down" verdict is
             // taken by context->shutdown() below, which propagates a non-OK
             // drainIdle() into its first_error. Log it here as well so a retry

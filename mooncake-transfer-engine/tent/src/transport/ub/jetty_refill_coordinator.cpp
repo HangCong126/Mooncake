@@ -28,16 +28,18 @@ JettyRefillCoordinator& JettyRefillCoordinator::instance() {
 Status JettyRefillCoordinator::registerPool(
     const std::shared_ptr<SendJettyPool>& pool, const PoolKey& key) {
     if (!pool || !key.valid()) return Status::InvalidArgument("invalid refill registration");
-    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     std::unique_lock<std::mutex> lock(mutex_);
+    if (pool->stopping()) return Status::TooManyRequests("refill pool stopped");
     for (const auto& entry : registrations_) {
         if (entry->pool == pool.get() && entry->key == key) return Status::OK();
     }
-    if (registrations_.empty()) {
-        cv_.wait(lock, [this] { return !running_; });
-        stopping_ = false;
+    if (!running_) {
         try {
-            thread_ = std::thread([this] { loop(); });
+            // The coordinator has process lifetime. Its one service thread
+            // exits under mutex_ when no registrations remain; no unregister
+            // ever joins it while another pool/provider may be blocked.
+            std::thread thread([this] { loop(); });
+            thread.detach();
             running_ = true;
         } catch (const std::system_error& error) {
             return Status::InternalError("cannot start shared Jetty refill: " + std::string(error.what()));
@@ -51,32 +53,27 @@ Status JettyRefillCoordinator::registerPool(
 }
 
 void JettyRefillCoordinator::unregisterPool(SendJettyPool* pool) {
-    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-    std::unique_lock<std::mutex> lock(mutex_);
-    std::vector<std::shared_ptr<Registration>> removed;
+    std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = registrations_.begin(); it != registrations_.end();) {
         if ((*it)->pool == pool) {
             (*it)->active = false;
-            removed.push_back(*it);
+            if ((*it)->executing) closing_.push_back(*it);
             it = registrations_.erase(it);
         } else {
             ++it;
         }
     }
-    const bool self = thread_.get_id() == std::this_thread::get_id();
-    if (!self) {
-        cv_.wait(lock, [&] {
-            return std::none_of(removed.begin(), removed.end(),
-                                [](const auto& entry) { return entry->executing; });
-        });
-    }
-    if (!registrations_.empty() || !thread_.joinable()) return;
-    stopping_ = true;
     cv_.notify_all();
-    std::thread thread = std::move(thread_);
-    lock.unlock();
-    if (self) thread.detach();
-    else thread.join();
+}
+
+void JettyRefillCoordinator::waitForPool(SendJettyPool* pool) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] {
+        return std::none_of(closing_.begin(), closing_.end(),
+                            [pool](const auto& entry) {
+                                return entry->pool == pool && entry->executing;
+                            });
+    });
 }
 
 void JettyRefillCoordinator::notifyPool(SendJettyPool* pool) {
@@ -91,7 +88,7 @@ void JettyRefillCoordinator::notifyPool(SendJettyPool* pool) {
 
 void JettyRefillCoordinator::loop() {
     std::unique_lock<std::mutex> lock(mutex_);
-    while (!stopping_) {
+    while (!registrations_.empty()) {
         std::shared_ptr<Registration> selected;
         uint64_t delay = 50'000'000;
         const auto now = nowNs();
@@ -99,7 +96,7 @@ void JettyRefillCoordinator::loop() {
             auto entry = registrations_.front();
             registrations_.pop_front();
             registrations_.push_back(entry);
-            if (!entry->active || entry->owner.expired()) continue;
+            if (!entry->active) continue;
             if (entry->dirty || entry->due_ns <= now) {
                 selected = entry;
                 break;
@@ -110,15 +107,23 @@ void JettyRefillCoordinator::loop() {
             cv_.wait_for(lock, std::chrono::nanoseconds(delay));
             continue;
         }
+        auto owner = selected->owner.lock();
+        if (!owner) {
+            registrations_.erase(std::find(registrations_.begin(),
+                                           registrations_.end(), selected));
+            continue;
+        }
         selected->dirty = false;
         selected->executing = true;
-        // The raw access is protected by unregister's execution barrier, not
-        // by a strong pin that could destroy the last pool on this thread.
+        // Keep all callback dependencies alive even when unregister returns
+        // before a stuck provider call. Release the pin outside mutex_.
         lock.unlock();
-        const uint64_t next = selected->pool->refillOne(selected->key);
+        const uint64_t next = owner->refillOne(selected->key);
         lock.lock();
         selected->due_ns = next;
         selected->executing = false;
+        auto closing = std::find(closing_.begin(), closing_.end(), selected);
+        if (closing != closing_.end()) closing_.erase(closing);
         // A pool may be registered while this callback is outside the lock.
         // Move the serviced registration behind those arrivals as well, so
         // it cannot take a second turn before a newly registered key gets one.
@@ -129,6 +134,9 @@ void JettyRefillCoordinator::loop() {
             registrations_.push_back(selected);
         }
         cv_.notify_all();
+        lock.unlock();
+        owner.reset();
+        lock.lock();
     }
     running_ = false;
     cv_.notify_all();

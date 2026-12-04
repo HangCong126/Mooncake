@@ -72,14 +72,13 @@ Status JettyDrainController::beginDrain(const DrainRequest& request) {
         return Status::InvalidArgument(
             "UB Jetty drain requires a closed post gate");
     }
-    if (adapter_ == nullptr || executor_ == nullptr) {
-        return Status::NotImplemented(
-            "UB Jetty drain requires an adapter and a control executor");
-    }
-
     const uint64_t key = drainKey(request.jfc_index, request.lane.jetty_id);
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (adapter_ == nullptr || executor_ == nullptr) {
+            return Status::NotImplemented(
+                "UB Jetty drain requires an adapter and a control executor");
+        }
         if (stop_) {
             return Status::TooManyRequests("UB Jetty drain controller stopped");
         }
@@ -562,8 +561,8 @@ void JettyDrainController::quarantineEntry(
 }
 
 void JettyDrainController::drainSynchronously() {
-    // Waits for an in-progress control tick (bounded: no provider call inside a
-    // tick waits forever), then owns every entry until it returns.
+    // May wait for a provider call in an in-progress tick. The pool runs this
+    // on its pinned shutdown task; the caller's stop budget covers this wait.
     std::lock_guard<std::mutex> pump_lock(pump_mutex_);
     std::vector<std::shared_ptr<DrainEntry>> snapshot;
     {
@@ -683,12 +682,13 @@ bool JettyDrainController::hasPendingLocked() const {
 }
 
 bool JettyDrainController::requestPump(bool immediate) {
+    // Pin the borrowed executor's validity through submit. stop() takes the
+    // same short lock before the transport is allowed to destroy it. Executor
+    // submission never executes a task inline and performs no provider call.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_ || stopping_ || executor_ == nullptr) return false;
     std::atomic<bool>& slot = immediate ? urgent_scheduled_ : tick_scheduled_;
     if (slot.exchange(true, std::memory_order_acq_rel)) return true;
-    if (executor_ == nullptr) {
-        slot.store(false, std::memory_order_release);
-        return false;
-    }
     Status status;
     if (immediate) {
         status = executor_->submit([this] {

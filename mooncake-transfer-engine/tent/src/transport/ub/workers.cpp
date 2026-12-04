@@ -519,11 +519,12 @@ Status UbWorkers::stop() {
         if (!context) continue;
         auto pool = context->pooledSendPool();
         if (!pool) continue;
-        (void)pool->drainIdle();
-        (void)pool->drainQuarantined();
-        // S1-R3: drainIdle() reports what it could not prove and
-        // drainQuarantined() just retried those deletes, so the verdict is the
-        // ownership that actually remains. A non-zero count means a native
+        const Status drained = pool->drainIdle();
+        // Timeout may leave a pinned shutdown task inside the provider or
+        // waiting for the pump. Preserve workers and the entire parent graph
+        // until that same task finishes; do not dispatch/close underneath it.
+        if (!drained.ok()) return drained;
+        // A non-zero count means a native
         // handle, its budget hold or a live lease survived the shutdown
         // barrier; the caller must keep the ownership graph and retry instead
         // of closing the parent JFC under live members.
@@ -3928,7 +3929,7 @@ void UbWorkers::scanTimeouts() {
                 1, std::memory_order_relaxed);
             continue;
         }
-        if (record->pool && record->pool->asyncRetireAvailable()) {
+        if (record->pool) {
             // S1-2 pooled branch: only the claim + registration section is
             // covered by the short registration lock; it never covers a
             // provider call (there is none) and never waits on hardware.
@@ -3945,9 +3946,8 @@ void UbWorkers::scanTimeouts() {
             }
             continue;
         }
-        // Legacy path: unpooled records, and pooled records whose pool has no
-        // asynchronous drain chain attached (direct-pool users keep the
-        // pre-drain synchronous fence, send_jetty_pool.h contract).
+        // Only unpooled records use the legacy timeout fence. A pooled member
+        // without a working controller is isolated, never synchronously fenced.
         legacy.push_back(record);
     }
     if (legacy.empty()) return;
@@ -3974,16 +3974,14 @@ void UbWorkers::registerPooledTimeoutRetire(
         return;
     }
     pooled_async_retire_rejected_.fetch_add(1, std::memory_order_relaxed);
-    // R2/R5: no chain fence proof will arrive for this record - the pool kept
-    // the member (quarantined with its handle, tombstone and budget) but the
-    // registration failed, or the identity is stale (member re-leased / epoch
-    // moved), or the member's chain already ended without a pending fence.
-    // Leaving the record with the provisional timeout mark would strand it
-    // until shutdown, so fall back to the legacy fence job: it quiesces the
-    // leased member's own Jetty on the control executor and settles the record
-    // through the same gate path as before S1. A submit failure inside that
-    // job revokes the provisional mark itself, so a later scan retries.
-    enqueueTimeoutFence(record);
+    // Registration failure is not fence evidence. Keep the provisional
+    // timeout and all request/MR/credit ownership until a real completion or
+    // shutdown proves safety. The pool quarantines a rejected retirement;
+    // never reintroduce quiesce (or an inline fence) on the runtime Poll path.
+    LOG_EVERY_N(WARNING, 100)
+        << "UB pooled timeout isolated after async retire rejection; "
+           "responsibility retained until completion/shutdown: "
+        << begun.ToString();
 }
 
 void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,

@@ -1233,6 +1233,12 @@ void StandaloneProbeResourceProvider::processRetire(
 
         rebuild_status =
             rebuildPortLocked(*port, request.error_epoch, completions);
+        // A shared JFC also carries business WRs and other Jettys' entity
+        // events. Publish even partial failure results to its normal poller,
+        // never to the probe-only completion sink.
+        if (!port->owns_jfc && port->config.shared_jfc) {
+            port->config.shared_jfc->deferCompletions(completions);
+        }
         if (rebuild_status.ok()) {
             publication_epoch = publication_epoch_;
             publication_changed = publication_changed_;

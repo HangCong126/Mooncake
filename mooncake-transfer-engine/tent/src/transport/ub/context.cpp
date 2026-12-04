@@ -184,9 +184,9 @@ Status UbContext::shutdownLocked() {
     if (pooled_send_pool_) {
         pooled_send_pool_->beginStop();
         auto status = pooled_send_pool_->drainIdle();
-        if (!status.ok() && first_error.ok()) first_error = std::move(status);
-        status = pooled_send_pool_->drainQuarantined();
-        if (!status.ok() && first_error.ok()) first_error = std::move(status);
+        // A timed-out shutdown still owns this Context/JFC graph. Nothing
+        // below may close those parents while its task is using them.
+        if (!status.ok()) return status;
     }
     // Every endpoint released its references during endpoint-store teardown;
     // this is the last chance to prove destruction of a target whose unimport

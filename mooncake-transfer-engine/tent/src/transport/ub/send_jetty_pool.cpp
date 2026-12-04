@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace mooncake::tent::ub {
@@ -88,7 +89,6 @@ SendJettyPool::SendJettyPool(std::shared_ptr<UrmaAdapter> adapter,
 
 SendJettyPool::~SendJettyPool() {
     (void)drainIdle();
-    (void)drainQuarantined();
     // Explicit shutdown normally empties these containers. If its caller
     // abandons a failed shutdown, keep the members and budget owner alive.
     std::vector<std::shared_ptr<PoolMember>> pending = std::move(quarantined_);
@@ -129,7 +129,11 @@ void SendJettyPool::notifyAvailable() {
 
 Status SendJettyPool::initialize(const PoolKey& key) {
     std::lock_guard<std::recursive_mutex> lifecycle(refill_lifecycle_mutex_);
+    if (options_.background_delete && !retire_worker_) {
+        return Status::InternalError("Jetty retire executor did not start");
+    }
     const Status filled = prefill(key, options_.initial_size);
+    if (!filled.ok()) return filled;
     if (!options_.background_refill) return filled;
     if (stopping()) return Status::TooManyRequests("pool stopped during prefill");
     const auto owner = weak_from_this().lock();
@@ -138,9 +142,10 @@ Status SendJettyPool::initialize(const PoolKey& key) {
     }
     CHECK_STATUS(JettyRefillCoordinator::instance().registerPool(owner, key));
     refill_registered_ = true;
-    if (!filled.ok()) {
-        LOG(WARNING) << "UB pool prefill failed; shared refill will retry: "
-                     << filled.ToString();
+    if (stopping()) {
+        JettyRefillCoordinator::instance().unregisterPool(this);
+        refill_registered_ = false;
+        return Status::TooManyRequests("pool stopped during registration");
     }
     return Status::OK();
 }
@@ -954,8 +959,8 @@ Status SendJettyPool::beginAsyncRetire(const PooledLeaseIdentity& identity,
             // chain it is registered with, so the scan's registration is
             // satisfied; every other state (quarantined, delete-ready,
             // deleting, destroyed) has no fence left to publish for this
-            // record, and the caller must fall back rather than wait for a
-            // proof that will never arrive.
+            // record. Its request ownership stays retained until a real CQE
+            // or shutdown; it must never fall back to a synchronous fence.
             if (member->state == PoolMemberState::kDraining ||
                 member->state == PoolMemberState::kFlushing) {
                 return Status::OK();
@@ -1028,16 +1033,15 @@ Status SendJettyPool::beginAsyncRetire(const PooledLeaseIdentity& identity,
                 quarantineDrain(member->lane,
                                 "async retire drain begin rejected: " +
                                     begun.ToString());
-            // R2: surface the registration failure. The member is kept and
-            // quarantined either way, but the record that started this retire
-            // is still marked provisionally timed out and no chain proof will
-            // ever settle it; a non-OK return tells the timeout registration
-            // to fall back to the legacy fence job instead of waiting.
+            // Surface the failure without allowing a synchronous fallback.
+            // The record retains its request resources until real evidence.
             (void)quarantined;
             return begun;
         }
     }
-    return Status::OK();
+    return controller ? Status::OK()
+                      : Status::TooManyRequests(
+                            "async retire unavailable; member quarantined");
 }
 
 void SendJettyPool::attachDrainController(
@@ -1416,20 +1420,15 @@ ClaimVerdict SendJettyPool::tryClaimPost(
 }
 
 void SendJettyPool::beginStop() {
-    std::lock_guard<std::recursive_mutex> lifecycle(refill_lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
     }
-    if (refill_registered_) {
-        JettyRefillCoordinator::instance().unregisterPool(this);
-        refill_registered_ = false;
-    }
+    // No lifecycle lock, join or provider wait on this admission-close path.
+    // initialize rechecks stopping after registration to cover their race.
+    JettyRefillCoordinator::instance().unregisterPool(this);
+    refill_registered_ = false;
     setAvailabilityCallback({});
-    // No creation or native destruction may happen on executor threads after
-    // the stop; joining bounds the window in which an executor owns a
-    // provider call. Retirements after this point destroy synchronously.
-    stopWorkers();
 }
 
 bool SendJettyPool::stopping() const {
@@ -1438,14 +1437,79 @@ bool SendJettyPool::stopping() const {
 }
 
 Status SendJettyPool::drainIdle() {
-    // Shutdown barrier: beginStop joins both executor threads, so after this
-    // call no native create/delete runs on an executor thread and the caller
-    // may close the parent JFC safely.
     beginStop();
+    auto owner = weak_from_this().lock();
+    // Destruction/direct stack users cannot transfer ownership to a task.
+    // Explicit transport shutdown always owns a shared pool and uses the
+    // bounded path below; its failure keeps that complete graph alive.
+    if (!owner) return drainIdleImpl();
+
+    std::shared_ptr<ShutdownAttempt> attempt;
+    {
+        std::lock_guard<std::mutex> lock(shutdown_mutex_);
+        if (!shutdown_attempt_) {
+            auto completion = std::make_shared<std::promise<Status>>();
+            attempt = std::make_shared<ShutdownAttempt>();
+            attempt->result = completion->get_future().share();
+            shutdown_attempt_ = attempt;
+            shutdown_inflight_.store(true, std::memory_order_release);
+            try {
+                std::thread([owner, completion]() mutable {
+                    Status result;
+                    try {
+                        result = owner->drainIdleImpl();
+                    } catch (const std::exception& error) {
+                        result = Status::InternalError(
+                            std::string("Jetty pool shutdown failed: ") +
+                            error.what());
+                    } catch (...) {
+                        result = Status::InternalError(
+                            "Jetty pool shutdown failed with unknown exception");
+                    }
+                    owner->shutdown_inflight_.store(false,
+                                                   std::memory_order_release);
+                    // No task-owned pool reference may survive publication
+                    // of success: the caller may close the parent graph next.
+                    owner.reset();
+                    completion->set_value(std::move(result));
+                }).detach();
+            } catch (const std::system_error& error) {
+                shutdown_inflight_.store(false, std::memory_order_release);
+                shutdown_attempt_.reset();
+                return Status::InternalError(
+                    std::string("cannot start Jetty pool shutdown: ") +
+                    error.what());
+            }
+        } else {
+            attempt = shutdown_attempt_;
+        }
+    }
+    if (attempt->result.wait_for(std::chrono::milliseconds(
+            options_.stop_timeout_ms)) != std::future_status::ready) {
+        return Status::TooManyRequests(
+            "Jetty pool stop budget expired; shutdown work and ownership "
+            "remain retained for retry");
+    }
+    const Status result = attempt->result.get();
+    {
+        std::lock_guard<std::mutex> lock(shutdown_mutex_);
+        if (shutdown_attempt_ == attempt) shutdown_attempt_.reset();
+    }
+    return result;
+}
+
+Status SendJettyPool::drainIdleImpl() {
+    // These potentially unbounded waits run only on the pinned shutdown task,
+    // outside the caller's stop budget and outside all process-wide locks.
+    JettyRefillCoordinator::instance().waitForPool(this);
+    std::lock_guard<std::recursive_mutex> lifecycle(refill_lifecycle_mutex_);
     // Shutdown fallback (design §11.3): every in-flight asynchronous drain
     // degrades to the synchronous quiesce fence, and only a proven fence is
     // allowed to release the member. Leftover entries are quarantined below.
     if (auto controller = drainController()) controller->drainSynchronously();
+    // The pump is now fenced, so it cannot enqueue into a worker being joined
+    // or reset. Join only after the last controller-to-pool callback.
+    stopWorkers();
     std::vector<std::shared_ptr<PoolMember>> to_destroy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1477,6 +1541,7 @@ Status SendJettyPool::drainIdle() {
         }
     }
     destroyRetired(std::move(to_destroy));
+    CHECK_STATUS(drainQuarantinedImpl());
 
     // Post-condition (design §11, RC-03): the shutdown barrier only counts as a
     // success when nothing is left whose destruction is unproven: a quarantined
@@ -1486,7 +1551,11 @@ Status SendJettyPool::drainIdle() {
     // a scheduled retry, and a transient provider "busy" must not turn an
     // otherwise clean shutdown into a failure. The verdict is taken after
     // destroyRetired() so a delete that fails just now is classified first.
-    const size_t unproven = unprovenCount();
+    size_t unproven;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        unproven = unprovenLocked().total();
+    }
     if (unproven == 0) return Status::OK();
     // Fail closed: every handle, tombstone and budget charge stays owned so the
     // caller keeps the ownership graph and retries instead of closing the
@@ -1501,7 +1570,8 @@ Status SendJettyPool::drainIdle() {
 
 size_t SendJettyPool::unprovenCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return unprovenLocked().total();
+    return unprovenLocked().total() +
+           (shutdown_inflight_.load(std::memory_order_acquire) ? 1 : 0);
 }
 
 SendJettyPool::UnprovenCounts SendJettyPool::unprovenLocked() const {
@@ -1521,6 +1591,13 @@ SendJettyPool::UnprovenCounts SendJettyPool::unprovenLocked() const {
 }
 
 Status SendJettyPool::drainQuarantined() {
+    // During stop this must share the same budget and task as idle cleanup;
+    // never run a second native cleanup alongside a timed-out attempt.
+    if (stopping()) return drainIdle();
+    return drainQuarantinedImpl();
+}
+
+Status SendJettyPool::drainQuarantinedImpl() {
     std::vector<std::shared_ptr<PoolMember>> candidates;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1559,11 +1636,14 @@ void SendJettyPool::startWorkers() {
 }
 
 void SendJettyPool::stopWorkers() {
-    if (retire_worker_) {
-        retire_worker_->stop();
-        retire_worker_.reset();
+    std::unique_ptr<JettyRetireWorker> worker;
+    {
+        // Diagnostics and retirement enqueue inspect this pointer under the
+        // pool lock. Remove it there, but never hold that lock across join.
+        std::lock_guard<std::mutex> lock(mutex_);
+        worker = std::move(retire_worker_);
     }
-
+    if (worker) worker->stop();
 }
 
 std::optional<BudgetDeviceSnapshot> SendJettyPool::budgetSnapshot() const {

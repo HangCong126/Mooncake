@@ -1975,6 +1975,14 @@ class RealUrmaAdapter final : public UrmaAdapter {
                 auto completion = convertCompletion(native);
                 if (completion.token != 0) {
                     real_jfc->releaseSegment(completion.token);
+                }
+                // A lifecycle fence owns only this Jetty. Keep foreign WRs
+                // and entity events on their JFC's normal dispatch path;
+                // caching FLUSH_ERR_DONE alone does not notify its controller.
+                if (native.local_id != real_jetty->id()) {
+                    std::vector<Completion> deferred{completion};
+                    real_jfc->deferCompletions(deferred);
+                } else if (completion.token != 0) {
                     completions.push_back(completion);
                 }
             }

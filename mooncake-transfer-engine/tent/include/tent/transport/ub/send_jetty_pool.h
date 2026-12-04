@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -320,6 +321,9 @@ struct SendJettyPoolOptions {
     // ERROR + flush-done + software flush) in synchronous mode, and the total
     // from beginDrain() to DELETE_READY in asynchronous mode (design §10.1).
     uint32_t retire_timeout_ms = 1000;
+    // Caller wait budget for an explicit shutdown attempt, including refill,
+    // executor joins and provider/pump waits. Expiry retains the running task.
+    uint32_t stop_timeout_ms = 1000;
     // Asynchronous drain chain (design §4.4). Enabled only when the transport
     // attaches a JettyDrainController; a pool without one always retires
     // synchronously, so direct-pool users keep the pre-drain behavior.
@@ -505,13 +509,10 @@ class SendJettyPool final
     //   OK               retirement started, or the member is already in a
     //                    chain whose fence proof is still pending (idempotent
     //                    no-op: kDraining/kFlushing)
-    //   TooManyRequests  the member was kept (quarantined with its handle,
-    //                    tombstone and budget - the identity is honored), but
-    //                    no chain fence proof will ever arrive for its record
-    //                    (drain registration failed, or the chain already
-    //                    ended without publishing one). The caller must fall
-    //                    back to another fence for the record instead of
-    //                    waiting for a proof that will never come
+    //   TooManyRequests  the member is kept isolated with its handle,
+    //                    tombstone and budget. Request responsibility remains
+    //                    until a real CQE or shutdown proves safety; never
+    //                    fall back to a synchronous runtime fence.
     //   InvalidArgument  the identity is stale (member re-leased, epoch or
     //                    generation moved): the caller keeps the record's
     //                    timeout mark as-is, it is not fence evidence
@@ -526,9 +527,8 @@ class SendJettyPool final
     void attachDrainController(
         std::shared_ptr<JettyDrainController> controller);
     [[nodiscard]] std::shared_ptr<JettyDrainController> drainController() const;
-    // S1-2: true when a pooled timeout may start the two-phase retirement
-    // (an asynchronous drain chain is attached). Pools without one (direct
-    // users, tests) keep the legacy synchronous timeout fence.
+    // True when an asynchronous drain chain is attached. Pooled timeouts
+    // without one are isolated and retain responsibility until shutdown.
     [[nodiscard]] bool asyncRetireAvailable() const;
 
     // Controller -> pool verdicts. They run on the control executor thread and
@@ -550,18 +550,16 @@ class SendJettyPool final
     // eventual delete still sees use_count()==1.
     [[nodiscard]] JettyPtr drainJettyFor(const PoolLaneKey& lane) const;
 
-    // Stops new leases/creations and joins both background executors (when
-    // enabled), draining any pending asynchronous deletes synchronously.
-    // Outstanding leases still settle through returnOnce()/retireFaulted();
-    // their members are retired synchronously, never reused.
+    // Closes leases/creations and unregisters refill without waiting for a
+    // provider. drainIdle supplies the bounded, retryable completion barrier.
     void beginStop();
     [[nodiscard]] bool stopping() const;
 
-    // Deletes every idle member and acts as the shutdown barrier for the
-    // background executors: the refill and delete threads are joined before
-    // any native destruction here, so the caller may close the parent JFC
-    // afterwards. Precondition (RC-03): every posting/polling consumer must
-    // already be stopped (workers->stop()).
+    // Runs shutdown work with a strong pool pin and waits at most
+    // stop_timeout_ms. Timeout keeps the same work and ownership graph alive;
+    // retry waits for that attempt rather than starting concurrent cleanup.
+    // Only OK authorizes releasing the parent graph. Posting/polling consumers
+    // must already be stopped (workers->stop()).
     //
     // Returns OK only when nothing is left whose destruction is unproven:
     // quarantined or retained members still own their native handle and budget
@@ -691,6 +689,8 @@ class SendJettyPool final
     void notifyAvailable();
     void startWorkers();
     void stopWorkers();
+    Status drainIdleImpl();
+    Status drainQuarantinedImpl();
 
     const std::shared_ptr<UrmaAdapter> adapter_;
     const ContextPtr context_handle_;
@@ -732,7 +732,13 @@ class SendJettyPool final
     std::unique_ptr<JettyRetireWorker> retire_worker_;
     // Serializes install/prefill with the stop barrier (never the pool lock).
     std::recursive_mutex refill_lifecycle_mutex_;
-    bool refill_registered_ = false;
+    std::atomic<bool> refill_registered_{false};
+    struct ShutdownAttempt {
+        std::shared_future<Status> result;
+    };
+    std::mutex shutdown_mutex_;
+    std::shared_ptr<ShutdownAttempt> shutdown_attempt_;
+    std::atomic<bool> shutdown_inflight_{false};
     mutable std::mutex availability_mutex_;
     std::function<void()> availability_callback_;
     // Null means "not attached": every retirement uses the synchronous fence.
