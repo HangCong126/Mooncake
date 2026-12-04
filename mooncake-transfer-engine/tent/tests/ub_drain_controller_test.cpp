@@ -1002,19 +1002,31 @@ TEST(UbJettyDrainControllerTest,
     ASSERT_TRUE(harness.pool().tryLease(DrainHarness::key(),
                                         AttemptKey{1, 504, 1}, grant)
                     .ok());
-    ASSERT_TRUE(
-        harness.pool().beginAsyncRetire(grant.identity, "slice timeout").ok());
+    const auto status =
+        harness.pool().beginAsyncRetire(grant.identity, "slice timeout");
+    ASSERT_TRUE(status.IsTooManyRequests()) << status.ToString();
     const auto stats = harness.pool().stats();
     EXPECT_EQ(stats.in_use_members, 0U);
     EXPECT_EQ(stats.quarantined_members, 1U);
     EXPECT_EQ(stats.async_retire_begun, 1U);
     EXPECT_EQ(harness.adapter().liveJettyCount(), 1U);
+    EXPECT_EQ(stats.tombstone_entries, 1U);
+    EXPECT_EQ(harness.budget().snapshot(DrainHarness::kDeviceKey).total_jetties,
+              1U);
+    EXPECT_EQ(harness.adapter().quiesceCalls(), 0U);
+    EXPECT_EQ(harness.adapter().modifyErrorCalls(), 0U);
+    EXPECT_EQ(harness.adapter().deleteJettyCalls(), 0U);
     // The registration failure path (S1-4) keeps the responsibility.
     EXPECT_EQ(stats.leaked_leases, 0U);
 
     ASSERT_TRUE(
         harness.pool().returnOnce(std::move(grant.lease), true).ok());
     EXPECT_EQ(harness.pool().stats().async_retire_settled, 1U);
+    EXPECT_EQ(harness.pool().stats().idle_members, 0U);
+    EXPECT_EQ(harness.pool().stats().quarantined_members, 1U);
+    EXPECT_EQ(harness.pool().stats().leaked_leases, 0U);
+    harness.pool().creditLedger()->release(grant.jfc_index,
+                                           grant.jfc_credit_token);
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,9 +1242,21 @@ TEST(UbJettyDrainControllerTest,
     EXPECT_EQ(stats.quarantined_members, 1U);
     EXPECT_EQ(stats.delete_consumed, 1U);
     EXPECT_EQ(stats.tombstone_insert_failures, 1U);
+    EXPECT_EQ(harness.adapter().deleteJettyCalls(), 1U);
     EXPECT_EQ(harness.adapter().liveJettyCount(), 0U);
     auto snapshot = harness.budget().snapshot(DrainHarness::kDeviceKey);
     EXPECT_EQ(snapshot.total_jetties, 1U);
+
+    // Another explicit pass while the table is still full retries bookkeeping
+    // once. It must neither repeat native deletion nor return the budget.
+    EXPECT_FALSE(harness.pool().drainQuarantined().ok());
+    stats = harness.pool().stats();
+    EXPECT_EQ(stats.delete_consumed, 1U);
+    EXPECT_EQ(stats.tombstone_insert_failures, 2U);
+    EXPECT_EQ(stats.quarantined_members, 1U);
+    EXPECT_EQ(harness.adapter().deleteJettyCalls(), 1U);
+    EXPECT_EQ(harness.budget().snapshot(DrainHarness::kDeviceKey).total_jetties,
+              1U);
 
     // Free one table slot and retry: the pure bookkeeping pass proves the
     // destruction again (the handle is already gone), erases the entry and
@@ -1242,6 +1266,10 @@ TEST(UbJettyDrainControllerTest,
     ASSERT_TRUE(harness.pool().drainQuarantined().ok());
     stats = harness.pool().stats();
     EXPECT_EQ(stats.quarantined_members, 0U);
+    EXPECT_EQ(stats.delete_consumed, 1U);
+    EXPECT_EQ(stats.tombstone_insert_failures, 2U);
+    EXPECT_EQ(harness.adapter().deleteJettyCalls(), 1U);
+    EXPECT_EQ(stats.budget_release_anomalies, 0U);
     snapshot = harness.budget().snapshot(DrainHarness::kDeviceKey);
     EXPECT_EQ(snapshot.total_jetties, 0U);
 }
