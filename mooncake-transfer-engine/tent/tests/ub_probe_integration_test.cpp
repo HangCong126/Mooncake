@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 // W1c integration tests (design §14.2 #12): the three UbWorkers seams —
-//   * probe completion queues are polled before business queues,
+//   * independent probe queues have one poller isolated from business queues,
 //   * probe tokens are dispatched by namespace, including on the quiesce and
 //     timeout-scan completion paths,
 //   * business completions feed the probe health state machine,
@@ -24,11 +24,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -53,6 +57,27 @@
 namespace mooncake {
 namespace tent {
 namespace ub {
+
+class UbProbeWorkersTestPeer {
+   public:
+    static bool probeThreadStarted(const UbWorkers& workers) {
+        return workers.probe_polling_thread_.joinable();
+    }
+    static bool threadsJoined(const UbWorkers& workers) {
+        return workers.posting_threads_.empty() &&
+               workers.polling_threads_.empty() && !probeThreadStarted(workers);
+    }
+    static bool hasControlExecutor(const UbWorkers& workers) {
+        return workers.control_executor_ != nullptr;
+    }
+    static uint32_t idleWaitUs(const UbWorkers& workers) {
+        return workers.probeIdleWaitUs();
+    }
+    static void failProbeThreadStart() {
+        UbWorkers::fail_probe_poller_start_for_test_ = true;
+    }
+};
+
 namespace {
 
 using namespace fake;
@@ -111,6 +136,7 @@ struct ProbeWorkersEnv {
     std::shared_ptr<FakeJfc> probe_jfc = std::make_shared<FakeJfc>();
     std::shared_ptr<FakeJetty> probe_jetty =
         std::make_shared<FakeJetty>(301, probe_jfc);
+    std::vector<std::shared_ptr<FakeJfc>> probe_jfcs;
     std::unique_ptr<ProbeLinkManager> plm;
     std::unique_ptr<UbWorkers> workers;
     PathVersion version;
@@ -119,13 +145,23 @@ struct ProbeWorkersEnv {
 
     bool initialize(
         bool dedicated_probe_jfc = true,
-        RemoteScopeScenario scope_scenario = RemoteScopeScenario::kSingle) {
+        RemoteScopeScenario scope_scenario = RemoteScopeScenario::kSingle,
+        size_t business_jfc_count = 1, size_t probe_jfc_count = 1,
+        uint32_t poller_count = 1) {
         for (size_t i = 0; i < source.size(); ++i) {
             source[i] = static_cast<char>(i + 1);
         }
         if (!adapter->initialize().ok()) return false;
-        context = std::make_shared<UbContext>(0, fakeDevice(), adapter);
-        if (!context->initialize(1, JfcOptions{}).ok()) return false;
+        auto device = fakeDevice();
+        // Legacy business slots each account for two native JFCs. Give the
+        // multi-queue fixture enough capacity for its requested test layout.
+        device.capabilities.max_jfc = std::max<uint32_t>(
+            device.capabilities.max_jfc,
+            static_cast<uint32_t>(2 * business_jfc_count + probe_jfc_count));
+        context = std::make_shared<UbContext>(0, device, adapter);
+        if (!context->initialize(business_jfc_count, JfcOptions{}).ok()) {
+            return false;
+        }
         std::vector<UbContextPtr> contexts{context};
         buffers = std::make_unique<UbBufferManager>(adapter, contexts);
 
@@ -244,20 +280,25 @@ struct ProbeWorkersEnv {
 
         UbParams params;
         params.worker_count = 1;
-        params.poller_count = 1;
+        params.poller_count = poller_count;
         params.slice_size = 64;
         params.max_retries = 0;
         params.slice_timeout_ms = 500;
+        std::vector<ProbeJfcSlot> probe_slots;
+        if (dedicated_probe_jfc) {
+            for (size_t i = 0; i < probe_jfc_count; ++i) {
+                auto jfc = i == 0 ? probe_jfc : std::make_shared<FakeJfc>();
+                probe_jfcs.push_back(jfc);
+                probe_slots.push_back(ProbeJfcSlot{0, std::move(jfc)});
+            }
+        }
         workers = std::make_unique<UbWorkers>(
             adapter, contexts, topology, manager.get(), buffers.get(), &rails,
             &quota, params, makeResolver(),
             [this](const std::shared_ptr<UbEndpoint>& endpoint) {
                 if (endpoints) (void)endpoints->retire(endpoint);
             },
-            LocalDeviceFailureHandler{}, plm.get(),
-            dedicated_probe_jfc
-                ? std::vector<ProbeJfcSlot>{ProbeJfcSlot{0, probe_jfc}}
-                : std::vector<ProbeJfcSlot>{});
+            LocalDeviceFailureHandler{}, plm.get(), std::move(probe_slots));
         return true;
     }
 
@@ -296,6 +337,19 @@ struct ProbeWorkersEnv {
         return task;
     }
 
+    std::shared_ptr<ProbeRecord> postProbe() {
+        const auto now = steadyNowNs();
+        plm->onBusinessPathError(version.path, BusinessErrorKind::kPathFault,
+                                 now);
+        const auto actions = plm->pendingActions(now);
+        if (actions.empty()) return nullptr;
+        auto record = plm->beginPost(actions.front(), makeProbeToken(1), now);
+        if (record) {
+            plm->onPostResult(record, ProbePostOutcome::kAccepted, now);
+        }
+        return record;
+    }
+
     void shutdown() {
         if (workers) {
             EXPECT_TRUE(workers->stop().ok());
@@ -321,33 +375,272 @@ struct ProbeWorkersEnv {
     pt::RecordingReportSink reports;
 };
 
+// The observer retains only State. Even an ASSERT failure releases a blocked
+// callback before the environment joins its pollers during destruction.
+class ScopedPollBlock {
+   public:
+    struct State {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered = false;
+        bool released = false;
+    };
+    ~ScopedPollBlock() { release(); }
+    std::function<void()> observer() const {
+        return [state = state_] {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->entered = true;
+            state->cv.notify_all();
+            state->cv.wait(lock, [&] { return state->released; });
+        };
+    }
+    bool waitEntered() {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        return state_->cv.wait_for(lock, std::chrono::seconds(3),
+                                   [&] { return state_->entered; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->released = true;
+        state_->cv.notify_all();
+    }
+
+   private:
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+TEST(UbProbeIntegrationTest, AllIndependentProbeJfcsShareOneSeparatePoller) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize(true, RemoteScopeScenario::kSingle, 3, 3, 2));
+    struct Observations {
+        std::mutex mutex;
+        std::array<std::set<std::thread::id>, 3> business, probe;
+    };
+    auto seen = std::make_shared<Observations>();
+    for (size_t i = 0; i < 3; ++i) {
+        auto business =
+            std::dynamic_pointer_cast<FakeJfc>(env.context->jfc(i)->handle());
+        ASSERT_NE(business, nullptr);
+        business->setPollObserver([seen, i] {
+            std::lock_guard<std::mutex> lock(seen->mutex);
+            seen->business[i].insert(std::this_thread::get_id());
+        });
+        env.probe_jfcs[i]->setPollObserver([seen, i] {
+            std::lock_guard<std::mutex> lock(seen->mutex);
+            seen->probe[i].insert(std::this_thread::get_id());
+        });
+    }
+    ASSERT_TRUE(env.workers->start().ok());
+    ASSERT_TRUE(pt::waitUntil([&] {
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        for (size_t i = 0; i < 3; ++i) {
+            if (seen->business[i].empty() || seen->probe[i].empty())
+                return false;
+        }
+        return true;
+    }));
+    ASSERT_TRUE(env.workers->stop().ok());
+    std::set<std::thread::id> business_ids, probe_ids;
+    for (size_t i = 0; i < 3; ++i) {
+        business_ids.insert(seen->business[i].begin(), seen->business[i].end());
+        probe_ids.insert(seen->probe[i].begin(), seen->probe[i].end());
+    }
+    ASSERT_EQ(probe_ids.size(), 1U);
+    EXPECT_EQ(business_ids.size(), 2U);
+    EXPECT_EQ(business_ids.count(*probe_ids.begin()), 0U);
+    EXPECT_TRUE(UbProbeWorkersTestPeer::threadsJoined(*env.workers));
+    EXPECT_TRUE(env.workers->stop().ok());
+}
+
+TEST(UbProbeIntegrationTest, BlockedBusinessPollDoesNotBlockProbeDispatch) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize());
+    ScopedPollBlock blocked;
+    auto business =
+        std::dynamic_pointer_cast<FakeJfc>(env.context->jfc(0)->handle());
+    ASSERT_NE(business, nullptr);
+    business->setPollObserver(blocked.observer());
+    ASSERT_TRUE(env.workers->start().ok());
+    ASSERT_TRUE(blocked.waitEntered());
+    auto record = env.postProbe();
+    ASSERT_NE(record, nullptr);
+    // Exercise the shared deferred-dispatch seam as well as native polling.
+    std::vector<Completion> completions{Completion{CompletionCategory::SUCCESS,
+                                                   0, record->core.token, 1,
+                                                   env.probe_jetty->id()}};
+    env.probe_jfc->deferCompletions(completions);
+    ASSERT_TRUE(pt::waitUntil([&] { return env.plm->inflightCount() == 0; }));
+    EXPECT_EQ(env.plm->stats().probe_success, 1U);
+    blocked.release();
+    env.shutdown();
+}
+
+TEST(UbProbeIntegrationTest, BusyProbeJfcYieldsAfterOneBoundedBatch) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize(true, RemoteScopeScenario::kSingle, 1, 2));
+    for (uint64_t token = 1; token <= 130; ++token) {
+        env.probe_jfcs[0]->push(Completion{CompletionCategory::SUCCESS, 0,
+                                           makeProbeToken(token), 1, 301});
+    }
+    struct Observation {
+        std::atomic<bool> seen{false};
+        std::atomic<uint64_t> preceding_completions{0};
+    };
+    auto observed = std::make_shared<Observation>();
+    env.probe_jfcs[1]->setPollObserver([observed, manager = env.plm.get()] {
+        if (!observed->seen.exchange(true)) {
+            observed->preceding_completions.store(
+                manager->stats().probe_unknown_token);
+        }
+    });
+    ASSERT_TRUE(env.workers->start().ok());
+    ASSERT_TRUE(pt::waitUntil(
+        [&] { return env.plm->stats().probe_unknown_token == 130; }));
+    ASSERT_TRUE(env.workers->stop().ok());
+    EXPECT_EQ(observed->preceding_completions.load(), 64U);
+}
+
+TEST(UbProbeIntegrationTest, BlockedProbePollDoesNotBlockBusinessCompletion) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize());
+    ScopedPollBlock blocked;
+    env.probe_jfc->setPollObserver(blocked.observer());
+    ASSERT_TRUE(env.workers->start().ok());
+    ASSERT_TRUE(blocked.waitEntered());
+    auto task = env.submitWrite();
+    ASSERT_NE(task, nullptr);
+    ASSERT_TRUE(
+        pt::waitUntil([&] { return task->transferStatus().s != PENDING; }));
+    EXPECT_EQ(task->transferStatus().s, COMPLETED);
+    blocked.release();
+    env.shutdown();
+}
+
+TEST(UbProbeIntegrationTest, ProbeIdleWaitDependsOnlyOnProbeInflightRecords) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize());
+    EXPECT_EQ(UbProbeWorkersTestPeer::idleWaitUs(*env.workers), 1000U);
+    auto record = env.postProbe();
+    ASSERT_NE(record, nullptr);
+    EXPECT_EQ(UbProbeWorkersTestPeer::idleWaitUs(*env.workers), 20U);
+    ASSERT_TRUE(env.plm->onProbeCompletion(
+        Completion{CompletionCategory::SUCCESS, 0, record->core.token, 1,
+                   env.probe_jetty->id()}));
+    EXPECT_EQ(UbProbeWorkersTestPeer::idleWaitUs(*env.workers), 1000U);
+}
+
+TEST(UbProbeIntegrationTest, ProbeThreadStartFailureRollsBackAndCanRetry) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize());
+    UbProbeWorkersTestPeer::failProbeThreadStart();
+    EXPECT_FALSE(env.workers->start().ok());
+    EXPECT_TRUE(UbProbeWorkersTestPeer::threadsJoined(*env.workers));
+    EXPECT_FALSE(UbProbeWorkersTestPeer::hasControlExecutor(*env.workers));
+    ASSERT_TRUE(env.workers->start().ok());
+    EXPECT_TRUE(UbProbeWorkersTestPeer::probeThreadStarted(*env.workers));
+    env.shutdown();
+}
+
+TEST(UbProbeIntegrationTest, ProbeThreadStartFailurePreservesBorrowedExecutor) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize());
+    auto executor = std::make_shared<ThreadedControlExecutor>("test-borrowed");
+    ASSERT_TRUE(executor->start());
+    env.workers->setControlExecutor(executor);
+    UbProbeWorkersTestPeer::failProbeThreadStart();
+    EXPECT_FALSE(env.workers->start().ok());
+    EXPECT_TRUE(UbProbeWorkersTestPeer::threadsJoined(*env.workers));
+    EXPECT_TRUE(UbProbeWorkersTestPeer::hasControlExecutor(*env.workers));
+    EXPECT_TRUE(executor->running());
+    env.shutdown();
+    executor->stop();
+}
+
+TEST(UbProbeIntegrationTest, ProbeCompletionDuringStopDrainsBeforePollerJoin) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize());
+    ASSERT_TRUE(env.workers->start().ok());
+    auto record = env.postProbe();
+    ASSERT_NE(record, nullptr);
+    std::promise<void> draining;
+    auto entered = draining.get_future();
+    env.plm->setSchedulerStopHook([&] { draining.set_value(); });
+    auto stopped =
+        std::async(std::launch::async, [&] { return env.workers->stop(); });
+    EXPECT_EQ(entered.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    env.probe_jfc->push(Completion{CompletionCategory::SUCCESS, 0,
+                                   record->core.token, 1,
+                                   env.probe_jetty->id()});
+    EXPECT_TRUE(stopped.get().ok());
+    EXPECT_EQ(env.plm->stats().probe_success, 1U);
+    EXPECT_TRUE(UbProbeWorkersTestPeer::threadsJoined(*env.workers));
+    env.plm->setSchedulerStopHook({});
+    env.shutdown();
+}
+
+TEST(UbProbeIntegrationTest, FenceFailureKeepsBothPollersForStopRetry) {
+    ProbeWorkersEnv env;
+    ASSERT_TRUE(env.initialize());
+    ASSERT_TRUE(env.workers->start().ok());
+    env.adapter->holdNextCompletion();
+    auto task = env.submitWrite();
+    ASSERT_NE(task, nullptr);
+    ASSERT_TRUE(
+        pt::waitUntil([&] { return env.adapter->pendingCount() == 1; }));
+    auto record = env.postProbe();
+    ASSERT_NE(record, nullptr);
+    env.adapter->failNextQuiesce();
+    EXPECT_FALSE(env.workers->stop().ok());
+    EXPECT_TRUE(UbProbeWorkersTestPeer::probeThreadStarted(*env.workers));
+    const auto business =
+        std::dynamic_pointer_cast<FakeJfc>(env.context->jfc(0)->handle());
+    ASSERT_NE(business, nullptr);
+    const auto polls = business->pollCount();
+    env.probe_jfc->push(Completion{CompletionCategory::SUCCESS, 0,
+                                   record->core.token, 1,
+                                   env.probe_jetty->id()});
+    ASSERT_TRUE(pt::waitUntil([&] {
+        return env.plm->inflightCount() == 0 && business->pollCount() > polls;
+    }));
+    EXPECT_TRUE(env.workers->stop().ok());
+    EXPECT_TRUE(UbProbeWorkersTestPeer::threadsJoined(*env.workers));
+    env.shutdown();
+}
+
 TEST(UbProbeIntegrationTest,
      BusinessFailureCreatesCampaignAndProbeJfcRecovers) {
     ProbeWorkersEnv env;
     ASSERT_TRUE(env.initialize());
 
-    // Observe the polling order: probe slots must be polled before business
-    // slots in every round (design §11.1).
-    std::mutex order_mutex;
-    std::vector<std::string> order;
-    auto record_order = [&](const char* role) {
-        std::lock_guard<std::mutex> lock(order_mutex);
-        if (order.size() < 4) order.emplace_back(role);
+    // Independent queues are serviced by different threads; neither side
+    // depends on a global probe-before-business ordering anymore.
+    struct Observations {
+        std::mutex mutex;
+        std::set<std::thread::id> probe, business;
     };
-    env.probe_jfc->setPollObserver([&] { record_order("probe"); });
+    auto seen = std::make_shared<Observations>();
+    auto record_order = [seen](bool probe) {
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        (probe ? seen->probe : seen->business)
+            .insert(std::this_thread::get_id());
+    };
+    env.probe_jfc->setPollObserver([record_order] { record_order(true); });
     auto business_jfc =
         std::dynamic_pointer_cast<FakeJfc>(env.context->jfc(0)->handle());
     ASSERT_NE(business_jfc, nullptr);
-    business_jfc->setPollObserver([&] { record_order("business"); });
+    business_jfc->setPollObserver([record_order] { record_order(false); });
 
     ASSERT_TRUE(env.workers->start().ok());
     ASSERT_TRUE(pt::waitUntil([&] {
-        std::lock_guard<std::mutex> lock(order_mutex);
-        return !order.empty();
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        return !seen->probe.empty() && !seen->business.empty();
     }));
     {
-        std::lock_guard<std::mutex> lock(order_mutex);
-        EXPECT_EQ(order.front(), "probe");
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        EXPECT_EQ(seen->probe.size(), 1U);
+        EXPECT_EQ(seen->business.size(), 1U);
+        EXPECT_NE(*seen->probe.begin(), *seen->business.begin());
     }
 
     // A real business completion failure must feed the health state machine
@@ -393,6 +686,7 @@ TEST(UbProbeIntegrationTest, SharedModeRoutesProbeCompletionOnBusinessJfc) {
     // business queue and must still be routed by token namespace first.
     ASSERT_TRUE(env.initialize(/*dedicated_probe_jfc=*/false));
     ASSERT_TRUE(env.workers->start().ok());
+    EXPECT_FALSE(UbProbeWorkersTestPeer::probeThreadStarted(*env.workers));
 
     env.adapter->failNextCompletion(CompletionCategory::REMOTE_PATH_ERROR);
     auto task = env.submitWrite();
@@ -426,8 +720,16 @@ TEST(UbProbeIntegrationTest, SharedModeRoutesProbeCompletionOnBusinessJfc) {
 TEST(UbProbeIntegrationTest, ProbeJfcPollFailureDisablesProbePaths) {
     ProbeWorkersEnv env;
     ASSERT_TRUE(env.initialize());
+    ScopedPollBlock blocked;
+    const auto business =
+        std::dynamic_pointer_cast<FakeJfc>(env.context->jfc(0)->handle());
+    ASSERT_NE(business, nullptr);
+    business->setPollObserver(blocked.observer());
     ASSERT_TRUE(env.workers->start().ok());
+    ASSERT_TRUE(blocked.waitEntered());
 
+    // With the business callback held, the next failing poll must belong to
+    // the independent probe poller, rather than racing either role.
     env.adapter->failNextPoll();
     ASSERT_TRUE(pt::waitUntil([&] {
         return pt::healthOf(*env.plm, env.version).health ==
@@ -435,6 +737,7 @@ TEST(UbProbeIntegrationTest, ProbeJfcPollFailureDisablesProbePaths) {
     }));
     EXPECT_TRUE(pt::healthOf(*env.plm, env.version).pending);
     EXPECT_EQ(env.plm->stats().path_state_disabled, 1U);
+    blocked.release();
     env.shutdown();
 }
 

@@ -350,6 +350,7 @@ class UbWorkers final : public gate::Sink {
 
    private:
     friend class UbWorkersTestPeer;
+    friend class UbProbeWorkersTestPeer;
     // Scoped to the submitting thread so transport tests can exercise the
     // real workers without changing their lifecycle or racing posting lanes.
     static thread_local bool fail_second_enqueue_for_test_;
@@ -405,6 +406,9 @@ class UbWorkers final : public gate::Sink {
 
     void postingLoop(size_t worker_index);
     void pollingLoop(size_t poller_index);
+    void probePollingLoop();
+    void stopPolling();
+    [[nodiscard]] uint32_t probeIdleWaitUs() const;
     // tent_merge's tri-state pop is authoritative: kStopped must exit the
     // posting thread, kReflow must run the defer reflow, kPending may still
     // carry an empty PendingSlice ("woke up, nothing to do").
@@ -524,7 +528,10 @@ class UbWorkers final : public gate::Sink {
         uint64_t completions{0};
         uint64_t elapsed_ns{0};
         size_t max_batch{0};
+        uint64_t idle_sleeps{0};
     };
+    void logPollStats(PollStats& stats, const char* role, size_t poller_index,
+                      uint64_t now_ns, uint64_t& last_stats_ns);
     bool pollBusinessSlot(size_t slot_index,
                           std::vector<Completion>& completions,
                           PollStats& stats);
@@ -802,6 +809,11 @@ class UbWorkers final : public gate::Sink {
 
     std::vector<std::thread> posting_threads_;
     std::vector<std::thread> polling_threads_;
+    std::thread probe_polling_thread_;
+    std::mutex probe_poll_wait_mutex_;
+    std::condition_variable probe_poll_wait_cv_;
+    // Deterministic start rollback coverage without a public thread factory.
+    static thread_local bool fail_probe_poller_start_for_test_;
     std::atomic<bool> accepting_{false};
     std::atomic<bool> posting_{false};
     std::atomic<bool> polling_{false};

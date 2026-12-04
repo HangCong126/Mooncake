@@ -10,6 +10,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -238,6 +239,8 @@ UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
 
 UbWorkers::~UbWorkers() { (void)stop(); }
 
+thread_local bool UbWorkers::fail_probe_poller_start_for_test_ = false;
+
 Status UbWorkers::start() {
     bool expected = false;
     if (!accepting_.compare_exchange_strong(expected, true,
@@ -261,11 +264,11 @@ Status UbWorkers::start() {
     }
     // F6a: the poller only discovers and enqueues deadline fences. A refused
     // thread degrades to the inline path instead of failing the transport.
-    startControlExecutor();
     posting_.store(true, std::memory_order_release);
     polling_.store(true, std::memory_order_release);
     timeout_scans_enabled_.store(true, std::memory_order_release);
     try {
+        startControlExecutor();
         posting_threads_.reserve(params_.worker_count);
         for (uint32_t i = 0; i < params_.worker_count; ++i) {
             posting_threads_.emplace_back(&UbWorkers::postingLoop, this, i);
@@ -276,10 +279,22 @@ Status UbWorkers::start() {
         for (size_t i = 0; i < poller_count; ++i) {
             polling_threads_.emplace_back(&UbWorkers::pollingLoop, this, i);
         }
+        if (!probe_slots_.empty()) {
+            if (std::exchange(fail_probe_poller_start_for_test_, false)) {
+                throw std::system_error(std::make_error_code(
+                    std::errc::resource_unavailable_try_again));
+            }
+            probe_polling_thread_ =
+                std::thread(&UbWorkers::probePollingLoop, this);
+        }
+        LOG(INFO) << "UB pollers started: business_pollers=" << poller_count
+                  << " probe_pollers=" << (probe_slots_.empty() ? 0 : 1)
+                  << " business_jfcs=" << business_slots_.size()
+                  << " probe_jfcs=" << probe_slots_.size();
     } catch (const std::exception& error) {
         accepting_.store(false, std::memory_order_release);
         posting_.store(false, std::memory_order_release);
-        polling_.store(false, std::memory_order_release);
+        stopPolling();
         timeout_scans_enabled_.store(false, std::memory_order_release);
         queue_cv_.notify_all();
         for (auto& thread : posting_threads_) {
@@ -288,8 +303,15 @@ Status UbWorkers::start() {
         for (auto& thread : polling_threads_) {
             if (thread.joinable()) thread.join();
         }
+        if (probe_polling_thread_.joinable()) probe_polling_thread_.join();
         posting_threads_.clear();
         polling_threads_.clear();
+        stopControlExecutor();
+        for (const auto& context : contexts_) {
+            if (context && context->pooledSendPool()) {
+                context->pooledSendPool()->setAvailabilityCallback({});
+            }
+        }
         return Status::InternalError(std::string("Cannot start UB workers: ") +
                                      error.what() + LOC_MARK);
     }
@@ -483,11 +505,12 @@ Status UbWorkers::stop() {
         (void)inflight_cv_.wait_for(lock, std::chrono::milliseconds(100),
                                     [this] { return records_.empty(); });
     }
-    polling_.store(false, std::memory_order_release);
+    stopPolling();
     for (auto& thread : polling_threads_) {
         if (thread.joinable()) thread.join();
     }
     polling_threads_.clear();
+    if (probe_polling_thread_.joinable()) probe_polling_thread_.join();
 
     still_inflight.clear();
     {
@@ -1006,8 +1029,7 @@ size_t UbWorkers::reflowDeferred() {
 }
 
 void UbWorkers::pollingLoop(size_t poller_index) {
-    // The poller count is unchanged by probe support: probe slots are
-    // distributed across the existing poller set (design §3.3 / §11.1).
+    // Business JFCs alone share the configured business poller budget.
 #if defined(__linux__)
     // The default 50us timer slack would stretch the 20us idle sleep below
     // to as much as 70us of completion latency (yuanhao-1113).
@@ -1024,18 +1046,10 @@ void UbWorkers::pollingLoop(size_t poller_index) {
     poll_stats.enabled = mooncake::logging::HiFreqLogSampleRate() > 0 &&
                          mooncake::logging::ShouldLog(google::INFO);
     poll_stats.trace_clocks = ubTaskTraceClocksEnabled();
-    uint64_t idle_sleeps = 0;
     uint64_t last_stats_ns = 0;
     while (polling_.load(std::memory_order_acquire)) {
         bool progressed = false;
-        // Pass one: probe completion queues first, so a business flood cannot
-        // delay probe completions (design §11.1).
-        for (size_t index = poller_index; index < probe_slots_.size();
-             index += poller_count) {
-            progressed =
-                pollProbeSlot(index, completions, poll_stats) || progressed;
-        }
-        // Pass two: business queues by stride, exactly as before.
+        // Shared-mode probe tokens still dispatch through these business JFCs.
         for (size_t index = poller_index; index < business_slots_.size();
              index += poller_count) {
             progressed =
@@ -1048,25 +1062,7 @@ void UbWorkers::pollingLoop(size_t poller_index) {
             last_timeout_scan = now;
         }
         logBusinessSummary(now);
-        if (poll_stats.enabled && now - last_stats_ns >= 1'000'000'000ULL) {
-            if (last_stats_ns != 0) {
-                MC_LOG_SAMPLED(INFO)
-                    << "ub_poller_stats poller=" << poller_index
-                    << " business_jfcs=" << business_slots_.size()
-                    << " probe_jfcs=" << probe_slots_.size()
-                    << " poll_calls=" << poll_stats.calls
-                    << " empty_polls=" << poll_stats.empty
-                    << " completions=" << poll_stats.completions
-                    << " poll_us=" << poll_stats.elapsed_ns / 1000.0
-                    << " max_batch=" << poll_stats.max_batch
-                    << " idle_sleeps=" << idle_sleeps;
-            }
-            poll_stats.calls = poll_stats.empty = poll_stats.completions = 0;
-            poll_stats.elapsed_ns = 0;
-            poll_stats.max_batch = 0;
-            idle_sleeps = 0;
-            last_stats_ns = now;
-        }
+        logPollStats(poll_stats, "business", poller_index, now, last_stats_ns);
         if (progressed) {
             last_progress_ns = now;
             continue;
@@ -1080,8 +1076,82 @@ void UbWorkers::pollingLoop(size_t poller_index) {
             continue;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(20));
-        if (poll_stats.enabled) ++idle_sleeps;
+        if (poll_stats.enabled) ++poll_stats.idle_sleeps;
     }
+}
+
+void UbWorkers::stopPolling() {
+    {
+        // Publish the predicate under the wait mutex to avoid a lost stop
+        // notification between the probe thread's predicate check and wait.
+        std::lock_guard<std::mutex> lock(probe_poll_wait_mutex_);
+        polling_.store(false, std::memory_order_release);
+    }
+    probe_poll_wait_cv_.notify_all();
+}
+
+uint32_t UbWorkers::probeIdleWaitUs() const {
+    return probe_manager_ && probe_manager_->inflightCount() != 0 ? 20 : 1000;
+}
+
+void UbWorkers::probePollingLoop() {
+#if defined(__linux__)
+    (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+#endif
+    std::vector<Completion> completions;
+    PollStats poll_stats;
+    poll_stats.enabled = mooncake::logging::HiFreqLogSampleRate() > 0 &&
+                         mooncake::logging::ShouldLog(google::INFO);
+    poll_stats.trace_clocks = ubTaskTraceClocksEnabled();
+    uint64_t last_progress_ns = 0;
+    uint64_t last_stats_ns = 0;
+    while (polling_.load(std::memory_order_acquire)) {
+        bool progressed = false;
+        // One bounded batch (64 CQEs) per JFC per round. No completion is
+        // dispatched with the wait mutex or a thread-management lock held.
+        for (size_t index = 0; index < probe_slots_.size(); ++index) {
+            if (!polling_.load(std::memory_order_acquire)) break;
+            progressed =
+                pollProbeSlot(index, completions, poll_stats) || progressed;
+        }
+        const uint64_t now = steadyNowNs();
+        logPollStats(poll_stats, "probe", 0, now, last_stats_ns);
+        if (progressed) {
+            last_progress_ns = now;
+            continue;
+        }
+        // Business posts must not extend this thread's spin window.
+        if (withinIdleSpin(now, last_progress_ns, params_.poll_idle_spin_us)) {
+            cpuRelax();
+            continue;
+        }
+        const auto delay = std::chrono::microseconds(probeIdleWaitUs());
+        std::unique_lock<std::mutex> lock(probe_poll_wait_mutex_);
+        if (poll_stats.enabled) ++poll_stats.idle_sleeps;
+        probe_poll_wait_cv_.wait_for(lock, delay, [this] {
+            return !polling_.load(std::memory_order_acquire);
+        });
+    }
+}
+
+void UbWorkers::logPollStats(PollStats& stats, const char* role,
+                             size_t poller_index, uint64_t now_ns,
+                             uint64_t& last_stats_ns) {
+    if (!stats.enabled || now_ns - last_stats_ns < 1'000'000'000ULL) return;
+    if (last_stats_ns != 0) {
+        MC_LOG_SAMPLED(INFO)
+            << "ub_poller_stats role=" << role << " poller=" << poller_index
+            << " business_jfcs=" << business_slots_.size()
+            << " probe_jfcs=" << probe_slots_.size()
+            << " poll_calls=" << stats.calls << " empty_polls=" << stats.empty
+            << " completions=" << stats.completions
+            << " poll_us=" << stats.elapsed_ns / 1000.0
+            << " max_batch=" << stats.max_batch
+            << " idle_sleeps=" << stats.idle_sleeps;
+    }
+    stats.calls = stats.empty = stats.completions = stats.elapsed_ns = 0;
+    stats.max_batch = stats.idle_sleeps = 0;
+    last_stats_ns = now_ns;
 }
 
 void UbWorkers::logBusinessSummary(uint64_t now_ns) {
