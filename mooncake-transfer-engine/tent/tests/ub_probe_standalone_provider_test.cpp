@@ -83,6 +83,57 @@ ProbeEdgeSupply makeEdge(Topology::NicID local_nic, SegmentID peer_id,
     return edge;
 }
 
+TEST(UbProbeStandaloneProviderTest, RmProfileSelectsLocalCtpPriority) {
+    for (const auto mode : {ProbeJfcMode::kDedicated, ProbeJfcMode::kShared}) {
+        auto device = fakeDevice();
+        device.capabilities.priority_tp_type_masks.fill(0);
+        device.capabilities.priority_tp_type_masks[5] = kUrmaTpTypeCtpMask;
+        auto adapter = std::make_shared<FakeUrmaAdapter>(device);
+        ASSERT_TRUE(adapter->initialize().ok());
+        ContextPtr context;
+        ASSERT_TRUE(adapter->openContext(device, context).ok());
+        JfcPtr shared;
+        if (mode == ProbeJfcMode::kShared) {
+            ASSERT_TRUE(adapter->createJfc(context, JfcOptions{}, shared).ok());
+        }
+        auto params = makeProbeParams();
+        params.jfc_mode = mode;
+        StandaloneProbeResourceProvider provider(
+            adapter, params, {ProbeLocalPortConfig{0, context, shared, 1}},
+            nullptr);
+        ASSERT_TRUE(provider.prepareLocal().ok());
+        const auto options = adapter->lastJettyOptions();
+        EXPECT_EQ(options.transport_mode, JettyTransportMode::kRm);
+        EXPECT_EQ(options.trans_mode, kUrmaTransportModeRm);
+        EXPECT_EQ(options.priority, 5U);
+        EXPECT_EQ(options.bind_tp_type_mask, kUrmaTpTypeCtpMask);
+        ASSERT_TRUE(provider.shutdown().ok());
+        if (shared) ASSERT_TRUE(adapter->deleteJfc(shared).ok());
+        EXPECT_TRUE(adapter->closeContext(context).ok());
+        EXPECT_TRUE(adapter->shutdown().ok());
+    }
+}
+
+TEST(UbProbeStandaloneProviderTest, MissingCtpFailsBeforeNativeAllocation) {
+    auto device = fakeDevice();
+    device.capabilities.priority_tp_type_masks.fill(0);
+    auto adapter = std::make_shared<FakeUrmaAdapter>(device);
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(device, context).ok());
+    StandaloneProbeResourceProvider provider(
+        adapter, makeProbeParams(),
+        {ProbeLocalPortConfig{0, context, nullptr, 1}}, nullptr);
+    const auto status = provider.prepareLocal();
+    EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    EXPECT_EQ(adapter->liveJfcCount(), 0U);
+    EXPECT_EQ(adapter->liveJettyCount(), 0U);
+    EXPECT_EQ(adapter->liveLocalSegmentCount(), 0U);
+    ASSERT_TRUE(provider.shutdown().ok());
+    EXPECT_TRUE(adapter->closeContext(context).ok());
+    EXPECT_TRUE(adapter->shutdown().ok());
+}
+
 TEST(UbProbeStandaloneProviderTest, DedicatedSnapshotCreatesAndReleases) {
     auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
     ASSERT_TRUE(adapter->initialize().ok());
@@ -358,10 +409,13 @@ TEST(UbProbeStandaloneProviderTest, RefreshEmitsIncrementalGraphEvents) {
 }
 
 TEST(UbProbeStandaloneProviderTest, RebuildPushesTheNewPublicationEpoch) {
-    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    auto device = fakeDevice();
+    device.capabilities.priority_tp_type_masks.fill(0);
+    device.capabilities.priority_tp_type_masks[7] = kUrmaTpTypeCtpMask;
+    auto adapter = std::make_shared<FakeUrmaAdapter>(device);
     ASSERT_TRUE(adapter->initialize().ok());
     ContextPtr context;
-    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+    ASSERT_TRUE(adapter->openContext(device, context).ok());
 
     StubPeerDirectory directory({makeEdge(0, 42, 0)});
     StandaloneProbeResourceProvider provider(
@@ -381,6 +435,11 @@ TEST(UbProbeStandaloneProviderTest, RebuildPushesTheNewPublicationEpoch) {
     provider.retireProbeLane(LaneKey{0, jetty_id, 1}, 1, 7, version,
                              Status::InternalError("injected retire"));
     ASSERT_TRUE(provider.waitForRebuilds(2000));
+    const auto options = adapter->lastJettyOptions();
+    EXPECT_EQ(options.transport_mode, JettyTransportMode::kRm);
+    EXPECT_EQ(options.trans_mode, kUrmaTransportModeRm);
+    EXPECT_EQ(options.priority, 7U);
+    EXPECT_EQ(options.bind_tp_type_mask, kUrmaTpTypeCtpMask);
     EXPECT_GT(provider.publicationEpoch(), 1U);
     EXPECT_EQ(pushed_epoch, provider.publicationEpoch());
     // F12: the replacement event carries the drain receipt for generation 1.

@@ -44,6 +44,7 @@ DeviceInfo makeDevice(const std::string& native_name, const std::string& eid) {
     device.active = true;
     device.kind = DeviceKind::PHYSICAL;
     device.capabilities.transport_modes = 3;
+    device.capabilities.priority_tp_type_masks[0] = kUrmaTpTypeCtpMask;
     device.capabilities.max_jfc = 4;
     device.capabilities.max_jetty = 64;
     return device;

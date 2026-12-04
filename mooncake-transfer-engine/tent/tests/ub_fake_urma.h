@@ -276,7 +276,7 @@ class FakeUrmaAdapter final : public UrmaAdapter {
                        const JettyOptions& options, JettyPtr& jetty) override {
         auto fake_jfc = std::dynamic_pointer_cast<FakeJfc>(jfc);
         if (!fake_jfc) return Status::InvalidArgument("bad JFC");
-        last_jetty_transport_mode_ = options.transport_mode;
+        last_jetty_options_ = options;
         // Deterministic stop-while-creating hook: the first createJetty after
         // holdNextCreateJetty() waits until releaseCreateJetty().
         if (create_gate_.exchange(false, std::memory_order_acq_rel)) {
@@ -889,8 +889,9 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     RemoteJettyInfo lastPostTarget() const { return last_post_target_; }
     bool lastPostHadTarget() const { return last_post_had_target_; }
     JettyTransportMode lastJettyTransportMode() const {
-        return last_jetty_transport_mode_;
+        return last_jetty_options_.transport_mode;
     }
+    JettyOptions lastJettyOptions() const { return last_jetty_options_; }
 
    private:
     static void decrement(std::atomic<size_t>& counter) {
@@ -1038,7 +1039,7 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     WorkRequest last_post_;
     RemoteJettyInfo last_post_target_;
     bool last_post_had_target_{false};
-    JettyTransportMode last_jetty_transport_mode_{JettyTransportMode::kRc};
+    JettyOptions last_jetty_options_;
 };
 
 DeviceInfo fakeDevice() {
@@ -1051,6 +1052,9 @@ DeviceInfo fakeDevice() {
     info.active = true;
     info.capabilities.max_jfc = 4;
     info.capabilities.max_jetty = 64;
+    info.capabilities.transport_modes =
+        kUrmaTransportModeRc | kUrmaTransportModeRm;
+    info.capabilities.priority_tp_type_masks[0] = kUrmaTpTypeCtpMask;
     return info;
 }
 

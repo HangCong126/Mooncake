@@ -55,6 +55,21 @@ constexpr uint32_t kProbeAreaToken = 0xACFE;
 // Jetty never posted a WR.
 constexpr uint32_t kProbeRetireTimeoutMs = 1000;
 
+Status buildProbeJettyOptions(const DeviceInfo& device, uint32_t depth,
+                             JettyOptions& options) {
+    // Prefer priority zero for probes, but select a CTP-capable priority from
+    // this port's trusted local device profile just like the business JFS.
+    LocalSendProfile profile;
+    CHECK_STATUS(buildLocalSendProfile(device, 0, profile));
+    options.depth = depth;
+    options.priority = profile.priority;
+    options.bind_tp_type_mask = profile.bind_tp_type_mask;
+    options.max_sge = 1;
+    options.transport_mode = JettyTransportMode::kRm;
+    options.trans_mode = profile.trans_mode;
+    return Status::OK();
+}
+
 // One retirement step: fence (ERROR + flush-done marker + software SQ drain)
 // and only then RESET. A caller that gets a non-OK status must keep the native
 // handle - the provider has not proven the fence, so neither RESET nor delete
@@ -474,6 +489,10 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
             "probe port generation must be non-zero");
     }
 
+    JettyOptions jetty_options;
+    CHECK_STATUS(buildProbeJettyOptions(port.config.context->deviceInfo(),
+                                       probeDepth(port), jetty_options));
+
     // Adopt each allocation immediately. createLocalResourcesLocked rolls
     // back through destroyPortLocked, preserving every failed phase for retry.
     JfcPtr& jfc = port.probe_jfc;
@@ -502,19 +521,6 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
         }
     }
 
-    JettyOptions jetty_options;
-    // Probe needs a single in-flight WR per port; keep the queue shallow and
-    // the priority low so the RM Jetty fits the least capable physical port.
-    jetty_options.depth = probeDepth(port);
-    jetty_options.priority = 0;
-    jetty_options.max_sge = 1;
-    // Probe postings carry a per-WR remote target; RM keeps the probe Jetty
-    // unbound and independent of any endpoint binding. Both spellings move
-    // together so a later PoolKey/rmMode() read cannot disagree with the
-    // native Jetty the adapter actually creates (see urma_adapter.h's
-    // isReliableMessage contract).
-    jetty_options.transport_mode = JettyTransportMode::kRm;
-    jetty_options.trans_mode = kUrmaTransportModeRm;
     JettyPtr& jetty = port.probe_jetty;
     auto status =
         adapter_->createJetty(port.config.context, jfc, jetty_options, jetty);
@@ -1307,6 +1313,10 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
         return Status::InvalidArgument("probe port has no Jetty/JFC");
     }
 
+    JettyOptions jetty_options;
+    CHECK_STATUS(buildProbeJettyOptions(port.config.context->deviceInfo(),
+                                       probeDepth(port), jetty_options));
+
     const uint32_t timeout_ms = static_cast<uint32_t>(
         std::min<uint64_t>(params_.timeout_ms, UINT32_MAX));
     auto status =
@@ -1315,12 +1325,6 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
 
     JettyPtr old_jetty = port.probe_jetty;
     JfcPtr jfc = port.owns_jfc ? port.probe_jfc : port.config.shared_jfc;
-    JettyOptions jetty_options;
-    jetty_options.depth = probeDepth(port);
-    jetty_options.priority = 0;
-    jetty_options.max_sge = 1;
-    jetty_options.transport_mode = JettyTransportMode::kRm;
-    jetty_options.trans_mode = kUrmaTransportModeRm;
     JettyPtr new_jetty;
     LocalSegmentPtr new_source;
     void* new_source_memory = nullptr;
