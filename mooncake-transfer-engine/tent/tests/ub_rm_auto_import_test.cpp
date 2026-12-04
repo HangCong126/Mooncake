@@ -782,7 +782,10 @@ TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     // to fail the FromConfig gate here; auto-import must fill the gap.
     auto config = std::make_shared<Config>();
     applyRmUnpooledDefaults(*config);
-    config->set("transports/ub/auto_import/eids_per_device", 2);
+    // Three identities so the topology's eid_index=0 NIC is covered too:
+    // auto-import orders index 0 last, so a limit of 2 would inject only the
+    // 34/35 records and the local eid0 port would be skipped at selection.
+    config->set("transports/ub/auto_import/eids_per_device", 3);
 
     UbTransport transport(adapter);
     std::string mutable_segment_name = segment_name;
@@ -795,19 +798,23 @@ TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     const auto injected = config->get<nlohmann::json>(
         "transports/ub/device_identities", nlohmann::json());
     ASSERT_TRUE(injected.is_array());
-    ASSERT_EQ(injected.size(), 2U);
+    ASSERT_EQ(injected.size(), 3U);
     const auto device = rmCapableDevice();
+    // Identity order follows the collector: non-zero indexes ascending first,
+    // index 0 last.
     EXPECT_EQ(injected.front().at("native_device_name"),
-              device.native_device_name);
+              middle.native_device_name);
     EXPECT_EQ(injected.front().at("native_device_path"),
-              device.native_device_path);
-    EXPECT_EQ(injected.front().at("eid"), device.eid);
-    EXPECT_EQ(injected.front().at("eid_index"), device.eid_index);
+              middle.native_device_path);
+    EXPECT_EQ(injected.front().at("eid"), middle.eid);
+    EXPECT_EQ(injected.front().at("eid_index"), 34U);
     EXPECT_EQ(injected.front().at("transport_modes"),
-              device.capabilities.transport_modes);
+              middle.capabilities.transport_modes);
     EXPECT_EQ(injected.front().at("kind"), "physical");
-    EXPECT_EQ(injected[1].at("eid_index"), 34U);
-    EXPECT_EQ(injected[1].at("eid"), middle.eid);
+    EXPECT_EQ(injected[1].at("eid_index"), 35U);
+    EXPECT_EQ(injected[1].at("eid"), higher.eid);
+    EXPECT_EQ(injected[2].at("eid_index"), 0U);
+    EXPECT_EQ(injected[2].at("eid"), device.eid);
 
     EXPECT_TRUE(transport.uninstall().ok());
 }
@@ -1030,14 +1037,20 @@ void runRmSelfReadWriteWithoutManualIdentities(bool probe_enabled) {
     EXPECT_EQ(transfer.transferred_bytes, source.size());
     EXPECT_EQ(source, target);
     if (probe_enabled) {
-        const auto probe_deadline =
+        // The learned edge is published by the source's periodic refresh, but
+        // a healthy path is probed only after a business fault, matching the
+        // declared-topology mode.
+        const auto link_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (transport.probeLinkStats().probe_success < 2 &&
-               std::chrono::steady_clock::now() < probe_deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        while (transport.probeLinkCount() < 1 &&
+               std::chrono::steady_clock::now() < link_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_EQ(transport.probeLinkCount(), 1U);
-        EXPECT_GE(transport.probeLinkStats().probe_success, 2U);
+        // Several probe intervals later the healthy path must still be quiet.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        EXPECT_EQ(transport.probeLinkStats().probe_scheduled, 0U);
+        EXPECT_EQ(transport.probeLinkStats().probe_success, 0U);
     }
     EXPECT_GE(adapter->rmPostCalls(), 1U)
         << "the RM data plane must post with an explicit imported target";
@@ -1056,7 +1069,7 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     runRmSelfReadWriteWithoutManualIdentities(false);
 }
 
-TEST(UbAutoImportTest, ProbeSwitchMonitorsOnlyAnEstablishedRmPath) {
+TEST(UbAutoImportTest, ProbeSwitchLearnsTheRmPathWithoutPeriodicProbes) {
     runRmSelfReadWriteWithoutManualIdentities(true);
 }
 
