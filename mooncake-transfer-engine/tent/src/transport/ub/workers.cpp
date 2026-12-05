@@ -32,6 +32,13 @@
 namespace mooncake::tent::ub {
 namespace {
 
+uint64_t probeLogWallTimeMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
 uint64_t deadlineAfter(uint64_t now_ns, uint64_t timeout_ns) {
     return timeout_ns > std::numeric_limits<uint64_t>::max() - now_ns
                ? std::numeric_limits<uint64_t>::max()
@@ -1409,7 +1416,11 @@ bool UbWorkers::pollProbeSlot(size_t slot_index,
         // (design §11.1) and also disable the probe paths on that context.
         if (slot.context) handleLocalDeviceFailure(slot.context);
         LOG_EVERY_N(WARNING, 1000)
-            << "UB probe JFC poll failed: " << status.ToString();
+            << "UB probe JFC poll failed: ts_ms=" << probeLogWallTimeMs()
+            << " local_nic="
+            << (slot.context ? slot.context->topologyId() : -1)
+            << " jfc_handle=" << slot.jfc.get()
+            << " status=" << status.ToString();
         return false;
     }
     if (slot.context) enqueueDeviceRetire(slot.context);
@@ -1417,6 +1428,16 @@ bool UbWorkers::pollProbeSlot(size_t slot_index,
     // deliberately does not participate in the business JFC recovery epoch.
     const int local_nic = slot.context ? slot.context->topologyId() : -1;
     for (const auto& completion : completions) {
+        if (completion.category != CompletionCategory::SUCCESS) {
+            LOG(WARNING) << "UB probe poller error CR: ts_ms="
+                         << probeLogWallTimeMs() << " local_nic=" << local_nic
+                         << " jfc_handle=" << slot.jfc.get()
+                         << " jetty_id=" << completion.local_jetty_id
+                         << " token=" << completion.token
+                         << " native_status=" << completion.native_status
+                         << " category="
+                         << completionCategoryName(completion.category);
+        }
         dispatchCompletion(completion, local_nic, 0, cqe_seen_ns);
     }
     return !completions.empty();

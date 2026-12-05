@@ -44,6 +44,13 @@ uint64_t steadyNowNs() {
             .count());
 }
 
+uint64_t probeLogWallTimeMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
 // Token the peer must use when importing our probe area. P2 publishes it to
 // peers through the handshake; the value is a placeholder until the bootstrap
 // contract freezes the probe-area token.
@@ -1200,6 +1207,13 @@ void StandaloneProbeResourceProvider::processRetire(
         std::lock_guard<std::mutex> lock(mutex_);
         if (!initialized_ || shut_down_) return;
 
+        LOG(INFO) << "UB probe rebuild start: ts_ms=" << probeLogWallTimeMs()
+                  << " local_nic=" << request.lane.local_nic
+                  << " old_jetty_id=" << request.lane.native_jetty_id
+                  << " generation=" << request.generation
+                  << " error_epoch=" << request.error_epoch
+                  << " reason=" << request.reason.ToString();
+
         auto port = std::find_if(
             ports_.begin(), ports_.end(), [&](const PortState& candidate) {
                 return candidate.config.local_nic == request.lane.local_nic;
@@ -1214,12 +1228,15 @@ void StandaloneProbeResourceProvider::processRetire(
         if (port->config.generation != request.generation ||
             !port->probe_jetty ||
             port->probe_jetty->id() != request.lane.native_jetty_id) {
-            LOG_EVERY_N(WARNING, 100)
-                << "UB standalone probe provider: stale lane retire ignored: "
-                   "local_nic="
+            LOG(WARNING)
+                << "UB probe rebuild skipped: ts_ms="
+                << probeLogWallTimeMs() << " reason=stale_lane local_nic="
                 << request.lane.local_nic
                 << " generation=" << request.generation
-                << " current=" << port->config.generation;
+                << " current=" << port->config.generation
+                << " requested_jetty_id=" << request.lane.native_jetty_id
+                << " current_jetty_id="
+                << (port->probe_jetty ? port->probe_jetty->id() : 0);
             return;
         }
         if (!completion_sink_ || !availability_sink_) {
@@ -1242,12 +1259,15 @@ void StandaloneProbeResourceProvider::processRetire(
         if (rebuild_status.ok()) {
             publication_epoch = publication_epoch_;
             publication_changed = publication_changed_;
-            LOG(INFO) << "UB standalone probe provider: rebuilt probe lane "
+            LOG(INFO) << "UB probe rebuild complete: ts_ms="
+                      << probeLogWallTimeMs() << " lane="
                       << request.path.path.local_nic << "/"
                       << request.path.path.segment_id << "/"
                       << request.path.path.remote_nic << " generation "
                       << request.generation << " -> "
-                      << port->config.generation;
+                      << port->config.generation
+                      << " new_jetty_id=" << port->probe_jetty->id()
+                      << " jfc_reused=true area_reused=true";
         }
     }
     if (publication_epoch != 0 && publication_changed) {
@@ -1273,8 +1293,9 @@ void StandaloneProbeResourceProvider::processRetire(
         }
     }
     if (!rebuild_status.ok()) {
-        LOG_EVERY_N(ERROR, 100)
-            << "UB standalone probe provider: lane rebuild failed: local_nic="
+        LOG(ERROR)
+            << "UB probe rebuild failed: ts_ms=" << probeLogWallTimeMs()
+            << " local_nic="
             << request.lane.local_nic << " generation=" << request.generation
             << " status=" << rebuild_status.ToString()
             << " reason=" << request.reason.ToString();
@@ -1325,9 +1346,27 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
 
     const uint32_t timeout_ms = static_cast<uint32_t>(
         std::min<uint64_t>(params_.timeout_ms, UINT32_MAX));
+    LOG(INFO) << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+              << " local_nic=" << port.config.local_nic
+              << " generation=" << old_generation
+              << " phase=quiesce_old_jetty jetty_id=" << port.probe_jetty->id()
+              << " timeout_ms=" << timeout_ms;
     auto status =
         adapter_->quiesceJetty(port.probe_jetty, timeout_ms, completions);
-    if (!status.ok()) return status;
+    if (!status.ok()) {
+        LOG(WARNING) << "UB probe rebuild resource: ts_ms="
+                     << probeLogWallTimeMs()
+                     << " local_nic=" << port.config.local_nic
+                     << " generation=" << old_generation
+                     << " phase=quiesce_old_jetty_failed status="
+                     << status.ToString();
+        return status;
+    }
+    LOG(INFO) << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+              << " local_nic=" << port.config.local_nic
+              << " generation=" << old_generation
+              << " phase=quiesce_old_jetty_done completions="
+              << completions.size();
 
     JettyPtr old_jetty = port.probe_jetty;
     JfcPtr jfc = port.owns_jfc ? port.probe_jfc : port.config.shared_jfc;
@@ -1336,6 +1375,13 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     void* new_source_memory = nullptr;
     const size_t page = pageSize();
     auto rollback_replacement = [&] {
+        LOG(WARNING) << "UB probe rebuild resource: ts_ms="
+                     << probeLogWallTimeMs()
+                     << " local_nic=" << port.config.local_nic
+                     << " generation=" << old_generation
+                     << " phase=rollback_replacement"
+                     << " new_jetty_id=" << (new_jetty ? new_jetty->id() : 0)
+                     << " source_registered=" << static_cast<bool>(new_source);
         if (new_jetty) {
             if (retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs)
                     .ok()) {
@@ -1355,15 +1401,30 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
         }
         new_source_memory = nullptr;
     };
+    LOG(INFO) << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+              << " local_nic=" << port.config.local_nic
+              << " generation=" << old_generation + 1
+              << " phase=create_jetty_begin jfc_handle=" << jfc.get();
     status = adapter_->createJetty(port.config.context, jfc, jetty_options,
                                    new_jetty);
     if (!status.ok() || !new_jetty) {
+        LOG(WARNING) << "UB probe rebuild resource: ts_ms="
+                     << probeLogWallTimeMs()
+                     << " local_nic=" << port.config.local_nic
+                     << " generation=" << old_generation + 1
+                     << " phase=create_jetty_failed status="
+                     << status.ToString();
         rollback_replacement();
         return status.ok()
                    ? Status::InternalError(
                          "URMA adapter returned no replacement probe Jetty")
                    : status;
     }
+    LOG(INFO) << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+              << " local_nic=" << port.config.local_nic
+              << " generation=" << old_generation + 1
+              << " phase=create_jetty_done jetty_id=" << new_jetty->id()
+              << " jfc_handle=" << jfc.get() << " jfc_reused=true";
     auto allocate_page = [&](uint32_t access, uint32_t token, int fill,
                              LocalSegmentPtr& segment,
                              void*& memory) -> Status {
@@ -1377,19 +1438,34 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
         SegmentOptions options;
         options.access = access;
         options.token = token;
-        LOG(INFO) << "UB probe: rebuild register page va=0x" << std::hex
+        LOG(INFO) << "UB probe rebuild resource: ts_ms="
+                  << probeLogWallTimeMs()
+                  << " local_nic=" << port.config.local_nic
+                  << " generation=" << old_generation + 1
+                  << " phase=register_source_begin va=0x" << std::hex
                   << reinterpret_cast<uint64_t>(buffer) << " len=0x" << page
                   << std::dec << " access=" << access << " token=" << token;
         auto registered = adapter_->registerLocalSegment(
             port.config.context, reinterpret_cast<uint64_t>(buffer), page,
             options, segment);
         if (!registered.ok() || !segment) {
+            LOG(WARNING) << "UB probe rebuild resource: ts_ms="
+                         << probeLogWallTimeMs()
+                         << " local_nic=" << port.config.local_nic
+                         << " generation=" << old_generation + 1
+                         << " phase=register_source_failed status="
+                         << registered.ToString();
             return registered.ok()
                        ? Status::InternalError(
                              "URMA adapter returned no probe generation "
                              "segment")
                        : registered;
         }
+        LOG(INFO) << "UB probe rebuild resource: ts_ms="
+                  << probeLogWallTimeMs()
+                  << " local_nic=" << port.config.local_nic
+                  << " generation=" << old_generation + 1
+                  << " phase=register_source_done len=" << page;
         memory = buffer;
         return Status::OK();
     };
@@ -1425,11 +1501,22 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     // same old_generation (H2). Only the new resources are released here.
     status = emitHandleReplacedLocked(makePortSupplyLocked(next));
     if (!status.ok()) {
+        LOG(WARNING) << "UB probe rebuild resource: ts_ms="
+                     << probeLogWallTimeMs()
+                     << " local_nic=" << port.config.local_nic
+                     << " generation=" << next_generation
+                     << " phase=publish_handle_failed status="
+                     << status.ToString();
         next.probe_jetty.reset();
         next.source_segment.reset();
         rollback_replacement();
         return status;
     }
+    LOG(INFO) << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+              << " local_nic=" << port.config.local_nic
+              << " generation=" << next_generation
+              << " phase=publish_handle_done jetty_id=" << new_jetty->id()
+              << " area_reused=true";
 
     // Hold the old page locally until the old Jetty's fate is known below:
     // a proven-destroyed Jetty can no longer DMA into it, so the page is
@@ -1458,8 +1545,19 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     // instead of dropping an unproven native object.
     auto reset_status =
         retireProbeJetty(adapter_, old_jetty, kProbeRetireTimeoutMs);
+    LOG(INFO)
+        << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+        << " local_nic=" << port.config.local_nic
+        << " generation=" << old_generation
+        << " phase=retire_old_jetty jetty_id=" << old_jetty->id()
+        << " status=" << reset_status.ToString();
     if (reset_status.ok()) {
         auto delete_status = adapter_->deleteJetty(old_jetty);
+        LOG(INFO)
+            << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+            << " local_nic=" << port.config.local_nic
+            << " generation=" << old_generation
+            << " phase=delete_old_jetty status=" << delete_status.ToString();
         if (delete_status.ok()) {
             old_jetty.reset();
         } else {
@@ -1484,6 +1582,12 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
         // The old Jetty is proven gone: release its page now.
         const Status unregistered =
             adapter_->unregisterLocalSegment(old_source);
+        LOG(INFO)
+            << "UB probe rebuild resource: ts_ms=" << probeLogWallTimeMs()
+            << " local_nic=" << port.config.local_nic
+            << " generation=" << old_generation
+            << " phase=unregister_old_source status="
+            << unregistered.ToString();
         if (unregistered.ok()) {
             if (old_source_memory != nullptr) std::free(old_source_memory);
         } else {

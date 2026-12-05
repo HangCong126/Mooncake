@@ -28,6 +28,13 @@ namespace ub {
 
 namespace {
 
+uint64_t probeLogWallTimeMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
 // Probe-side identity mapping (design §5.4). Kept on the owner side, exactly
 // like the business counterpart, so neither side's private structures leak into
 // the shared kernel.
@@ -1085,7 +1092,14 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                     backoffDelayLocked(runtime.consecutive_failures);
                 runtime.next_probe_ns = now_ns + runtime.backoff_ns;
             }
-            LOG(WARNING) << "UB probe path error: " << pathText(version)
+            LOG(WARNING) << "UB probe path error: ts_ms="
+                         << probeLogWallTimeMs() << " " << pathText(version)
+                         << " native_status=" << completion.native_status
+                         << " category="
+                         << completionCategoryName(completion.category)
+                         << " jetty_rebuild_requested="
+                         << (!test_mode && port.handle_valid)
+                         << " jetty_gen=" << port.generation
                          << " failures=" << runtime.consecutive_failures
                          << " backoff_ns=" << runtime.backoff_ns
                          << " next_probe_ns=" << runtime.next_probe_ns;
@@ -1818,8 +1832,10 @@ void ProbeLinkManager::laneRetireLocked(PortRuntime& port, uint64_t now_ns,
         effects.path = path;
         effects.reason = reason;
         ++stats_.probe_lane_retire;
-        LOG_EVERY_N(WARNING, 100)
-            << "UB probe lane retired: local_nic=" << port.supply.local_nic
+        LOG(WARNING)
+            << "UB probe lane retired: ts_ms=" << probeLogWallTimeMs()
+            << " local_nic=" << port.supply.local_nic
+            << " jetty_id=" << effects.lane.native_jetty_id
             << " jetty_gen=" << port.generation
             << " error_epoch=" << effects.error_epoch
             << " retire_total=" << stats_.probe_lane_retire
@@ -2227,9 +2243,10 @@ void ProbeLinkManager::scanTimeouts(uint64_t now_ns) {
             // the port slot and the references pinned, report the lane once,
             // and let a late completion or a new handle generation resolve it.
             ++stats_.probe_timeout_unknown;
-            LOG_EVERY_N(WARNING, 100)
-                << "UB probe completion timeout (unknown responsibility): "
-                << probeKeyText(record->key);
+            LOG(WARNING)
+                << "UB probe completion timeout (software deadline): ts_ms="
+                << probeLogWallTimeMs() << " " << probeKeyText(record->key)
+                << " deadline_ns=" << record->deadline_ns;
             PortRuntime* port =
                 findPortLocked(record->key.version.path.local_nic);
             if (port != nullptr) {
