@@ -61,8 +61,11 @@ namespace mooncake {
 namespace tent {
 namespace ub {
 
-// Business evidence classification (design §11.3). Only kPathFault isolates a
-// path and creates/merges a campaign; the other kinds never mark the path bad.
+// Business evidence classification. Path, Jetty-lane and unknown errors
+// request probe verification; only native probe CR 4/9 or a probe deadline
+// isolates the path.
+// Context failures still disable their whole port, and local parameter
+// errors are handled separately.
 enum class BusinessErrorKind : uint8_t {
     kPathFault,
     kContextFailure,
@@ -338,6 +341,10 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
         uint64_t inflight_seq{0};
         uint64_t backoff_ns{0};
         uint64_t next_probe_ns{0};
+        // A business fault requests verification, but does not by itself
+        // change path health. Repeated faults must not invalidate an in-flight
+        // probe by repeatedly advancing fault_epoch.
+        bool business_verification_pending{false};
         // Test-mode cadence (probe/test/periodic_all); independent of health
         // and backoff.
         uint64_t test_due_ns{0};

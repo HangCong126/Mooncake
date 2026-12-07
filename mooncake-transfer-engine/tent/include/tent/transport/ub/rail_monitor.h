@@ -73,6 +73,11 @@ struct RailMonitorConfig {
 
 struct RailStats {
     UbRailKey key{};
+    uint64_t posted_wrs{0};
+    uint64_t posted_bytes{0};
+    uint64_t error_cr_4{0};
+    uint64_t error_cr_9{0};
+    uint64_t error_cr_other{0};
     bool paused{false};
     uint32_t errors_in_window{0};
     uint64_t successful_completions{0};
@@ -106,6 +111,16 @@ class RailMonitor {
 
     // Registration is optional; all record operations create the rail lazily.
     bool registerPath(const UbPostPath& path);
+    // Counts one provider-accepted business WR and requests at most one
+    // identifying sample per physical rail every five seconds.
+    [[nodiscard]] bool recordAcceptedPost(const UbPostPath& path,
+                                          uint64_t bytes, uint64_t now_ns = 0);
+    // Counts every error CR, while requesting only one identifying log per
+    // rail and native status in each five-second window. A negative status
+    // samples a software timeout without counting it as a native CR.
+    [[nodiscard]] bool observeBusinessError(const UbPostPath& path,
+                                            int native_status,
+                                            uint64_t now_ns = 0);
     [[nodiscard]] bool available(const UbPostPath& path, uint64_t now_ns = 0);
 
     void recordSuccess(const UbPostPath& path, uint64_t bytes,
@@ -155,6 +170,8 @@ class RailMonitor {
         // rebuild, so it must not be counted even though the watermark starts
         // at zero.
         bool has_rebuild_baseline{false};
+        uint64_t last_post_sample_ns{0};
+        std::unordered_map<int, uint64_t> last_error_sample_ns;
     };
 
     using RailMap = std::unordered_map<UbRailKey, RailState, UbRailKeyHash>;

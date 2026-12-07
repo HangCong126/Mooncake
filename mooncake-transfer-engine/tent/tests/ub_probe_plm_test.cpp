@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -91,7 +92,8 @@ TEST(UbProbeLinkManagerTest,
     EXPECT_EQ(plm.businessFaultEpoch(key), 0U);
     plm.onBusinessPathError(key, BusinessErrorKind::kPathFault, clock.now());
     EXPECT_EQ(plm.businessFaultEpoch(key), 1U);
-    EXPECT_FALSE(plm.businessPathUsable(key));
+    EXPECT_TRUE(plm.businessPathUsable(key));
+    EXPECT_EQ(plm.pendingActions(clock.now()).size(), 1U);
 
     // An invalid key (no synthetic peer) is a no-op for every entry point.
     const ProbePathKey invalid{0, LOCAL_SEGMENT_ID, 0};
@@ -224,6 +226,13 @@ TEST(UbProbeLinkManagerTest, BusinessSuccessNeverClearsIsolation) {
     const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
+    uint64_t token_seq = 0;
+    auto probe = postNext(plm, token_seq, clock.now());
+    ASSERT_TRUE(probe.has_value());
+    plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
+    ASSERT_TRUE(plm.onProbeCompletion(
+        makeCompletion(probe->token, CompletionCategory::TIMEOUT),
+        clock.now()));
     ASSERT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
 
     // An old success arriving after a newer fault must not undo the fault.
@@ -231,7 +240,7 @@ TEST(UbProbeLinkManagerTest, BusinessSuccessNeverClearsIsolation) {
     EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
 }
 
-TEST(UbProbeLinkManagerTest, HealthyPathFaultIsolatesWithNewEpoch) {
+TEST(UbProbeLinkManagerTest, HealthyPathFaultQueuesVerificationWithNewEpoch) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());
     auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
@@ -244,11 +253,75 @@ TEST(UbProbeLinkManagerTest, HealthyPathFaultIsolatesWithNewEpoch) {
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
     const auto health = healthOf(plm, version);
-    EXPECT_EQ(health.health, LinkHealth::kIsolated);
+    EXPECT_EQ(health.health, LinkHealth::kHealthy);
+    EXPECT_TRUE(plm.businessPathUsable(makeEvidence(0, 10, 0)));
     EXPECT_EQ(health.fault_epoch, 1U);
     EXPECT_EQ(health.next_probe_ns, clock.now());
-    EXPECT_EQ(plm.stats().path_state_isolated, 1U);
+    EXPECT_EQ(plm.stats().path_state_isolated, 0U);
     EXPECT_EQ(plm.campaignView().size(), 1U);
+}
+
+TEST(UbProbeLinkManagerTest, OnlyNativeCr4And9IsolateAfterCompletion) {
+    constexpr std::array categories{CompletionCategory::LOCAL_ACCESS_ERROR,
+                                    CompletionCategory::TIMEOUT};
+    for (const auto category : categories) {
+        SCOPED_TRACE(completionCategoryName(category));
+        TestClock clock;
+        ProbeLinkManager plm(defaultParams(), clock.clock());
+        ASSERT_TRUE(plm.initialize(makeGraph({makePortSupply(0, 1)},
+                                             {makeEdgeSupply(0, 10, 0)}))
+                        .ok());
+        const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+        plm.onBusinessPathSuccess(makeEvidence(0, 10, 0), clock.now());
+        plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                                BusinessErrorKind::kPathFault, clock.now());
+        EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kHealthy);
+        uint64_t token_seq = 0;
+        auto probe = postNext(plm, token_seq, clock.now());
+        ASSERT_TRUE(probe.has_value());
+        plm.onPostResult(probe->record, ProbePostOutcome::kAccepted,
+                         clock.now());
+        ASSERT_TRUE(plm.onProbeCompletion(
+            makeCompletion(probe->token, category), clock.now()));
+        EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+        EXPECT_FALSE(plm.businessPathUsable(makeEvidence(0, 10, 0)));
+    }
+}
+
+TEST(UbProbeLinkManagerTest, OtherProbeErrorsOnlyLogWithoutChangingHealth) {
+    constexpr std::array categories{
+        CompletionCategory::LOCAL_DEVICE_ERROR,
+        CompletionCategory::REMOTE_PATH_ERROR,
+        CompletionCategory::ENDPOINT_ERROR,
+        CompletionCategory::MEMORY_ERROR,
+        CompletionCategory::UNKNOWN_ERROR,
+    };
+    for (const auto category : categories) {
+        SCOPED_TRACE(completionCategoryName(category));
+        TestClock clock;
+        ProbeLinkManager plm(defaultParams(), clock.clock());
+        RecordingReportSink reports;
+        plm.setReportSink(&reports);
+        ASSERT_TRUE(plm.initialize(makeGraph({makePortSupply(0, 1)},
+                                             {makeEdgeSupply(0, 10, 0)}))
+                        .ok());
+        const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+        plm.onBusinessPathSuccess(makeEvidence(0, 10, 0), clock.now());
+        plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                                BusinessErrorKind::kPathFault, clock.now());
+        uint64_t token_seq = 0;
+        auto probe = postNext(plm, token_seq, clock.now());
+        ASSERT_TRUE(probe.has_value());
+        plm.onPostResult(probe->record, ProbePostOutcome::kAccepted,
+                         clock.now());
+        ASSERT_TRUE(plm.onProbeCompletion(
+            makeCompletion(probe->token, category), clock.now()));
+        EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kHealthy);
+        EXPECT_TRUE(plm.businessPathUsable(makeEvidence(0, 10, 0)));
+        EXPECT_TRUE(reports.retire_calls.empty());
+        EXPECT_EQ(plm.stats().probe_failure_lane, 0U);
+        EXPECT_EQ(plm.stats().probe_failure_path, 0U);
+    }
 }
 
 TEST(UbProbeLinkManagerTest, CompletionBeforePostReturnIsSettledOnce) {
@@ -281,30 +354,33 @@ TEST(UbProbeLinkManagerTest, CompletionBeforePostReturnIsSettledOnce) {
     EXPECT_EQ(plm.stats().probe_post_conflict, 0U);
 }
 
-TEST(UbProbeLinkManagerTest, ParameterAndLaneBusinessErrorsNeverIsolate) {
+TEST(UbProbeLinkManagerTest, LaneAndUnknownBusinessErrorsRequestVerification) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());
     auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
     ASSERT_TRUE(plm.initialize(graph).ok());
 
     const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kParamError, clock.now());
+    EXPECT_TRUE(plm.campaignView().empty());
     for (const auto kind :
-         {BusinessErrorKind::kParamError, BusinessErrorKind::kLaneError,
-          BusinessErrorKind::kUnknown}) {
+         {BusinessErrorKind::kLaneError, BusinessErrorKind::kUnknown}) {
         plm.onBusinessPathError(makeEvidence(0, 10, 0), kind, clock.now());
         EXPECT_EQ(healthOf(plm, version).health,
                   LinkHealth::kEligibleUnverified);
     }
-    EXPECT_TRUE(plm.campaignView().empty());
+    EXPECT_EQ(plm.campaignView().size(), 1U);
+    EXPECT_EQ(plm.pendingActions(clock.now()).size(), 1U);
     const auto stats = plm.stats();
     EXPECT_EQ(stats.business_param_error, 1U);
     EXPECT_EQ(stats.business_lane_error, 1U);
     EXPECT_EQ(stats.business_unknown_error, 1U);
-    EXPECT_EQ(stats.campaign_created, 0U);
+    EXPECT_EQ(stats.campaign_created, 1U);
     EXPECT_EQ(stats.business_error_while_isolated, 0U);
 }
 
-TEST(UbProbeLinkManagerTest, BusinessFaultIsIdempotentWhileIsolated) {
+TEST(UbProbeLinkManagerTest, BusinessFaultIsIdempotentWhileVerificationPending) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());
     auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0),
@@ -316,11 +392,11 @@ TEST(UbProbeLinkManagerTest, BusinessFaultIsIdempotentWhileIsolated) {
 
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
-    auto isolated = healthOf(plm, first);
-    EXPECT_EQ(isolated.health, LinkHealth::kIsolated);
-    EXPECT_EQ(isolated.fault_epoch, 1U);
-    EXPECT_EQ(isolated.task, TaskState::kQueued);
-    EXPECT_EQ(isolated.next_probe_ns, clock.now());
+    auto pending = healthOf(plm, first);
+    EXPECT_EQ(pending.health, LinkHealth::kEligibleUnverified);
+    EXPECT_EQ(pending.fault_epoch, 1U);
+    EXPECT_EQ(pending.task, TaskState::kQueued);
+    EXPECT_EQ(pending.next_probe_ns, clock.now());
 
     auto campaigns = plm.campaignView();
     ASSERT_EQ(campaigns.size(), 1U);
@@ -330,22 +406,22 @@ TEST(UbProbeLinkManagerTest, BusinessFaultIsIdempotentWhileIsolated) {
     EXPECT_EQ(campaignEntryOf(campaigns[0], second)->state,
               EntryState::kQueued);
 
-    // Without business filtering the same isolated path keeps failing. That
-    // must not raise its fault epoch or merge the campaign (design §6.3-3),
-    // otherwise every in-flight probe would go stale forever.
+    // Repeated business errors while verification is pending must not make
+    // the in-flight probe stale or restart the campaign.
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
     EXPECT_EQ(healthOf(plm, first).fault_epoch, 1U);
     campaigns = plm.campaignView();
     ASSERT_EQ(campaigns.size(), 1U);
     EXPECT_EQ(campaigns[0].epoch, 1U);
-    EXPECT_EQ(plm.stats().business_error_while_isolated, 1U);
+    EXPECT_EQ(plm.stats().business_error_while_isolated, 0U);
 
     // A fault on another path of the same peer merges the campaign, and the
     // queued entry is re-armed under the new epoch.
     plm.onBusinessPathError(makeEvidence(0, 10, 1),
                             BusinessErrorKind::kPathFault, clock.now());
-    EXPECT_EQ(healthOf(plm, second).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, second).health,
+              LinkHealth::kEligibleUnverified);
     campaigns = plm.campaignView();
     ASSERT_EQ(campaigns.size(), 1U);
     EXPECT_EQ(campaigns[0].epoch, 2U);
@@ -365,7 +441,8 @@ TEST(UbProbeLinkManagerTest, ProbeSuccessRecoversOnlyWhenGatesPass) {
 
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
-    ASSERT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    ASSERT_EQ(healthOf(plm, version).health,
+              LinkHealth::kEligibleUnverified);
 
     uint64_t token_seq = 0;
     auto posted = postNext(plm, token_seq, clock.now());
@@ -397,7 +474,7 @@ TEST(UbProbeLinkManagerTest, ProbeSuccessRecoversOnlyWhenGatesPass) {
     EXPECT_EQ(plm.stats().path_state_healthy, 1U);
 }
 
-TEST(UbProbeLinkManagerTest, LaneErrorRetiresLaneOnceAndMarksPortPending) {
+TEST(UbProbeLinkManagerTest, OtherProbeCrDoesNotRetireLaneOrIsolate) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());
     RecordingReportSink reports;
@@ -420,32 +497,25 @@ TEST(UbProbeLinkManagerTest, LaneErrorRetiresLaneOnceAndMarksPortPending) {
         makeCompletion(posted->token, CompletionCategory::ENDPOINT_ERROR),
         clock.now()));
 
-    // A lane/configuration error must not mark the path bad (L-3), but the
-    // whole port becomes Pending and the lane is reported exactly once.
+    // CRs outside native 4/9 remain diagnostic evidence only.
     for (const auto& version : {first, second}) {
         const auto health = healthOf(plm, version);
-        EXPECT_EQ(health.health, version == first
-                                     ? LinkHealth::kIsolated
-                                     : LinkHealth::kEligibleUnverified);
-        EXPECT_TRUE(health.pending);
-        EXPECT_EQ(health.pending_reason, PendingReason::kLaneRetired);
+        EXPECT_EQ(health.health, LinkHealth::kEligibleUnverified);
+        EXPECT_FALSE(health.pending);
     }
-    ASSERT_EQ(reports.retire_calls.size(), 1U);
-    EXPECT_EQ(reports.retire_calls[0].jetty_generation, 1U);
-    EXPECT_EQ(reports.retire_calls[0].lane.local_nic, 0);
-    EXPECT_EQ(plm.stats().probe_failure_lane, 1U);
-    EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+    EXPECT_TRUE(reports.retire_calls.empty());
+    EXPECT_EQ(plm.stats().probe_failure_lane, 0U);
+    EXPECT_EQ(plm.stats().probe_lane_retire, 0U);
     EXPECT_EQ(plm.inflightCount(), 0U);
 
-    // Duplicate CQE: claimed already, so it only shows up as an unknown token;
-    // it must not report the lane twice.
+    // Duplicate CQE is still an unknown token and cannot retire the lane.
     EXPECT_TRUE(plm.onProbeCompletion(
         makeCompletion(posted->token, CompletionCategory::ENDPOINT_ERROR),
         clock.now()));
-    EXPECT_EQ(reports.retire_calls.size(), 1U);
+    EXPECT_TRUE(reports.retire_calls.empty());
     EXPECT_EQ(plm.stats().probe_unknown_token, 1U);
-    // A broken lane posts nothing until interface 7 replaces the handle.
-    EXPECT_TRUE(plm.pendingActions(clock.now()).empty());
+    // The other campaign entry can still be verified on the same lane.
+    EXPECT_FALSE(plm.pendingActions(clock.now()).empty());
 }
 
 TEST(UbProbeLinkManagerTest, ContextUnavailableDisablesPortAndCancelsCampaign) {
@@ -589,7 +659,8 @@ TEST(UbProbeLinkManagerTest, StaleCompletionReleasesSlotWithoutChangingHealth) {
     // outstanding success can no longer publish health.
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
-    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, first).health,
+              LinkHealth::kEligibleUnverified);
     EXPECT_EQ(healthOf(plm, first).fault_epoch, 1U);
     auto campaigns = plm.campaignView();
     ASSERT_EQ(campaigns.size(), 1U);
@@ -605,7 +676,8 @@ TEST(UbProbeLinkManagerTest, StaleCompletionReleasesSlotWithoutChangingHealth) {
     EXPECT_EQ(plm.stats().probe_stale, 1U);
     // A stale success is not current evidence, so it is not counted as one.
     EXPECT_EQ(plm.stats().probe_success, 0U);
-    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, first).health,
+              LinkHealth::kEligibleUnverified);
     // The task slot is released by probe_seq even though the result was stale,
     // and the matching campaign entry converges to a terminal state.
     EXPECT_EQ(healthOf(plm, first).inflight_seq, 0U);
@@ -655,11 +727,11 @@ TEST(UbProbeLinkManagerTest,
     ASSERT_TRUE(plm.onPoolAvailabilityChange(replaced).ok());
 
     // Old generation becomes an orphan (references retained), the slot is
-    // reset for the new generation, and the isolated path probes immediately.
+    // reset for the new generation, and pending verification probes again.
     EXPECT_EQ(plm.orphanCount(), 1U);
     EXPECT_EQ(plm.inflightCount(), 0U);
     auto health = healthOf(plm, version);
-    EXPECT_EQ(health.health, LinkHealth::kIsolated);
+    EXPECT_EQ(health.health, LinkHealth::kEligibleUnverified);
     EXPECT_FALSE(health.pending);
     EXPECT_EQ(health.next_probe_ns, clock.now());
     // Orphan transfer does not report interface 2.
@@ -679,7 +751,8 @@ TEST(UbProbeLinkManagerTest,
     EXPECT_EQ(plm.orphanCount(), 0U);
     EXPECT_EQ(plm.stats().probe_orphan_settled, 1U);
     EXPECT_EQ(plm.inflightCount(), 1U);
-    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, version).health,
+              LinkHealth::kEligibleUnverified);
 
     plm.onPostResult(new_probe->record, ProbePostOutcome::kAccepted,
                      clock.now());
@@ -731,9 +804,7 @@ TEST(UbProbeLinkManagerTest, PeerBudgetGatesCrossPortScheduling) {
     ASSERT_TRUE(
         plm.onProbeCompletion(makeCompletion(retry->token), clock.now()));
     EXPECT_EQ(healthOf(plm, second).health, LinkHealth::kHealthy);
-    // The lane error did not mark the first path bad; it stays isolated from
-    // its original business fault.
-    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kEligibleUnverified);
 }
 
 TEST(UbProbeLinkManagerTest, MaxInflightPerPortBoundsConcurrentProbes) {
@@ -782,7 +853,8 @@ TEST(UbProbeLinkManagerTest, MaxInflightPerPortBoundsConcurrentProbes) {
     ASSERT_NE(probe_c, nullptr);
     EXPECT_EQ(plm.inflightCount(), 2U);
     EXPECT_EQ(plm.stats().probe_inflight_per_port, 2U);
-    EXPECT_EQ(healthOf(plm, third).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, third).health,
+              LinkHealth::kEligibleUnverified);
 
     plm.onPostResult(probe_b, ProbePostOutcome::kAccepted, clock.now());
     plm.onPostResult(probe_c, ProbePostOutcome::kAccepted, clock.now());
@@ -836,7 +908,7 @@ TEST(UbProbeLinkManagerTest, HandleReplacedPreservesBackoff) {
     ASSERT_TRUE(probe.has_value());
     plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
     ASSERT_TRUE(plm.onProbeCompletion(
-        makeCompletion(probe->token, CompletionCategory::REMOTE_PATH_ERROR),
+        makeCompletion(probe->token, CompletionCategory::TIMEOUT),
         now));
     ASSERT_EQ(healthOf(plm, probe->record->key.version).health,
               LinkHealth::kIsolated);
@@ -867,7 +939,6 @@ TEST(UbProbeLinkManagerTest, RetryablePostRejectionKeepsTheVerificationTodo) {
                                                     makeEdgeSupply(0, 10, 1)});
     ASSERT_TRUE(plm.initialize(graph).ok());
     const PathVersion healthy{ProbePathKey{0, 10, 0}, 1, 1};
-    const PathVersion faulty{ProbePathKey{0, 10, 1}, 1, 1};
 
     // The faulty sibling starts a campaign that verifies both paths: the
     // healthy one is only probed because of this obligation.

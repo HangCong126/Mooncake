@@ -1718,6 +1718,36 @@ TEST(UbRailMonitorTest, PausesOnErrorWindowAndRecoversAfterCooldown) {
     EXPECT_DOUBLE_EQ(monitor.aggregateBandwidth(160), 10'000'000'000.0);
 }
 
+TEST(UbRailMonitorTest, CountsEveryAcceptedWrButSamplesOncePerWindow) {
+    RailMonitor monitor;
+    const auto first = makePath(0, 1, 5);
+    const auto replacement = makePath(0, 1, 6);
+    const auto other = makePath(0, 2, 1);
+    constexpr uint64_t kSecond = 1'000'000'000ULL;
+
+    EXPECT_TRUE(monitor.recordAcceptedPost(first, 1024, kSecond));
+    EXPECT_FALSE(monitor.recordAcceptedPost(first, 2048, 2 * kSecond));
+    EXPECT_FALSE(monitor.recordAcceptedPost(replacement, 4096, 3 * kSecond));
+    EXPECT_TRUE(monitor.recordAcceptedPost(other, 512, 3 * kSecond));
+    EXPECT_TRUE(monitor.recordAcceptedPost(first, 8192, 6 * kSecond));
+
+    const auto stats = monitor.stats(replacement, 6 * kSecond);
+    EXPECT_EQ(stats.posted_wrs, 4U);
+    EXPECT_EQ(stats.posted_bytes, 1024U + 2048U + 4096U + 8192U);
+    EXPECT_EQ(monitor.stats(other, 6 * kSecond).posted_wrs, 1U);
+
+    EXPECT_TRUE(monitor.observeBusinessError(first, 4, 6 * kSecond));
+    EXPECT_FALSE(monitor.observeBusinessError(replacement, 4, 7 * kSecond));
+    EXPECT_TRUE(monitor.observeBusinessError(first, 9, 7 * kSecond));
+    EXPECT_TRUE(monitor.observeBusinessError(first, 5, 7 * kSecond));
+    EXPECT_TRUE(monitor.observeBusinessError(first, -1, 7 * kSecond));
+    EXPECT_FALSE(monitor.observeBusinessError(first, -1, 8 * kSecond));
+    const auto after_errors = monitor.stats(first, 8 * kSecond);
+    EXPECT_EQ(after_errors.error_cr_4, 2U);
+    EXPECT_EQ(after_errors.error_cr_9, 1U);
+    EXPECT_EQ(after_errors.error_cr_other, 1U);
+}
+
 TEST(UbRailMonitorTest, ErrorsOutsideWindowDoNotPauseRail) {
     RailMonitor monitor(RailMonitorConfig{/*error_threshold=*/2,
                                           /*error_window_ns=*/10,

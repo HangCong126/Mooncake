@@ -52,6 +52,50 @@ bool RailMonitor::registerPath(const UbPostPath& path) {
     return true;
 }
 
+bool RailMonitor::recordAcceptedPost(const UbPostPath& path, uint64_t bytes,
+                                     uint64_t now_ns) {
+    if (!path.valid()) return false;
+    now_ns = normalizedNow(now_ns);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& state = getOrCreateLocked(path);
+    ++state.stats.posted_wrs;
+    state.stats.posted_bytes =
+        bytes > std::numeric_limits<uint64_t>::max() - state.stats.posted_bytes
+            ? std::numeric_limits<uint64_t>::max()
+            : state.stats.posted_bytes + bytes;
+    constexpr uint64_t kSampleIntervalNs = 5'000'000'000ULL;
+    if (state.last_post_sample_ns != 0 &&
+        (now_ns <= state.last_post_sample_ns ||
+         now_ns - state.last_post_sample_ns < kSampleIntervalNs)) {
+        return false;
+    }
+    state.last_post_sample_ns = now_ns;
+    return true;
+}
+
+bool RailMonitor::observeBusinessError(const UbPostPath& path,
+                                       int native_status, uint64_t now_ns) {
+    if (!path.valid()) return false;
+    now_ns = normalizedNow(now_ns);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& state = getOrCreateLocked(path);
+    if (native_status == 4) {
+        ++state.stats.error_cr_4;
+    } else if (native_status == 9) {
+        ++state.stats.error_cr_9;
+    } else if (native_status >= 0) {
+        ++state.stats.error_cr_other;
+    }
+    constexpr uint64_t kSampleIntervalNs = 5'000'000'000ULL;
+    uint64_t& last = state.last_error_sample_ns[native_status];
+    if (last != 0 &&
+        (now_ns <= last || now_ns - last < kSampleIntervalNs)) {
+        return false;
+    }
+    last = now_ns;
+    return true;
+}
+
 bool RailMonitor::available(const UbPostPath& path, uint64_t now_ns) {
     if (!path.valid()) return false;
     now_ns = normalizedNow(now_ns);

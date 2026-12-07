@@ -643,8 +643,7 @@ TEST(UbProbeIntegrationTest,
         EXPECT_NE(*seen->probe.begin(), *seen->business.begin());
     }
 
-    // A real business completion failure must feed the health state machine
-    // and start a campaign for that peer.
+    // A real business completion failure starts verification for that peer.
     env.adapter->failNextCompletion(CompletionCategory::REMOTE_PATH_ERROR);
     auto task = env.submitWrite();
     ASSERT_NE(task, nullptr);
@@ -655,7 +654,7 @@ TEST(UbProbeIntegrationTest,
     ASSERT_TRUE(
         pt::waitUntil([&] { return !env.plm->campaignView().empty(); }));
     EXPECT_EQ(pt::healthOf(*env.plm, env.version).health,
-              LinkHealth::kIsolated);
+              LinkHealth::kEligibleUnverified);
     EXPECT_EQ(env.plm->stats().probe_evidence_unmapped, 0U);
     EXPECT_EQ(env.plm->stats().campaign_created, 1U);
 
@@ -779,11 +778,9 @@ TEST(UbProbeIntegrationTest, LegacySelectionAllCrossScopeFailsClosed) {
     env.shutdown();
 }
 
-// F6b: a deadline timeout is the strongest path-fault evidence (nothing
-// completed, no native error code). It must feed the same PLM isolation and
-// probe-campaign chain as an adapter-level TIMEOUT, otherwise a suspended path
-// with no CQE would never start recovery.
-TEST(UbProbeIntegrationTest, DeadlineTimeoutIsolatesThePathAndStartsCampaign) {
+// A business deadline timeout has no native error code, but still starts
+// verification. Only a failed probe can isolate the path.
+TEST(UbProbeIntegrationTest, DeadlineTimeoutStartsCampaignWithoutIsolation) {
     ProbeWorkersEnv env;
     ASSERT_TRUE(env.initialize());
     ASSERT_TRUE(env.workers->start().ok());
@@ -800,7 +797,9 @@ TEST(UbProbeIntegrationTest, DeadlineTimeoutIsolatesThePathAndStartsCampaign) {
     EXPECT_EQ(task->transferStatus().s, TIMEOUT);
     EXPECT_EQ(env.workers->businessStats().business_deadline_timeouts, 1U);
     EXPECT_GT(env.plm->businessFaultEpoch(key), epoch_before);
-    EXPECT_EQ(env.plm->stats().path_state_isolated, 1U);
+    EXPECT_EQ(env.plm->stats().path_state_isolated, 0U);
+    EXPECT_EQ(pt::healthOf(*env.plm, env.version).health,
+              LinkHealth::kEligibleUnverified);
     EXPECT_EQ(env.plm->campaignView().size(), 1U);
     env.shutdown();
 }

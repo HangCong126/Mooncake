@@ -52,8 +52,8 @@ TEST(UbProbeCampaignTest, ConvergesThroughGateBlockedRecovery) {
     plm.onBusinessPathError(makeEvidence(0, 10, 1),
                             BusinessErrorKind::kPathFault, clock.now());
     ASSERT_EQ(plm.campaignView().size(), 1U);
-    ASSERT_EQ(healthOf(plm, first).health, LinkHealth::kIsolated);
-    ASSERT_EQ(healthOf(plm, second).health, LinkHealth::kIsolated);
+    ASSERT_EQ(healthOf(plm, first).health, LinkHealth::kEligibleUnverified);
+    ASSERT_EQ(healthOf(plm, second).health, LinkHealth::kEligibleUnverified);
 
     uint64_t token_seq = 0;
     auto first_probe = postNext(plm, token_seq, clock.now());
@@ -82,10 +82,10 @@ TEST(UbProbeCampaignTest, ConvergesThroughGateBlockedRecovery) {
     EXPECT_EQ(plm.stats().campaign_entry_ok, 2U);
     EXPECT_EQ(healthOf(plm, first).next_probe_ns, clock.now() + kIntervalNs);
 
-    // A newer fault while RECOVERING isolates again and opens a new campaign.
+    // A newer business fault while RECOVERING opens a new campaign.
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
-    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kRecovering);
     EXPECT_EQ(healthOf(plm, first).fault_epoch, 2U);
     EXPECT_EQ(healthOf(plm, second).health, LinkHealth::kRecovering);
     EXPECT_EQ(plm.campaignView().size(), 1U);
@@ -257,7 +257,7 @@ TEST(UbProbeCampaignTest, PostRejectionRollsEntryBackToQueued) {
 
     plm.onPostResult(probe->record, ProbePostOutcome::kRejected, clock.now());
     auto health = healthOf(plm, version);
-    EXPECT_EQ(health.health, LinkHealth::kIsolated);
+    EXPECT_EQ(health.health, LinkHealth::kEligibleUnverified);
     EXPECT_EQ(health.fault_epoch, 1U);
     // A rejected post closes the campaign entry instead of requeueing it.
     EXPECT_EQ(health.task, TaskState::kIdle);
@@ -401,7 +401,7 @@ TEST(UbProbeCampaignTest, GenerationMismatchFallsBackForFaultsOnly) {
     // current version (L-7: never lose a fault), and it is counted.
     plm.onBusinessPathError(makeEvidence(0, 10, 0, /*endpoint_generation=*/9),
                             BusinessErrorKind::kPathFault, clock.now());
-    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kEligibleUnverified);
     EXPECT_EQ(plm.stats().probe_evidence_unmapped, 1U);
 
     // A success with a mismatched generation must not promote a version it does
@@ -437,7 +437,7 @@ TEST(UbProbeCampaignTest, PortRevokedWaitsForReplacementWithoutReporting) {
     auto health = healthOf(plm, version);
     EXPECT_TRUE(health.pending);
     EXPECT_EQ(health.pending_reason, PendingReason::kPortRevoked);
-    EXPECT_EQ(health.health, LinkHealth::kIsolated);
+    EXPECT_EQ(health.health, LinkHealth::kEligibleUnverified);
     EXPECT_TRUE(plm.pendingActions(clock.now()).empty());
     // The queued campaign entry is blocked on resources, not on the scheduler.
     EXPECT_EQ(plm.stats().campaign_waiting_for_event, 1U);
@@ -482,7 +482,7 @@ TEST(UbProbeCampaignTest, RetiredHandleCompletionCannotPublishHealth) {
         plm.onProbeCompletion(makeCompletion(probe->token), clock.now()));
 
     EXPECT_EQ(plm.stats().probe_stale, 1U);
-    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
     EXPECT_EQ(healthOf(plm, version).inflight_seq, 0U);
     EXPECT_EQ(plm.inflightCount(), 0U);
     EXPECT_TRUE(plm.campaignView().empty());

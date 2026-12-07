@@ -441,6 +441,7 @@ class UbWorkers final : public gate::Sink {
     [[nodiscard]] PendingSlice withDeferralCount(const PendingSlice& pending);
     // Periodic, rate-limited business summary (production observation outlet).
     void logBusinessSummary(uint64_t now_ns);
+    void logRailTraffic(uint64_t now_ns);
     // W3 pooled tail of processPending: K -> lease(+credit) -> claim snapshot
     // -> claim review -> commit -> publish -> tristate post (design §8.1).
     void processPendingPooled(
@@ -762,6 +763,8 @@ class UbWorkers final : public gate::Sink {
     ParamErrorEdgeTracker param_error_edges_;
     std::atomic<uint64_t> business_deadline_timeouts_{0};
     std::atomic<uint64_t> last_rail_log_ns_{0};
+    std::mutex rail_log_mutex_;
+    std::unordered_map<UbRailKey, RailStats, UbRailKeyHash> rail_log_previous_;
     std::atomic<uint64_t> declared_candidates_total_{0};
     std::atomic<uint64_t> declared_candidates_denied_{0};
     // Bounded record of unproven destructions, used to attribute a completion

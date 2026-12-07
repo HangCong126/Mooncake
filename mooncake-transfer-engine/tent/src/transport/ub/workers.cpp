@@ -1068,6 +1068,7 @@ void UbWorkers::pollingLoop(size_t poller_index) {
             scanTimeouts();
             last_timeout_scan = now;
         }
+        logRailTraffic(now);
         logBusinessSummary(now);
         logPollStats(poll_stats, "business", poller_index, now, last_stats_ns);
         if (progressed) {
@@ -1161,6 +1162,56 @@ void UbWorkers::logPollStats(PollStats& stats, const char* role,
     last_stats_ns = now_ns;
 }
 
+void UbWorkers::logRailTraffic(uint64_t now_ns) {
+    if (probe_manager_ == nullptr || rail_monitor_ == nullptr) return;
+    constexpr uint64_t kWindowNs = 5'000'000'000ULL;
+    uint64_t last = last_rail_log_ns_.load(std::memory_order_acquire);
+    if (now_ns <= last || now_ns - last < kWindowNs) return;
+    std::unique_lock<std::mutex> lock(rail_log_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    if (!last_rail_log_ns_.compare_exchange_strong(
+            last, now_ns, std::memory_order_acq_rel)) {
+        return;
+    }
+    const uint64_t window_ms = last == 0 ? 5000 : (now_ns - last) / 1'000'000;
+    const auto delta = [](uint64_t current, uint64_t previous) {
+        return current >= previous ? current - previous : 0;
+    };
+    for (const auto& rail : rail_monitor_->allStats(now_ns)) {
+        if (rail.posted_wrs == 0 && rail.error_cr_4 == 0 &&
+            rail.error_cr_9 == 0 && rail.error_cr_other == 0 &&
+            rail.completion_errors == 0 && rail.timeouts == 0) {
+            continue;
+        }
+        RailStats& previous = rail_log_previous_[rail.key];
+        LOG(INFO) << "UBLINKTRACE phase=wr_window ts_ms="
+                  << probeLogWallTimeMs() << " window_ms=" << window_ms
+                  << " local_nic=" << rail.key.local_topology_id
+                  << " peer=" << rail.key.remote_segment_id
+                  << " remote_nic=" << rail.key.remote_device_id
+                  << " posted_wr="
+                  << delta(rail.posted_wrs, previous.posted_wrs)
+                  << " posted_bytes="
+                  << delta(rail.posted_bytes, previous.posted_bytes)
+                  << " completed_wr="
+                  << delta(rail.successful_completions,
+                           previous.successful_completions)
+                  << " completed_bytes="
+                  << delta(rail.completed_bytes, previous.completed_bytes)
+                  << " error_wr="
+                  << delta(rail.completion_errors,
+                           previous.completion_errors)
+                  << " timeout_wr=" << delta(rail.timeouts, previous.timeouts)
+                  << " error_cr_4="
+                  << delta(rail.error_cr_4, previous.error_cr_4)
+                  << " error_cr_9="
+                  << delta(rail.error_cr_9, previous.error_cr_9)
+                  << " error_cr_other="
+                  << delta(rail.error_cr_other, previous.error_cr_other);
+        previous = rail;
+    }
+}
+
 void UbWorkers::logBusinessSummary(uint64_t now_ns) {
     // One line every 5s, emitted by whichever poller wins the CAS. Only while
     // there is something to say, so an idle transport stays silent. This is the
@@ -1227,33 +1278,6 @@ void UbWorkers::logBusinessSummary(uint64_t now_ns) {
     if (stats.queue_depth == 0 && stats.parked_depth == 0 &&
         stats.pool_lease_attempts == 0 && drain.drain_begin == 0) {
         return;
-    }
-    uint64_t last_rail = last_rail_log_ns_.load(std::memory_order_acquire);
-    if (now_ns - last_rail >= 30'000'000'000ULL &&
-        last_rail_log_ns_.compare_exchange_strong(last_rail, now_ns,
-                                                  std::memory_order_acq_rel) &&
-        rail_monitor_ != nullptr) {
-        for (const auto& rail : rail_monitor_->allStats(now_ns)) {
-            LOG(INFO) << "UB rail business: local_topology_id="
-                      << rail.key.local_topology_id
-                      << " remote_device_id=" << rail.key.remote_device_id
-                      << " remote_segment_id=" << rail.key.remote_segment_id
-                      << " paused=" << (rail.paused ? 1 : 0)
-                      << " ok=" << rail.successful_completions
-                      << " err=" << rail.completion_errors
-                      << " timeout=" << rail.timeouts
-                      << " recoveries=" << rail.recoveries
-                      << " rebuilds=" << rail.endpoint_rebuilds
-                      << " pauses=" << rail.pauses << " ewma_lat_us="
-                      << (rail.ewma_latency_ns < 0
-                              ? -1.0
-                              : rail.ewma_latency_ns / 1000.0)
-                      << " ewma_bw_mbps="
-                      << (rail.ewma_bandwidth_bytes_per_second < 0
-                              ? -1.0
-                              : rail.ewma_bandwidth_bytes_per_second * 8.0 /
-                                    1e6);
-        }
     }
     const auto gate = completionStats();
     LOG(INFO) << "UB business: queued=" << stats.queue_depth
@@ -1429,7 +1453,7 @@ bool UbWorkers::pollProbeSlot(size_t slot_index,
     const int local_nic = slot.context ? slot.context->topologyId() : -1;
     for (const auto& completion : completions) {
         if (completion.category != CompletionCategory::SUCCESS) {
-            LOG(WARNING) << "UB probe poller error CR: ts_ms="
+            LOG(WARNING) << "UBLINKTRACE phase=probe_poller_cr ts_ms="
                          << probeLogWallTimeMs() << " local_nic=" << local_nic
                          << " jfc_handle=" << slot.jfc.get()
                          << " jetty_id=" << completion.local_jetty_id
@@ -1521,6 +1545,29 @@ bool UbWorkers::dispatchCompletion(const Completion& completion, int local_nic,
         // contract stays visible in the stats snapshot.
         gate::HandlerRef handler(record->core, *this, gate_ctx_);
         const WrFacts facts = makeWrFacts(completion, record.get());
+        if (completion.category != CompletionCategory::SUCCESS &&
+            rail_monitor_->observeBusinessError(
+                record->path, completion.native_status,
+                cqe_seen_ns == 0 ? steadyNowNs() : cqe_seen_ns)) {
+            LOG(WARNING) << "UBLINKTRACE phase=wr_cr ts_ms="
+                      << probeLogWallTimeMs()
+                      << " local_nic=" << record->path.local_topology_id
+                      << " peer=" << record->path.remote_segment_id
+                      << " remote_nic=" << record->path.remote_device_id
+                      << " token=" << record->core.token
+                      << " cqe_seen_ns=" << cqe_seen_ns
+                      << " jetty_id=" << completion.local_jetty_id
+                      << " jetty_gen=" << record->core.jetty_generation
+                      << " opcode="
+                      << (record->pending.opcode == Request::READ ? "read"
+                                                                  : "write")
+                      << " requested_bytes="
+                      << record->pending.slice->spec().length
+                      << " completed_bytes=" << completion.completed_bytes
+                      << " native_status=" << completion.native_status
+                      << " category="
+                      << completionCategoryName(completion.category);
+        }
         if (facts.outcome == CompletionOutcome::kLengthMismatch) {
             gate_ctx_.stats.completion_length_mismatch.fetch_add(
                 1, std::memory_order_relaxed);
@@ -3040,7 +3087,22 @@ void UbWorkers::postLegacy(const PendingSlice& pending, size_t worker_index,
                 << record->core.token;
         }
         if (acceptance == PostAcceptance::kAccepted) {
-            rail_monitor_->registerPath(path);
+            const bool sample = rail_monitor_->recordAcceptedPost(
+                path, length, record->posted_ns);
+            if (probe_manager_ != nullptr && sample) {
+                LOG(INFO) << "UBLINKTRACE phase=wr_sample ts_ms="
+                          << probeLogWallTimeMs()
+                          << " local_nic=" << path.local_topology_id
+                          << " peer=" << path.remote_segment_id
+                          << " remote_nic=" << path.remote_device_id
+                          << " token=" << record->core.token
+                          << " jetty_id=" << (jetty ? jetty->id() : 0)
+                          << " jetty_gen=" << record->core.jetty_generation
+                          << " opcode="
+                          << (pending.opcode == Request::READ ? "read"
+                                                              : "write")
+                          << " bytes=" << length;
+            }
             if (!status.ok()) {
                 LOG_EVERY_N(WARNING, 1000)
                     << "UB post returned an error after accepting the WR: "
@@ -3342,7 +3404,22 @@ void UbWorkers::processPendingPooled(
                 << " drains until a fence proves responsibility";
         }
         if (acceptance == PostAcceptance::kAccepted) {
-            rail_monitor_->registerPath(path);
+            const bool sample = rail_monitor_->recordAcceptedPost(
+                path, length, record->posted_ns);
+            if (probe_manager_ != nullptr && sample) {
+                LOG(INFO) << "UBLINKTRACE phase=wr_sample ts_ms="
+                          << probeLogWallTimeMs()
+                          << " local_nic=" << path.local_topology_id
+                          << " peer=" << path.remote_segment_id
+                          << " remote_nic=" << path.remote_device_id
+                          << " token=" << record->core.token
+                          << " jetty_id=" << (jetty ? jetty->id() : 0)
+                          << " jetty_gen=" << record->core.jetty_generation
+                          << " opcode="
+                          << (pending.opcode == Request::READ ? "read"
+                                                              : "write")
+                          << " bytes=" << length;
+            }
             if (!status.ok()) {
                 LOG_EVERY_N(WARNING, 1000)
                     << "UB post returned an error after accepting the WR: "
@@ -3719,7 +3796,9 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
         } else {
             probe_manager_->onBusinessPathError(business->path, kind, now);
         }
-        if (kind == BusinessErrorKind::kPathFault) {
+        if (kind == BusinessErrorKind::kPathFault ||
+            kind == BusinessErrorKind::kLaneError ||
+            kind == BusinessErrorKind::kUnknown) {
             const ProbePathKey key = business->probe_key.valid()
                                          ? business->probe_key
                                          : ProbePathKey{
@@ -3743,11 +3822,8 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
             expired_inflight_.fetch_add(1, std::memory_order_relaxed);
         }
         rail_monitor_->recordTimeout(business->path, now);
-        // A deadline timeout is the strongest path-fault evidence there is:
-        // nothing completed and there is no native error code to attribute.
-        // Feed the same isolation/probe chain as an adapter-level TIMEOUT,
-        // otherwise "suspended with no CQE" - the one case that most needs
-        // probe recovery - would never start a probe campaign.
+        // A deadline timeout has no native CR to identify the path. Request
+        // independent probe verification before changing path health.
         //
         // Deliberately NOT `endpoint_retirer_`: unlike the adapter-level
         // TIMEOUT, the timeout fence already fenced this specific Jetty, so
@@ -3758,19 +3834,22 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
         const uint64_t age_us = now > business->posted_ns
                                     ? (now - business->posted_ns) / 1000ULL
                                     : 0ULL;
-        LOG_EVERY_N(WARNING, 100)
-            << "UB business deadline timeout: token=" << record.token
-            << " task="
-            << reinterpret_cast<uint64_t>(business->pending.task.get())
-            << " slice=" << business->attempt.slice_id
-            << " attempt=" << business->attempt.attempt
-            << " local_nic=" << record.path.local_nic
-            << " remote_device=" << record.path.remote_nic
-            << " remote_segment=" << record.path.segment_id
-            << " jetty_gen=" << record.jetty_generation
-            << " lane_gen=" << business->pooled_lane.lane_generation
-            << " posted_age_us=" << age_us
-            << " deadline_us=" << params_.slice_timeout_ms * 1000ULL;
+        if (rail_monitor_->observeBusinessError(business->path, -1, now)) {
+            LOG(WARNING)
+                << "UBLINKTRACE phase=business_timeout ts_ms="
+                << probeLogWallTimeMs() << " token=" << record.token
+                << " task="
+                << reinterpret_cast<uint64_t>(business->pending.task.get())
+                << " slice=" << business->attempt.slice_id
+                << " attempt=" << business->attempt.attempt
+                << " local_nic=" << record.path.local_nic
+                << " remote_nic=" << record.path.remote_nic
+                << " peer=" << record.path.segment_id
+                << " jetty_gen=" << record.jetty_generation
+                << " lane_gen=" << business->pooled_lane.lane_generation
+                << " posted_age_us=" << age_us
+                << " deadline_us=" << params_.slice_timeout_ms * 1000ULL;
+        }
         return;
     }
     const char* category = "unknown";
@@ -3805,22 +3884,32 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
             category = "success";
             break;
     }
-    LOG_EVERY_N(WARNING, 20)
-        << "UB business error: token=" << record.token
-        << " task=" << reinterpret_cast<uint64_t>(business->pending.task.get())
-        << " slice=" << business->attempt.slice_id
-        << " attempt=" << business->attempt.attempt
-        << " kind=" << recordKindName(record.kind)
-        << " local_nic=" << record.path.local_nic
-        << " remote_device=" << record.path.remote_nic
-        << " remote_segment=" << record.path.segment_id << " acceptance="
-        << postAcceptanceName(record.acceptance.load(std::memory_order_relaxed))
-        << " terminal=" << completionOutcomeName(record.terminal.outcome)
-        << " category=" << category << " jetty_gen=" << record.jetty_generation
-        << " lane_gen=" << business->pooled_lane.lane_generation << " pool_gen="
-        << (business->endpoint && business->endpoint->context()
-                ? business->endpoint->context()->incarnation()
-                : 0);
+    const int fault_sample_key =
+        -100 - static_cast<int>(record.terminal.outcome);
+    if (rail_monitor_->observeBusinessError(business->path, fault_sample_key,
+                                            now)) {
+        LOG(WARNING)
+            << "UBLINKTRACE phase=business_fault ts_ms="
+            << probeLogWallTimeMs() << " token=" << record.token
+            << " task="
+            << reinterpret_cast<uint64_t>(business->pending.task.get())
+            << " slice=" << business->attempt.slice_id
+            << " attempt=" << business->attempt.attempt
+            << " kind=" << recordKindName(record.kind)
+            << " local_nic=" << record.path.local_nic
+            << " remote_nic=" << record.path.remote_nic
+            << " peer=" << record.path.segment_id << " acceptance="
+            << postAcceptanceName(
+                   record.acceptance.load(std::memory_order_relaxed))
+            << " terminal=" << completionOutcomeName(record.terminal.outcome)
+            << " category=" << category
+            << " jetty_gen=" << record.jetty_generation
+            << " lane_gen=" << business->pooled_lane.lane_generation
+            << " pool_gen="
+            << (business->endpoint && business->endpoint->context()
+                    ? business->endpoint->context()->incarnation()
+                    : 0);
+    }
     switch (record.terminal.outcome) {
         case CompletionOutcome::kLocalDeviceError:
             if (business->endpoint && business->endpoint->context()) {
@@ -3850,9 +3939,9 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
             return;
         case CompletionOutcome::kLocalAccessError:
             // A link-down can surface as a local access error. Treat it like a
-            // remote path fault: isolate the path and let the slice retry on
-            // another one. A genuine token/permission error exhausts the
-            // bounded retry budget instead of failing on the first attempt.
+            // remote path fault: verify the path with the probe Jetty. A
+            // genuine token/permission error exhausts the bounded retry
+            // budget instead of isolating the path on this business CR alone.
             if (probe_manager_ != nullptr) {
                 report_error(BusinessErrorKind::kPathFault);
             }

@@ -134,7 +134,7 @@ TEST(UbProbeTestModeTest, RejectedTestPostDoesNotIsolate) {
     EXPECT_FALSE(plm.pendingActions(clock.now()).empty());
 }
 
-TEST(UbProbeTestModeTest, MemoryErrorIsolatesWithoutLaneRebuild) {
+TEST(UbProbeTestModeTest, MemoryErrorOnlyLogsWithoutLaneRebuild) {
     TestClock clock;
     ProbeLinkManager plm(testParams(), clock.clock());
     RecordingReportSink reports;
@@ -154,8 +154,8 @@ TEST(UbProbeTestModeTest, MemoryErrorIsolatesWithoutLaneRebuild) {
     ASSERT_TRUE(plm.onProbeCompletion(
         makeCompletion(probe->token, CompletionCategory::MEMORY_ERROR),
         clock.now()));
-    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
-    EXPECT_EQ(plm.stats().probe_area_config_error, 1U);
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kHealthy);
+    EXPECT_EQ(plm.stats().probe_area_config_error, 0U);
     EXPECT_EQ(plm.stats().probe_test_fail, 1U);
     EXPECT_TRUE(reports.retire_calls.empty());
 
@@ -194,7 +194,7 @@ TEST(UbProbeTestModeTest, CampaignMemoryErrorDoesNotRebuildLane) {
     ASSERT_TRUE(plm.onProbeCompletion(
         makeCompletion(campaign->token, CompletionCategory::MEMORY_ERROR),
         clock.now()));
-    EXPECT_EQ(plm.stats().probe_area_config_error, 1U);
+    EXPECT_EQ(plm.stats().probe_area_config_error, 0U);
     EXPECT_TRUE(reports.retire_calls.empty());
     EXPECT_TRUE(std::ranges::none_of(
         plm.pendingActions(clock.now()),

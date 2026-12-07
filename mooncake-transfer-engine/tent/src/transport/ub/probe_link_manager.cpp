@@ -94,10 +94,10 @@ EntryState mapCampaignOutcome(CompletionCategory category) {
     switch (category) {
         case CompletionCategory::SUCCESS:
             return EntryState::kOk;
-        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::LOCAL_ACCESS_ERROR:
         case CompletionCategory::TIMEOUT:
             return EntryState::kFail;
+        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::LOCAL_DEVICE_ERROR:
         case CompletionCategory::ENDPOINT_ERROR:
         case CompletionCategory::MEMORY_ERROR:
@@ -105,6 +105,22 @@ EntryState mapCampaignOutcome(CompletionCategory category) {
         default:
             return EntryState::kCanceled;
     }
+}
+
+const char* businessErrorKindName(BusinessErrorKind kind) {
+    switch (kind) {
+        case BusinessErrorKind::kPathFault:
+            return "path_fault";
+        case BusinessErrorKind::kContextFailure:
+            return "context_failure";
+        case BusinessErrorKind::kLaneError:
+            return "lane_error";
+        case BusinessErrorKind::kParamError:
+            return "param_error";
+        case BusinessErrorKind::kUnknown:
+            return "unknown";
+    }
+    return "unknown";
 }
 
 }  // namespace
@@ -281,7 +297,8 @@ void ProbeLinkManager::emitEffects(const Effects& effects) {
         wake = wake_;
     }
     for (const auto& transition : effects.health_transitions) {
-        LOG(INFO) << "UB probe path state: local_nic="
+        LOG(INFO) << "UBLINKTRACE phase=path_state ts_ms="
+                  << probeLogWallTimeMs() << " local_nic="
                   << transition.version.path.local_nic
                   << " peer=" << transition.version.path.segment_id
                   << " remote_nic=" << transition.version.path.remote_nic
@@ -335,12 +352,13 @@ void ProbeLinkManager::setHealthLocked(const PathVersion& version,
             ++stats_.path_state_disabled;
             break;
     }
-    // Path-bucket availability changes for health changes that alter business
-    // eligibility, plus disable. ELIGIBLE -> HEALTHY does not change
-    // eligibility, and ISOLATED -> RECOVERING keeps the path unusable, so
-    // neither wakes deferred business slices (design §6.2).
+    // Wake business routing when health changes eligibility. ELIGIBLE ->
+    // HEALTHY and ISOLATED -> RECOVERING keep the same eligibility.
     if (health == LinkHealth::kHealthy || health == LinkHealth::kIsolated ||
-        health == LinkHealth::kDisabled) {
+        health == LinkHealth::kDisabled ||
+        (health == LinkHealth::kRecovering &&
+         (previous == LinkHealth::kHealthy ||
+          previous == LinkHealth::kEligibleUnverified))) {
         effects.bump = true;
     }
 }
@@ -386,8 +404,10 @@ bool ProbeLinkManager::timeEligibleLocked(const PathVersion& version,
         }
     } else if (!params_.monitor_connected_paths &&
                runtime.health != LinkHealth::kIsolated &&
-               runtime.health != LinkHealth::kRecovering) {
-        // The declared graph keeps its campaign-only policy on healthy paths.
+               runtime.health != LinkHealth::kRecovering &&
+               !runtime.business_verification_pending) {
+        // Healthy paths are quiet unless a business error has requested an
+        // independent probe whose result is still outstanding.
         return false;
     }
     return true;
@@ -753,6 +773,7 @@ void ProbeLinkManager::onPostResult(const std::shared_ptr<ProbeRecord>& record,
                 } else if (rejections > params_.post_rejection_cap) {
                     // Give up the obligation explicitly and count it.
                     ++stats_.probe_verification_abandoned;
+                    runtime->business_verification_pending = false;
                     campaignProgressLocked(record->key, EntryState::kCanceled);
                     LOG_EVERY_N(WARNING, 10)
                         << "UB probe verification abandoned after "
@@ -785,6 +806,7 @@ void ProbeLinkManager::onPostResult(const std::shared_ptr<ProbeRecord>& record,
             releaseBudgetLocked(record->peer);
             PathRuntime* runtime = findPathLocked(record->key.version);
             if (runtime != nullptr) {
+                runtime->business_verification_pending = false;
                 if (record->test_probe) {
                     runtime->test_due_ns = now + params_.testIntervalNs();
                 } else {
@@ -873,6 +895,12 @@ bool ProbeLinkManager::onProbeCompletion(const Completion& completion,
             }
         } else {
             auto record = inflight->second;
+            LOG(INFO) << "UBLINKTRACE phase=probe_cr ts_ms="
+                      << probeLogWallTimeMs() << " " << probeKeyText(record->key)
+                      << " token=" << completion.token
+                      << " native_status=" << completion.native_status
+                      << " category="
+                      << completionCategoryName(completion.category);
             if (verbose_events_ || VLOG_IS_ON(1)) {
                 if (verbose_events_) {
                     LOG(INFO)
@@ -1030,6 +1058,24 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
     // inside the same selftest are non-test records but still must not rebuild
     // the lane: the selftest peer descriptor source is static.
     const bool test_mode = params_.test_periodic_all;
+    runtime.business_verification_pending = false;
+    if (completion.category != CompletionCategory::SUCCESS &&
+        completion.native_status != 4 && completion.native_status != 9) {
+        // Only native CR 4 (local access) and 9 (ACK timeout) are currently
+        // path-fault evidence. Other CRs are logged but do not change health,
+        // retire probe resources, or accumulate failure/backoff state.
+        LOG(WARNING) << "UBLINKTRACE phase=probe_cr_ignored ts_ms="
+                     << probeLogWallTimeMs() << " " << pathText(version)
+                     << " native_status=" << completion.native_status
+                     << " category="
+                     << completionCategoryName(completion.category);
+        if (test_probe) ++stats_.probe_test_fail;
+        if (runtime.health == LinkHealth::kIsolated ||
+            runtime.health == LinkHealth::kRecovering) {
+            runtime.next_probe_ns = now_ns + params_.intervalNs();
+        }
+        return;
+    }
     switch (completion.category) {
         case CompletionCategory::SUCCESS: {
             const uint64_t failures_before_reset = runtime.consecutive_failures;
@@ -1050,7 +1096,8 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                                 "probe_success", effects);
             }
             if (externalGateOk(edge)) {
-                LOG(INFO) << "UB probe path recovered: " << pathText(version)
+                LOG(INFO) << "UBLINKTRACE phase=probe_verified ts_ms="
+                          << probeLogWallTimeMs() << " " << pathText(version)
                           << " failures_since_isolated="
                           << failures_before_reset;
                 publishHealthyLocked(version, runtime, "probe_success",
@@ -1062,12 +1109,13 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 // Probe proved liveness, but an external gate is closed:
                 // stay RECOVERING and keep proving liveness on the normal
                 // interval (design §10.3).
+                setHealthLocked(version, runtime, LinkHealth::kRecovering,
+                                "probe_success_gate_closed", effects);
                 ++stats_.probe_gate_blocked_by_external;
                 runtime.next_probe_ns = now_ns + params_.intervalNs();
             }
             return;
         }
-        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::TIMEOUT: {
             // Provider-side ACK timeout carries a completion and is treated as
             // a path fault, while the lane is retired too, so both possible
@@ -1092,7 +1140,7 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                     backoffDelayLocked(runtime.consecutive_failures);
                 runtime.next_probe_ns = now_ns + runtime.backoff_ns;
             }
-            LOG(WARNING) << "UB probe path error: ts_ms="
+            LOG(WARNING) << "UBLINKTRACE phase=probe_path_error ts_ms="
                          << probeLogWallTimeMs() << " " << pathText(version)
                          << " native_status=" << completion.native_status
                          << " category="
@@ -1137,8 +1185,9 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 runtime.backoff_ns = params_.intervalNs();
                 runtime.next_probe_ns = now_ns + runtime.backoff_ns;
             }
-            LOG(WARNING) << "UB probe path local access error: "
-                         << pathText(version)
+            LOG(WARNING) << "UBLINKTRACE phase=probe_path_error ts_ms="
+                         << probeLogWallTimeMs() << " " << pathText(version)
+                         << " native_status=" << completion.native_status
                          << " failures=" << runtime.consecutive_failures
                          << " backoff_ns=" << runtime.backoff_ns
                          << " next_probe_ns=" << runtime.next_probe_ns;
@@ -1153,83 +1202,13 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
             }
             return;
         }
+        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::MEMORY_ERROR:
-            // Probe area/token mismatch is a lane/configuration problem, never
-            // evidence that the path is bad (design §9.3 / L-3).
-            ++stats_.probe_area_config_error;
-            if (test_mode) {
-                if (test_probe) ++stats_.probe_test_fail;
-                // Test mode has a static peer descriptor source; retiring the
-                // lane would rotate the probe target/area and make the next
-                // test fail for a descriptor reason, not a link reason. Keep
-                // the lane and let the next interval re-check the link.
-                if (runtime.health != LinkHealth::kIsolated) {
-                    ++runtime.fault_epoch;
-                    setHealthLocked(version, runtime, LinkHealth::kIsolated,
-                                    "probe_failure", effects);
-                }
-                runtime.next_probe_ns = now_ns + params_.intervalNs();
-                return;
-            }
-            // A link-down can surface as a local access error (MEMORY_ERROR).
-            // Retiring the lane on every such completion rotates the probe
-            // area, bumps the publication and produces a rebuild storm; the
-            // peer publication needed to refresh the area cannot reach us
-            // while the link is down, so the path never stabilizes. Retire
-            // once (the design's lane/config response), then keep the lane
-            // stable and back off like a path fault: the first successful
-            // probe after link-up recovers the path.
-            ++runtime.consecutive_failures;
-            // Same cadence as the path-fault branch: some drivers report a
-            // link-down as MEMORY_ERROR rather than LOCAL_ACCESS_ERROR, so the
-            // lane/config retry must not sit behind a 4 * interval cap either.
-            // The lane is retired at most once here too, so retrying on the
-            // plain interval carries no rebuild storm.
-            runtime.backoff_ns = params_.intervalNs();
-            runtime.next_probe_ns = now_ns + runtime.backoff_ns;
-            if (runtime.health != LinkHealth::kIsolated) {
-                // HEALTHY paths are not probed periodically, so a lane that
-                // was just rebuilt would never be verified. Mark the path
-                // isolated to keep it on the probe schedule until it recovers.
-                ++runtime.fault_epoch;
-                setHealthLocked(version, runtime, LinkHealth::kIsolated,
-                                "probe_failure", effects);
-            }
-            LOG(WARNING) << "UB probe area configuration error: "
-                         << pathText(version)
-                         << " jetty_gen=" << port.generation
-                         << " failures=" << runtime.consecutive_failures
-                         << " backoff_ns=" << runtime.backoff_ns;
-            if (runtime.consecutive_failures == 1) {
-                laneRetireLocked(
-                    port, now_ns, version,
-                    Status::InternalError("probe area config error"), effects);
-                markPortPendingLocked(port, PendingReason::kLaneRetired,
-                                      now_ns);
-            }
-            return;
         case CompletionCategory::LOCAL_DEVICE_ERROR:
         case CompletionCategory::ENDPOINT_ERROR:
         case CompletionCategory::UNKNOWN_ERROR:
         default:
-            ++stats_.probe_failure_lane;
-            if (test_mode) {
-                if (test_probe) ++stats_.probe_test_fail;
-                if (runtime.health != LinkHealth::kIsolated) {
-                    ++runtime.fault_epoch;
-                    setHealthLocked(version, runtime, LinkHealth::kIsolated,
-                                    "probe_failure", effects);
-                }
-                runtime.next_probe_ns = now_ns + params_.intervalNs();
-                return;
-            }
-            LOG(WARNING) << "UB probe lane error: " << pathText(version)
-                         << " jetty_gen=" << port.generation << " category="
-                         << static_cast<int>(completion.category);
-            laneRetireLocked(port, now_ns, version,
-                             Status::InternalError("probe lane error"),
-                             effects);
-            markPortPendingLocked(port, PendingReason::kLaneRetired, now_ns);
+            // Filtered above. Keep the switch exhaustive for future enums.
             return;
     }
 }
@@ -1559,8 +1538,7 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
                                                    uint64_t endpoint_generation,
                                                    BusinessErrorKind kind,
                                                    uint64_t now_ns) {
-    // Shutdown only settles existing responsibility: no new campaign and no new
-    // isolation (design §14.1-8).
+    // Shutdown only settles existing responsibility: no new campaign.
     if (!accepting_.load()) return;
     const uint64_t now = normalizedNow(now_ns);
 
@@ -1587,9 +1565,10 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
         } else {
             ++stats_.business_unknown_error;
         }
-        return;
     }
-    if (kind != BusinessErrorKind::kPathFault) return;
+    if (kind != BusinessErrorKind::kPathFault &&
+        kind != BusinessErrorKind::kLaneError &&
+        kind != BusinessErrorKind::kUnknown) return;
 
     Effects effects;
     {
@@ -1600,9 +1579,6 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
         PathRuntime* runtime = findPathLocked(*version);
         if (runtime == nullptr) return;
         if (runtime->health == LinkHealth::kIsolated) {
-            // Idempotent: without business filtering in W1 the same isolated
-            // path keeps failing; bumping its epoch would make every in-flight
-            // probe stale and the path could never recover (design §6.3-3).
             ++stats_.business_error_while_isolated;
             return;
         }
@@ -1612,13 +1588,19 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
             ++stats_.business_error_while_disabled;
             return;
         }
+        if (runtime->business_verification_pending) return;
+        // Business Jetty errors are a request to verify the path, not proof
+        // that the independent probe Jetty cannot reach the peer.
+        runtime->business_verification_pending = true;
         ++runtime->fault_epoch;
-        setHealthLocked(*version, *runtime, LinkHealth::kIsolated,
-                        "business_path_error", effects);
         runtime->backoff_ns = 0;
         runtime->next_probe_ns = now;
         runtime->consecutive_failures = 0;
         mergeOrCreateCampaignLocked(runtime->peer, now);
+        LOG(INFO) << "UBLINKTRACE phase=verification_start ts_ms="
+                  << probeLogWallTimeMs() << " " << pathText(*version)
+                  << " business_error=" << businessErrorKindName(kind)
+                  << " fault_epoch=" << runtime->fault_epoch;
     }
     emitEffects(effects);
 }
@@ -1833,7 +1815,8 @@ void ProbeLinkManager::laneRetireLocked(PortRuntime& port, uint64_t now_ns,
         effects.reason = reason;
         ++stats_.probe_lane_retire;
         LOG(WARNING)
-            << "UB probe lane retired: ts_ms=" << probeLogWallTimeMs()
+            << "UBLINKTRACE phase=probe_lane_retired ts_ms="
+            << probeLogWallTimeMs()
             << " local_nic=" << port.supply.local_nic
             << " jetty_id=" << effects.lane.native_jetty_id
             << " jetty_gen=" << port.generation
@@ -2042,8 +2025,9 @@ Status ProbeLinkManager::applyEventLocked(const ProbeEvent& event,
             port->handle_valid = true;
             port->broken_since_ns = 0;
             clearPortPendingLocked(*port);
-            // Continue from the previous health: an isolated path probes
-            // immediately on the new handle, healthy paths stay quiet.
+            // Continue from the previous health. A replacement preserves an
+            // existing backoff so repeated lane failures cannot cause a
+            // rebuild/probe storm.
             for (const auto& version : port->paths) {
                 PathRuntime* runtime = findPathLocked(version);
                 if (runtime == nullptr) continue;
@@ -2244,9 +2228,27 @@ void ProbeLinkManager::scanTimeouts(uint64_t now_ns) {
             // and let a late completion or a new handle generation resolve it.
             ++stats_.probe_timeout_unknown;
             LOG(WARNING)
-                << "UB probe completion timeout (software deadline): ts_ms="
+                << "UBLINKTRACE phase=probe_timeout ts_ms="
                 << probeLogWallTimeMs() << " " << probeKeyText(record->key)
                 << " deadline_ns=" << record->deadline_ns;
+            const bool current =
+                staleReasonLocked(*record) == StaleReason::kNone;
+            PathRuntime* runtime = findPathLocked(record->key.version);
+            if (runtime != nullptr && current &&
+                (!record->test_probe || params_.test_apply_health)) {
+                runtime->business_verification_pending = false;
+                ++stats_.probe_failure_path;
+                if (runtime->health != LinkHealth::kIsolated) {
+                    ++runtime->fault_epoch;
+                    setHealthLocked(record->key.version, *runtime,
+                                    LinkHealth::kIsolated,
+                                    "probe_completion_timeout", effects);
+                }
+                ++runtime->consecutive_failures;
+                runtime->backoff_ns =
+                    backoffDelayLocked(runtime->consecutive_failures);
+                runtime->next_probe_ns = now + runtime->backoff_ns;
+            }
             PortRuntime* port =
                 findPortLocked(record->key.version.path.local_nic);
             if (port != nullptr) {
@@ -2266,7 +2268,6 @@ void ProbeLinkManager::scanTimeouts(uint64_t now_ns) {
                     }
                 }
             }
-            PathRuntime* runtime = findPathLocked(record->key.version);
             if (runtime != nullptr && record->test_probe) {
                 runtime->test_due_ns = now + params_.testIntervalNs();
             }

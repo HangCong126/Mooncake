@@ -109,7 +109,7 @@ TEST(UbProbeSchedulerTest, RejectionRetriesWithoutMarkingPathBad) {
     ASSERT_TRUE(waitUntil([&] {
         return plm.stats().probe_post_rejected >= 1 && plm.inflightCount() == 0;
     }));
-    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
     EXPECT_EQ(healthOf(plm, version).fault_epoch, 1U);
     // Rejection closes the campaign entry; the task slot is released and the
     // rejected post must not be retried in a tight loop.
@@ -215,6 +215,7 @@ TEST(UbProbeSchedulerTest, TimeoutRetiresLaneKeepsSlotAndRecoversOnNewHandle) {
     // D2: a timeout only exists once the post returned; a record still inside
     // the provider must be skipped by the scan.
     plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
 
     clock.set(clock.now() + plm.params().timeoutNs());
     plm.scanTimeouts(clock.now());
@@ -241,7 +242,7 @@ TEST(UbProbeSchedulerTest, TimeoutRetiresLaneKeepsSlotAndRecoversOnNewHandle) {
     EXPECT_EQ(plm.stats().probe_orphan_settled, 1U);
     EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
 
-    // The new handle generation resets the slot and resumes probing.
+    // The new handle generation resets the slot; the timeout backoff remains.
     EventDriver events(plm);
     ProbeEvent replaced;
     replaced.kind = ProbeEventKind::kProbeHandleReplaced;
@@ -249,8 +250,10 @@ TEST(UbProbeSchedulerTest, TimeoutRetiresLaneKeepsSlotAndRecoversOnNewHandle) {
     replaced.port = makePortSupply(0, 2);
     ASSERT_TRUE(events.send(replaced).ok());
     EXPECT_FALSE(healthOf(plm, version).pending);
-    EXPECT_EQ(healthOf(plm, version).next_probe_ns, clock.now());
+    EXPECT_EQ(healthOf(plm, version).next_probe_ns,
+              clock.now() + plm.params().intervalNs());
 
+    clock.advance(plm.params().intervalNs());
     auto retry = postNext(plm, token_seq, clock.now());
     ASSERT_TRUE(retry.has_value());
     plm.onPostResult(retry->record, ProbePostOutcome::kAccepted, clock.now());
@@ -287,7 +290,7 @@ TEST(UbProbeSchedulerTest, BackoffGrowsCapsAndResetsOnSuccess) {
     ASSERT_TRUE(probe.has_value());
     plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
     ASSERT_TRUE(plm.onProbeCompletion(
-        makeCompletion(probe->token, CompletionCategory::REMOTE_PATH_ERROR),
+        makeCompletion(probe->token, CompletionCategory::TIMEOUT),
         clock.now()));
     auto health = healthOf(plm, version);
     EXPECT_EQ(health.consecutive_failures, 1U);
@@ -298,8 +301,7 @@ TEST(UbProbeSchedulerTest, BackoffGrowsCapsAndResetsOnSuccess) {
     clock.advance(kIntervalNs);
     probe = postNext(plm, token_seq, clock.now());
     ASSERT_TRUE(probe.has_value());
-    // An ACK timeout carries a completion; it is a path fault too, but is
-    // counted separately.
+    // Repeated ACK timeouts grow the backoff.
     plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
     ASSERT_TRUE(plm.onProbeCompletion(
         makeCompletion(probe->token, CompletionCategory::TIMEOUT),
@@ -307,7 +309,7 @@ TEST(UbProbeSchedulerTest, BackoffGrowsCapsAndResetsOnSuccess) {
     health = healthOf(plm, version);
     EXPECT_EQ(health.consecutive_failures, 2U);
     EXPECT_EQ(health.next_probe_ns, clock.now() + 2 * kIntervalNs);
-    EXPECT_EQ(plm.stats().probe_ack_timeout, 1U);
+    EXPECT_EQ(plm.stats().probe_ack_timeout, 2U);
 
     replace_handle(3);
     clock.advance(2 * kIntervalNs);
@@ -315,7 +317,7 @@ TEST(UbProbeSchedulerTest, BackoffGrowsCapsAndResetsOnSuccess) {
     ASSERT_TRUE(probe.has_value());
     plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
     ASSERT_TRUE(plm.onProbeCompletion(
-        makeCompletion(probe->token, CompletionCategory::REMOTE_PATH_ERROR),
+        makeCompletion(probe->token, CompletionCategory::TIMEOUT),
         clock.now()));
     health = healthOf(plm, version);
     EXPECT_EQ(health.consecutive_failures, 3U);
@@ -328,7 +330,7 @@ TEST(UbProbeSchedulerTest, BackoffGrowsCapsAndResetsOnSuccess) {
     ASSERT_TRUE(probe.has_value());
     plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
     ASSERT_TRUE(plm.onProbeCompletion(
-        makeCompletion(probe->token, CompletionCategory::REMOTE_PATH_ERROR),
+        makeCompletion(probe->token, CompletionCategory::TIMEOUT),
         clock.now()));
     health = healthOf(plm, version);
     EXPECT_EQ(health.consecutive_failures, 4U);
@@ -375,7 +377,7 @@ TEST(UbProbeSchedulerTest, StaleAreaEvidenceBlocksRecovery) {
         plm.onProbeCompletion(makeCompletion(probe->token), clock.now()));
 
     EXPECT_EQ(plm.stats().probe_stale, 1U);
-    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
     // Stale campaign evidence must not make the path immediately due again.
     EXPECT_EQ(healthOf(plm, version).next_probe_ns, clock.now() + kIntervalNs);
     EXPECT_EQ(healthOf(plm, version).task, TaskState::kIdle);
@@ -467,7 +469,7 @@ TEST(UbProbeSchedulerTest, ShutdownDrainHandsOffUnprovenRecords) {
     // Shutdown accepts no new evidence: no campaign, no health change.
     plm.onBusinessPathError(makeEvidence(0, 10, 0),
                             BusinessErrorKind::kPathFault, clock.now());
-    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
     EXPECT_TRUE(plm.campaignView().empty());
 
     const auto second = plm.drainBeforePollStop(clock.now());
