@@ -119,6 +119,15 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
                                     ProbePeerDirectory* directory);
     ~StandaloneProbeResourceProvider() override;
 
+    // Bound on the replaced local area registrations kept alive per port. Past
+    // this the re-registration is refused instead of growing without limit.
+    static constexpr size_t kMaxRetiredAreasPerPort = 8;
+
+    // Minimum spacing between two incarnation refreshes of one port: the
+    // transport can report a burst of replacements, and each refresh replaces
+    // the probe Jetty.
+    static constexpr uint64_t kIncarnationRefreshMinIntervalNs = 1'000'000'000ULL;
+
     StandaloneProbeResourceProvider(const StandaloneProbeResourceProvider&) =
         delete;
     StandaloneProbeResourceProvider& operator=(
@@ -186,6 +195,18 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // (poller) thread.
     void requestAreaReimport(const PathVersion& path) override;
 
+    // Queues a refresh of everything this port published to its peers after a
+    // peer incarnation advanced: the probe Jetty (peers cache a remote-target
+    // import against it) and the local probe area page (peers import it). The
+    // Jetty is replaced through the normal retire/rebuild path and the area is
+    // re-registered with a fresh descriptor and a bumped area_epoch, so a peer
+    // that re-handshakes cannot keep writing through a binding from the
+    // previous incarnation. A peer that has not refreshed yet still writes
+    // through its old import, so replaced area registrations and their pages
+    // stay alive until the port is proven destroyed. Runs on the maintenance
+    // thread; the caller (an RPC thread) never touches native resources.
+    void requestIncarnationRefresh(Topology::NicID local_nic);
+
     // Unresolved responsibility handoff. References stay quarantined until
     // shutdown; retired pages are unregistered only after both the quarantine
     // and the retired-page list are released.
@@ -235,6 +256,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     [[nodiscard]] std::vector<LocalAreaView> localAreaViews() const;
     [[nodiscard]] size_t quarantineCount() const;
     [[nodiscard]] size_t retiredPageCount() const;
+    [[nodiscard]] size_t retiredAreaCount() const;
     [[nodiscard]] uint64_t retireCalls() const;
     [[nodiscard]] bool initialized() const;
 
@@ -311,6 +333,10 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         void* area_memory{nullptr};
         size_t area_size{0};
         uint64_t area_epoch{0};
+        // Last time an incarnation refresh was queued for this port; the
+        // transport can report a burst of replacements, and each refresh
+        // replaces the probe Jetty, so the requests are rate limited.
+        uint64_t last_incarnation_refresh_ns{0};
     };
 
     struct RetireRequest {
@@ -331,6 +357,17 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         std::shared_ptr<RetirementProof> proof;
     };
 
+    // A replaced local probe area registration. Peers may still hold an import
+    // of it, so neither the segment nor its page is released until the owning
+    // port is proven destroyed.
+    struct RetiredArea {
+        LocalSegmentPtr segment;
+        void* memory{nullptr};
+        size_t size{0};
+        uint64_t area_epoch{0};
+        Topology::NicID local_nic{-1};
+    };
+
     struct SnapshotUpdate {
         const StandaloneProbeResourceProvider* owner;
         ~SnapshotUpdate() { owner->publishSnapshotLocked(); }
@@ -344,6 +381,13 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // Invalidates the queued remote area imports in the directory and applies
     // the refreshed edge set. Runs on the maintenance thread.
     void processReimports(const std::vector<PathVersion>& paths);
+    // Re-registers the queued local probe area pages. Runs on the maintenance
+    // thread.
+    void processAreaReregistrations(const std::vector<Topology::NicID>& nics);
+    // Allocates and registers a replacement local area page for `port` and
+    // bumps its area_epoch. The previous registration is retained.
+    Status reregisterAreaLocked(PortState& port);
+    void releaseProvenRetiredAreasLocked();
     Status refreshEdgesLocked();
     Status discoverLocked();
     uint32_t probeDepth(const PortState& port) const;
@@ -385,6 +429,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     std::deque<RetireRequest> rebuild_queue_;
     std::mutex reimport_mutex_;
     std::vector<PathVersion> pending_reimports_;
+    std::vector<Topology::NicID> pending_area_reregistrations_;
     bool rebuild_stopping_{false};
     bool rebuild_active_{false};
     const std::shared_ptr<UrmaAdapter> adapter_;
@@ -406,6 +451,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     uint64_t publication_bump_ns_{0};
     std::vector<ProbeHandoff> quarantine_;
     std::vector<RetiredPage> retired_pages_;
+    std::vector<RetiredArea> retired_areas_;
     ProbeAvailabilitySink* availability_sink_{nullptr};
     std::function<void(uint64_t)> publication_changed_;
     ProbeCompletionSink completion_sink_;
