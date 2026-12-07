@@ -765,6 +765,9 @@ class UbWorkers final : public gate::Sink {
     std::atomic<uint64_t> last_rail_log_ns_{0};
     std::mutex rail_log_mutex_;
     std::unordered_map<UbRailKey, RailStats, UbRailKeyHash> rail_log_previous_;
+    // One complete route decision per peer and five-second window.
+    std::mutex route_diag_mutex_;
+    std::unordered_map<SegmentID, uint64_t> route_diag_last_ns_;
     std::atomic<uint64_t> declared_candidates_total_{0};
     std::atomic<uint64_t> declared_candidates_denied_{0};
     // Bounded record of unproven destructions, used to attribute a completion

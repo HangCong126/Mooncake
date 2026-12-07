@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <iomanip>
 #include <limits>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -1945,6 +1947,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
         // finalize release key on.
         UbPathVersion version{};
         bool has_version{false};
+        size_t diag_index{0};
     };
 
     // One local x remote combination, scored from rail-level state before any
@@ -1958,6 +1961,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
         UbPostPath probe_path;
         RailStats rail_stats;
         QuotaAvailability capacity;
+        size_t diag_index{0};
     };
 
     // The local buffer's location is resolved once per slice (yuanhao-1113);
@@ -2075,6 +2079,42 @@ Status UbWorkers::chooseAndResolveEndpoint(
                                  : local_devices.size() * remote_devices.size();
     const size_t start =
         combinations == 0 ? 0 : snapshot.retry_count % combinations;
+    // Reserve a sample before doing any expensive diagnostic work. The lock is
+    // held only for the timestamp map; the route itself is never serialized.
+    bool route_diag = false;
+    if (probe_manager_ != nullptr) {
+        const uint64_t now_ns = steadyNowNs();
+        std::lock_guard<std::mutex> lock(route_diag_mutex_);
+        auto& last_ns = route_diag_last_ns_[route.probe_peer_id];
+        if (last_ns == 0 || now_ns - last_ns >= 5'000'000'000ULL) {
+            last_ns = now_ns;
+            route_diag = true;
+        }
+    }
+    std::vector<std::string> route_diag_pairs;
+    if (route_diag) route_diag_pairs.resize(combinations);
+    auto setDiag = [&](size_t index, const std::string& stage) {
+        if (route_diag) route_diag_pairs[index] += " stage=" + stage;
+    };
+    auto pairLabel = [&](Topology::NicID local, Topology::NicID remote) {
+        const auto local_it = context_by_topology_id_.find(local);
+        const auto remote_it = route.remote_eids.find(remote);
+        std::ostringstream out;
+        out << local << ":" << remote << "(local_eid=";
+        if (local_it != context_by_topology_id_.end() && local_it->second) {
+            out << local_it->second->deviceInfo().eid;
+        } else {
+            out << "<missing>";
+        }
+        out << ",remote_eid=";
+        if (remote_it != route.remote_eids.end()) {
+            out << remote_it->second;
+        } else {
+            out << "<missing>";
+        }
+        out << ")";
+        return out.str();
+    };
     Status first_error = Status::DeviceNotFound(
         "No ready UB endpoint for any posting path" LOC_MARK);
 
@@ -2124,16 +2164,21 @@ Status UbWorkers::chooseAndResolveEndpoint(
         if (route.adjacency.enforced) {
             local = declared_pairs[flat].local;
             remote_id = declared_pairs[flat].remote_id;
+            if (route_diag)
+                route_diag_pairs[flat] = pairLabel(local.id, remote_id);
             const ProbePathKey candidate_key{
                 local.id, static_cast<SegmentID>(route.probe_peer_id),
                 remote_id};
             if (param_error_edges_.invalid(candidate_key)) {
                 ++invalid_edge_denied;
+                setDiag(flat, "invalid_edge");
                 continue;
             }
         } else {
             local = local_devices[flat / remote_devices.size()];
             remote_id = remote_devices[flat % remote_devices.size()];
+            if (route_diag)
+                route_diag_pairs[flat] = pairLabel(local.id, remote_id);
             if (params_.require_same_eid_scope) {
                 const auto local_context =
                     context_by_topology_id_.find(local.id);
@@ -2147,6 +2192,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
                                   remote_eid->second)) {
                     ++scope_denied;
                     eid_scope_denied_.fetch_add(1, std::memory_order_relaxed);
+                    setDiag(flat, "eid_scope");
                     VLOG(1) << "UB endpoint select: cross EID scope pair "
                             << "local_nic=" << local.id << " local_eid="
                             << local_context->second->deviceInfo().eid
@@ -2182,6 +2228,8 @@ Status UbWorkers::chooseAndResolveEndpoint(
                     ++adjacency_transient_denied;
                 }
                 adjacency_screened_out = true;
+                setDiag(flat, std::string("adjacency_") +
+                                  adjacencyDecisionName(decision));
                 continue;
             }
         }
@@ -2205,6 +2253,28 @@ Status UbWorkers::chooseAndResolveEndpoint(
                     : probe_manager_->businessPathUsable(probe_path);
             if (!usable) {
                 health_screened_out = true;
+                if (route_diag) {
+                    const ProbePathKey key{
+                        local.id,
+                        route.probe_peer_id != LOCAL_SEGMENT_ID
+                            ? static_cast<SegmentID>(route.probe_peer_id)
+                            : pending.target_id,
+                        remote_id};
+                    std::ostringstream reason;
+                    reason << "probe_gate_denied(health=";
+                    bool found = false;
+                    for (const auto& view : probe_manager_->healthView()) {
+                        if (view.version.path != key) continue;
+                        reason << linkHealthName(view.health)
+                               << ",fault_epoch=" << view.fault_epoch
+                               << ",failures=" << view.consecutive_failures;
+                        found = true;
+                        break;
+                    }
+                    if (!found) reason << "unmapped";
+                    reason << ")";
+                    setDiag(flat, reason.str());
+                }
                 continue;
             }
         }
@@ -2217,7 +2287,9 @@ Status UbWorkers::chooseAndResolveEndpoint(
             local.id, remote_id, local.topology_rank,
             (flat + combinations - start) % combinations, probe_path,
             std::move(rail_stats),
-            quota_->availability(probe_path, pending.slice->spec().length)});
+            quota_->availability(probe_path, pending.slice->spec().length),
+            flat});
+        setDiag(flat, "rail_eligible");
     }
     const size_t counted_denied =
         adjacency_denied + invalid_edge_denied + scope_denied;
@@ -2348,6 +2420,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
                     ++cold_resolve_queued;
                 }
                 cold_resolve_pending = true;
+                setDiag(rail.diag_index, "handshake_pending");
                 continue;
             }
         } else {
@@ -2357,6 +2430,9 @@ Status UbWorkers::chooseAndResolveEndpoint(
             !candidate_endpoint->ready()) {
             if (first_error.IsDeviceNotFound() && !status.ok())
                 first_error = status;
+            setDiag(rail.diag_index,
+                    status.ok() ? "endpoint_not_ready"
+                                : "endpoint_error(" + status.ToString() + ")");
             continue;
         }
         UbPostPath candidate_path{rail.local_id, pending.target_id,
@@ -2367,6 +2443,18 @@ Status UbWorkers::chooseAndResolveEndpoint(
         // on its own, because a positive answer still races other attempts.
         if (!poolCandidateUsable(candidate_endpoint)) {
             pool_screened_out = true;
+            if (route_diag) {
+                const auto pool = pooledPoolFor(candidate_endpoint);
+                const auto key = poolKeyFor(candidate_endpoint);
+                std::ostringstream detail;
+                detail << "pool_unusable(stopping=" << pool->stopping()
+                       << ",idle=" << pool->idleCount(key)
+                       << ",creating=" << pool->creatingCount(key)
+                       << ",serving=" << pool->servingCount(key)
+                       << ",desired="
+                       << params_.jetty_pool.business_desired_serving << ")";
+                setDiag(rail.diag_index, detail.str());
+            }
             continue;
         }
         // Re-read rail state under the real generation: the rail may only have
@@ -2386,7 +2474,9 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 capacity.normalized_outstanding_wrs, load.wrs, load.bytes,
                 rail_stats.ewma_bandwidth_bytes_per_second >= 0.0,
                 rail_stats.ewma_bandwidth_bytes_per_second, rail.retry_order,
-                rail.local_id, rail.remote_id}});
+                rail.local_id, rail.remote_id}, {}, false,
+            rail.diag_index});
+        setDiag(rail.diag_index, "resolved");
     }
     // C04 path layer (pooled RM only). Publish one version per resolved path,
     // then read the registry snapshot back: it is the authoritative source of
@@ -2433,11 +2523,17 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 target_key, target_descriptor, /*target_ready=*/true,
                 disposition);
             if (!publish_status.ok()) {
+                setDiag(candidate.diag_index,
+                        "registry_publish_error(" + publish_status.ToString() + ")");
                 VLOG(1) << "UB path registry publish skipped: "
                         << publish_status.ToString();
                 continue;
             }
-            if (disposition != UbPathPublishDisposition::kPublished) continue;
+            if (disposition != UbPathPublishDisposition::kPublished) {
+                setDiag(candidate.diag_index, "registry_publish_disposition(" +
+                                               std::to_string(static_cast<int>(disposition)) + ")");
+                continue;
+            }
             candidate.version = version;
             candidate.has_version = true;
         }
@@ -2452,6 +2548,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
             if (!path_registry_->snapshotFor(candidate.version, snapshot) ||
                 !snapshot.target_ready) {
                 path_registry_screened_out = true;
+                setDiag(candidate.diag_index, "registry_unselectable");
                 continue;
             }
             candidate.score.path_inflight_wrs = snapshot.path_inflight_wrs;
@@ -2533,6 +2630,137 @@ Status UbWorkers::chooseAndResolveEndpoint(
                      [](const Candidate& lhs, const Candidate& rhs) {
                          return betterUbPathScore(lhs.score, rhs.score);
                      });
+    auto emitRouteDiag = [&](const char* outcome, const Candidate* winner) {
+        if (!route_diag) return;
+        const auto scoreText = [](const UbPathSelectionScore& s) {
+            std::ostringstream out;
+            out << std::setprecision(17)
+                << "quota=" << s.quota_available
+                << ",topology_rank=" << s.topology_rank
+                << ",normalized_inflight=" << s.normalized_inflight
+                << ",normalized_quota_wrs=" << s.normalized_quota_wrs
+                << ",path_wrs=" << s.path_inflight_wrs
+                << ",path_bytes=" << s.path_inflight_bytes
+                << ",target_wrs=" << s.target_inflight_wrs
+                << ",target_bytes=" << s.target_inflight_bytes
+                << ",bandwidth_sample=" << s.has_bandwidth_sample
+                << ",bandwidth_ewma_Bps="
+                << s.ewma_bandwidth_bytes_per_second
+                << ",retry_order=" << s.retry_order;
+            return out.str();
+        };
+        const auto firstDifference = [](const UbPathSelectionScore& lhs,
+                                        const UbPathSelectionScore& rhs) {
+            if (lhs.quota_available != rhs.quota_available) return "quota";
+            if (lhs.topology_rank != rhs.topology_rank) return "topology_rank";
+            if (lhs.normalized_inflight != rhs.normalized_inflight)
+                return "normalized_inflight";
+            if (lhs.normalized_quota_wrs != rhs.normalized_quota_wrs)
+                return "normalized_quota_wrs";
+            if (lhs.path_inflight_wrs != rhs.path_inflight_wrs)
+                return "path_wrs";
+            if (lhs.path_inflight_bytes != rhs.path_inflight_bytes)
+                return "path_bytes";
+            if (lhs.target_inflight_wrs != rhs.target_inflight_wrs)
+                return "target_wrs";
+            if (lhs.target_inflight_bytes != rhs.target_inflight_bytes)
+                return "target_bytes";
+            if (lhs.has_bandwidth_sample != rhs.has_bandwidth_sample)
+                return "bandwidth_sample";
+            if (lhs.has_bandwidth_sample &&
+                lhs.ewma_bandwidth_bytes_per_second !=
+                    rhs.ewma_bandwidth_bytes_per_second)
+                return "bandwidth_ewma_Bps";
+            if (lhs.retry_order != rhs.retry_order) return "retry_order";
+            if (lhs.local_topology_id != rhs.local_topology_id)
+                return "local_nic";
+            if (lhs.remote_device_id != rhs.remote_device_id)
+                return "remote_nic";
+            return "equal_score";
+        };
+        std::ostringstream detail;
+        detail << "UBLINKTRACE phase=route_decision ts_ms="
+               << probeLogWallTimeMs() << " peer=" << route.probe_peer_id
+               << " task=" << reinterpret_cast<uint64_t>(pending.task.get())
+               << " slice=" << snapshot.id << " attempt=" << snapshot.attempt
+               << " policy=" << (route.adjacency.enforced ? "declared" : "legacy")
+               << " device_mask=" << pending.device_mask
+               << " combinations=" << combinations
+               << " resolve_limit=" << resolve_limit
+               << " resolved=" << candidates.size()
+               << " outcome=" << outcome;
+        if (winner) {
+            detail << " chosen=" << winner->score.local_topology_id << ":"
+                   << winner->score.remote_device_id
+                   << " chosen_eid_pair="
+                   << pairLabel(winner->score.local_topology_id,
+                                winner->score.remote_device_id);
+        }
+        detail << " local_contexts=[";
+        bool first = true;
+        for (const auto& context : contexts_) {
+            if (!context) continue;
+            if (!first) detail << ",";
+            first = false;
+            detail << context->topologyId() << ":eid="
+                   << context->deviceInfo().eid
+                   << ":active=" << context->active();
+        }
+        detail << "] local_candidates=[";
+        for (size_t i = 0; i < local_devices.size(); ++i) {
+            if (i) detail << ",";
+            detail << local_devices[i].id << ":rank="
+                   << local_devices[i].topology_rank;
+        }
+        detail << "] remote_candidates=[";
+        for (size_t i = 0; i < remote_devices.size(); ++i) {
+            if (i) detail << ",";
+            detail << remote_devices[i] << ":eid=";
+            const auto remote_eid = route.remote_eids.find(remote_devices[i]);
+            if (remote_eid != route.remote_eids.end()) {
+                detail << remote_eid->second;
+            } else {
+                detail << "<missing>";
+            }
+        }
+        detail << "] pairs=[";
+        for (size_t i = 0; i < route_diag_pairs.size(); ++i) {
+            if (i) detail << ";";
+            detail << route_diag_pairs[i];
+            if (route_diag_pairs[i].find("stage=rail_eligible") !=
+                    std::string::npos &&
+                route_diag_pairs[i].find("stage=resolved") ==
+                    std::string::npos &&
+                route_diag_pairs[i].find("stage=handshake_pending") ==
+                    std::string::npos &&
+                route_diag_pairs[i].find("stage=endpoint_") ==
+                    std::string::npos &&
+                route_diag_pairs[i].find("stage=pool_unusable") ==
+                    std::string::npos) {
+                detail << " stage=not_resolved_limit";
+            }
+            for (size_t rank = 0; rank < candidates.size(); ++rank) {
+                const auto& candidate = candidates[rank];
+                if (candidate.diag_index != i) continue;
+                detail << " final_rank=" << rank << " score={"
+                       << scoreText(candidate.score) << "}"
+                       << " verdict=";
+                if (&candidate == winner) {
+                    detail << "chosen";
+                } else if (!winner) {
+                    detail << "quota_unavailable_at_acquire";
+                } else if (betterUbPathScore(candidate.score, winner->score)) {
+                    detail << "quota_lost_at_acquire";
+                } else {
+                    detail << "lost_on_"
+                           << firstDifference(candidate.score, winner->score);
+                }
+                break;
+            }
+        }
+        detail << "]";
+        LOG(INFO) << detail.str();
+    };
     std::vector<UbPostPath> ordered_paths;
     ordered_paths.reserve(candidates.size());
     for (const auto& candidate : candidates) {
@@ -2542,6 +2770,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
     auto acquired =
         quota_->tryAcquireFirst(ordered_paths, pending.slice->spec().length);
     if (!acquired) {
+        emitRouteDiag("quota_unavailable", nullptr);
         if (plan != nullptr) plan->reason = DeferReason::kQuota;
         return Status::TooManyRequests(
             "Every ready UB posting path is at quota" LOC_MARK);
@@ -2551,6 +2780,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
             return candidate.path == acquired->path;
         });
     if (selected == candidates.end()) {
+        emitRouteDiag("quota_selected_unknown_path", nullptr);
         (void)quota_->release(*acquired);
         return Status::InternalError(
             "UB quota selected an unknown posting path" LOC_MARK);
@@ -2561,6 +2791,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
     if (path_version != nullptr && selected->has_version) {
         *path_version = selected->version;
     }
+    emitRouteDiag("selected", &*selected);
     {
         const auto slice = pending.slice->snapshot();
         const uint64_t task_id = reinterpret_cast<uint64_t>(pending.task.get());
