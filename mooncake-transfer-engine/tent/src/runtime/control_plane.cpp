@@ -515,7 +515,10 @@ ControlService::ControlService(const std::string& type,
         BootstrapUb,
         [this](const std::string_view& request, std::string& response) {
             onBootstrapUb(request, response);
-        });
+        },
+        // RM bootstrap can block on metadata lookup or native target import.
+        // Keep the RPC io_context available for other control requests.
+        /*offload=*/true);
 #ifdef USE_UB
     // The handler may fetch the requester's segment metadata, so run it on
     // the blocking executor instead of the io_context (P1-5).
