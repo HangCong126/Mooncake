@@ -86,21 +86,6 @@ inline std::string_view deviceKindSourceName(DeviceKindSource source) {
     return "none";
 }
 
-// True when this build carries BONDP bonding control (TENT_UB_BONDP=ON, which
-// requires liburma and urma_ubagg.h). Opening a bonding URMA device needs it:
-// RealUrmaAdapter::openContext() must set the bonding mode through
-// urma_user_ctl(SET_BONDING_MODE) and otherwise fails closed with
-// NotImplemented. Install rejects a selected bonding device up front when this
-// is false, so the operator sees the rebuild flag instead of a late provider
-// error. The macro is PUBLIC on the UB target so this constant is correct in
-// the library and in its tests alike.
-inline constexpr bool kBuildHasBondp =
-#if defined(TENT_UB_HAS_BONDP) && TENT_UB_HAS_BONDP
-    true;
-#else
-    false;
-#endif
-
 // Adapter-neutral constants mirroring the public UMDK ABI. Native builds
 // static_assert these values against the UMDK headers.
 inline constexpr uint16_t kUrmaTransportModeRm = 0x1;
@@ -150,6 +135,26 @@ struct DeviceInfo {
     DeviceKind kind = DeviceKind::UNKNOWN;
     DeviceKindSource kind_source = DeviceKindSource::NONE;
     DeviceCapabilities capabilities;
+};
+
+// Bonding policy applied when a native bonding URMA device is opened. The
+// transport sets it once from transports/ub/bonding_mode and bonding_level
+// before any Context is created; the defaults preserve the pre-configuration
+// STANDALONE/IODIE behavior.
+enum class BondingMode : uint8_t {
+    kBalance,
+    kStandalone,
+    kActiveBackup,
+};
+
+enum class BondingLevel : uint8_t {
+    kIodie,
+    kPort,
+};
+
+struct BondingOptions {
+    BondingMode mode = BondingMode::kStandalone;
+    BondingLevel level = BondingLevel::kIodie;
 };
 
 // LocalSendProfile is derived only from trusted local provider capabilities.
@@ -659,6 +664,12 @@ class UrmaAdapter {
     virtual Status shutdown() = 0;
 
     virtual Status discoverDevices(std::vector<DeviceInfo>& devices) = 0;
+
+    // Bonding policy for every later openContext on this adapter. Business and
+    // probe contexts share one adapter, so a single application point keeps
+    // them consistent. Adapters that never open bonding devices may ignore it;
+    // the base implementation does nothing.
+    virtual void setBondingOptions(const BondingOptions&) {}
 
     virtual Status openContext(const DeviceInfo& device,
                                ContextPtr& context) = 0;

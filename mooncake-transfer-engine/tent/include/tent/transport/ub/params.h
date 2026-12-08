@@ -218,10 +218,10 @@ struct UbParams {
     // indexes 34+ first, then index 0 if slots remain.
     // Explicit device_identities remain authoritative.
     uint32_t auto_import_eids_per_device = 1;
-    // yuanhao-1113 carried bonding_mode/bonding_level here. This deployment
-    // does not use bonding devices: the physical-device requirement above is
-    // the only selection policy, and the adapter keeps its own hardcoded
-    // STANDALONE/IODIE bonding control behind an isBondingDevice() guard.
+    // BONDP policy for native bonding devices (transports/ub/bonding_mode and
+    // bonding_level). Passed to the adapter before any Context is opened; the
+    // defaults match the historical STANDALONE/IODIE behavior.
+    BondingOptions bonding;
 
     uint32_t worker_count = 6;
     uint32_t poller_count = 2;
@@ -329,6 +329,8 @@ struct UbParams {
                               parsed.numa_affinity));
         CHECK_STATUS(readBool(config, "transports/ub/electrical_network", true,
                               parsed.electrical_network));
+        CHECK_STATUS(readBondingMode(config, parsed.bonding.mode));
+        CHECK_STATUS(readBondingLevel(config, parsed.bonding.level));
         CHECK_STATUS(
             ReadAutoImportEidLimit(config, parsed.auto_import_eids_per_device));
         if (parsed.physical_only && parsed.device_identities.empty()) {
@@ -957,6 +959,65 @@ struct UbParams {
                 " must be an integer in 1..UINT32_MAX");
         }
         output = static_cast<uint32_t>(signed_value);
+        return Status::OK();
+    }
+
+    // Accept the classic TE spellings (case-insensitive, '_' or '-') so the
+    // same deployment environment configures bonding under either engine.
+    static std::string normalizeBondingToken(std::string token) {
+        const auto first = token.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return {};
+        const auto last = token.find_last_not_of(" \t\r\n");
+        token = token.substr(first, last - first + 1);
+        std::transform(token.begin(), token.end(), token.begin(),
+                       [](unsigned char c) {
+                           return static_cast<char>(std::toupper(c));
+                       });
+        std::replace(token.begin(), token.end(), '_', '-');
+        return token;
+    }
+
+    static Status readBondingMode(const Config& config, BondingMode& output) {
+        static constexpr const char* kKey = "transports/ub/bonding_mode";
+        const json value = config.get<json>(kKey, json());
+        if (value.is_null()) return Status::OK();
+        if (!value.is_string()) {
+            return Status::InvalidArgument(std::string(kKey) +
+                                           " must be a string");
+        }
+        const auto token = normalizeBondingToken(value.get<std::string>());
+        if (token == "BALANCE") {
+            output = BondingMode::kBalance;
+        } else if (token == "STANDALONE") {
+            output = BondingMode::kStandalone;
+        } else if (token == "ACTIVE-BACKUP") {
+            output = BondingMode::kActiveBackup;
+        } else {
+            return Status::InvalidArgument(
+                std::string(kKey) +
+                " must be BALANCE, STANDALONE, or ACTIVE-BACKUP");
+        }
+        return Status::OK();
+    }
+
+    static Status readBondingLevel(const Config& config,
+                                   BondingLevel& output) {
+        static constexpr const char* kKey = "transports/ub/bonding_level";
+        const json value = config.get<json>(kKey, json());
+        if (value.is_null()) return Status::OK();
+        if (!value.is_string()) {
+            return Status::InvalidArgument(std::string(kKey) +
+                                           " must be a string");
+        }
+        const auto token = normalizeBondingToken(value.get<std::string>());
+        if (token == "IODIE") {
+            output = BondingLevel::kIodie;
+        } else if (token == "PORT") {
+            output = BondingLevel::kPort;
+        } else {
+            return Status::InvalidArgument(std::string(kKey) +
+                                           " must be IODIE or PORT");
+        }
         return Status::OK();
     }
 

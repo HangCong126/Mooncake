@@ -41,9 +41,7 @@
 
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 #include <urma_api.h>
-#if defined(TENT_UB_HAS_BONDP) && TENT_UB_HAS_BONDP
 #include <urma_ubagg.h>
-#endif
 #endif
 
 namespace mooncake {
@@ -347,6 +345,39 @@ DeviceCapabilities convertCapabilities(const urma_device_attr_t& attr) {
             attr.dev_cap.priority_info[i].tp_type.value;
     }
     return result;
+}
+
+bondp_bonding_mode_t nativeBondingMode(BondingMode mode) {
+    switch (mode) {
+        case BondingMode::kBalance: return BONDP_BONDING_MODE_BALANCE;
+        case BondingMode::kStandalone:
+            return BONDP_BONDING_MODE_STANDALONE;
+        case BondingMode::kActiveBackup:
+            return BONDP_BONDING_MODE_ACTIVE_BACKUP;
+    }
+    return BONDP_BONDING_MODE_STANDALONE;
+}
+
+bondp_bonding_level_t nativeBondingLevel(BondingLevel level) {
+    return level == BondingLevel::kIodie ? BONDP_BONDING_LEVEL_IODIE
+                                         : BONDP_BONDING_LEVEL_PORT;
+}
+
+const char* bondingModeName(BondingMode mode) {
+    switch (mode) {
+        case BondingMode::kBalance: return "BALANCE";
+        case BondingMode::kStandalone: return "STANDALONE";
+        case BondingMode::kActiveBackup: return "ACTIVE-BACKUP";
+    }
+    return "UNKNOWN";
+}
+
+const char* bondingLevelName(BondingLevel level) {
+    switch (level) {
+        case BondingLevel::kIodie: return "IODIE";
+        case BondingLevel::kPort: return "PORT";
+    }
+    return "UNKNOWN";
 }
 
 bool deviceIsActive(const urma_device_attr_t& attr) {
@@ -1496,6 +1527,11 @@ class RealUrmaAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
+    void setBondingOptions(const BondingOptions& options) override {
+        std::lock_guard<std::mutex> lock(bonding_mutex_);
+        bonding_ = options;
+    }
+
     Status openContext(const DeviceInfo& requested,
                        ContextPtr& output) override {
         std::shared_ptr<RuntimeLease> runtime;
@@ -1579,10 +1615,10 @@ class RealUrmaAdapter final : public UrmaAdapter {
             }
 
             if (isBondingDevice(requested)) {
-#if defined(TENT_UB_HAS_BONDP) && TENT_UB_HAS_BONDP
+                const BondingOptions bonding = bondingOptions();
                 bondp_set_bonding_mode_in_t bonding_mode{};
-                bonding_mode.bonding_mode = BONDP_BONDING_MODE_STANDALONE;
-                bonding_mode.bonding_level = BONDP_BONDING_LEVEL_IODIE;
+                bonding_mode.bonding_mode = nativeBondingMode(bonding.mode);
+                bonding_mode.bonding_level = nativeBondingLevel(bonding.level);
 
                 urma_user_ctl_in_t ctl_in{};
                 ctl_in.addr = reinterpret_cast<uint64_t>(&bonding_mode);
@@ -1597,15 +1633,11 @@ class RealUrmaAdapter final : public UrmaAdapter {
                     return nativeError("urma_user_ctl(SET_BONDING_MODE)",
                                        ctl_rc);
                 }
-#else
-                // D-22: physical-only builds use the standard URMA headers
-                // alone. Without the BONDP provider header the bonding mode
-                // cannot be set; fail closed rather than open the context
-                // with an unconfigured bonding device.
-                (void)urma_delete_context(native_context);
-                return Status::NotImplemented(
-                    "bonding URMA device requires a TENT_UB_HAS_BONDP build");
-#endif
+                LOG(INFO) << "Configured UB bonding device "
+                          << requested.native_device_name
+                          << " bonding_mode=" << bondingModeName(bonding.mode)
+                          << " bonding_level="
+                          << bondingLevelName(bonding.level);
             }
 
             uint32_t ctp_priority = 15;
@@ -2228,13 +2260,8 @@ class RealUrmaAdapter final : public UrmaAdapter {
         }
 
         struct NativeWorkRequest {
-#if defined(TENT_UB_HAS_BONDP) && TENT_UB_HAS_BONDP
             bondp_jfs_wr_t extended{};
             urma_jfs_wr_t& base() { return extended.base; }
-#else
-            urma_jfs_wr_t wr{};
-            urma_jfs_wr_t& base() { return wr; }
-#endif
             urma_sge_t local_sge{};
             urma_sge_t remote_sge{};
         };
@@ -2310,7 +2337,6 @@ class RealUrmaAdapter final : public UrmaAdapter {
             NativeWorkRequest& native = native_requests[i];
             auto& wr = native.base();
             if (request.chip_affinity) {
-#if defined(TENT_UB_HAS_BONDP) && TENT_UB_HAS_BONDP
                 if (!isBondingDevice(real_jetty->context()->deviceInfo()) ||
                     request.src_chip_id == 0 || request.src_chip_id == 0xff ||
                     request.dst_chip_id == 0 || request.dst_chip_id == 0xff) {
@@ -2320,10 +2346,6 @@ class RealUrmaAdapter final : public UrmaAdapter {
                 wr.flag.bs.has_drv_ext = 1;
                 native.extended.src_chip_id = request.src_chip_id;
                 native.extended.dst_chip_id = request.dst_chip_id;
-#else
-                return fail(Status::NotImplemented(
-                    "UB chip affinity requires a BONDP-capable build"));
-#endif
             }
             native.local_sge.addr = request.local_address;
             native.local_sge.len = static_cast<uint32_t>(request.length);
@@ -2564,8 +2586,18 @@ class RealUrmaAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
+    BondingOptions bondingOptions() const {
+        std::lock_guard<std::mutex> lock(bonding_mutex_);
+        return bonding_;
+    }
+
     mutable std::mutex mutex_;
+    mutable std::mutex bonding_mutex_;
     std::shared_ptr<RuntimeLease> runtime_;
+    // Applied to every bonding device opened after setBondingOptions(); the
+    // default keeps STANDALONE/IODIE for adapters used without a transport
+    // (probe self-test, real-device test).
+    BondingOptions bonding_;
 };
 
 #endif  // defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA

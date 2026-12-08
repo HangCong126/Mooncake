@@ -491,6 +491,10 @@ struct UbTransport::Impl {
         conf = std::move(config);
         params = parsed;
         runtime_mode = selected_mode;
+        // The bonding policy must be in place before the first Context opens.
+        // Business and probe contexts share this adapter, so one application
+        // point covers both.
+        adapter->setBondingOptions(params.bonding);
 
         if (!adapter_initialized) {
             auto init_status = adapter->initialize();
@@ -565,35 +569,6 @@ struct UbTransport::Impl {
             preferred_topology_names.clear();
             for (const auto& binding : probe_topology->ports()) {
                 preferred_topology_names.insert(binding.topology_name);
-            }
-        }
-
-        // Build-capability gate for bonding devices (D-22). Opening a bonding
-        // URMA device requires setting the bonding mode through
-        // urma_user_ctl(SET_BONDING_MODE), which only a build carrying
-        // TENT_UB_HAS_BONDP can do; without it RealUrmaAdapter::openContext()
-        // fails closed with NotImplemented, but only after urma_create_context()
-        // already ran. Reject the selection here instead, before any native
-        // resource exists, and name what the build is missing. Applies to every
-        // runtime form: RC legacy and unpooled RM both select bonding devices
-        // when physical_only is off, and pooled RM never reaches here because it
-        // requires physical-only selection.
-        if (!ub::kBuildHasBondp) {
-            for (const auto& [name, device] : by_topology_name) {
-                if (preferred_topology_names.find(device.topology_name) ==
-                    preferred_topology_names.end()) {
-                    continue;
-                }
-                if (!filterAllows(params.device_filter, device)) continue;
-                if (!ub::isBondingDevice(device)) continue;
-                return failInstall(Status::NotImplemented(
-                    "bonding device " + device.native_device_name +
-                    " is selected, but this build has no BONDP bonding "
-                    "control; it is enabled by default and needs liburma plus "
-                    "urma_ubagg.h at configure time (check the TENT_UB_BONDP "
-                    "configure message, and drop a stale cached "
-                    "TENT_UB_BONDP=OFF with cmake -UTENT_UB_BONDP), or select "
-                    "a physical device" LOC_MARK));
             }
         }
 
