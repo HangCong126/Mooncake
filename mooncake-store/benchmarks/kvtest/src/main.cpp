@@ -1,5 +1,6 @@
 #include "basic.h"
 #include "config.h"
+#include "glog_compat.h"
 #include "http_transport.h"
 #include "maintenance.h"
 #include "metrics.h"
@@ -172,8 +173,9 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    google::InitGoogleLogging(argv[0]);
-    FLAGS_logtostderr = 1;
+    // MC_LOG_DIR may have initialized glog before main() via Transfer Engine.
+    mooncake::InitGoogleLoggingOnce(argv[0]);
+    if (FLAGS_log_dir.empty()) FLAGS_logtostderr = 1;
     std::filesystem::create_directories(config.output_dir);
 
     auto client = RealClient::create();
