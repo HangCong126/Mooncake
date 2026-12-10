@@ -657,6 +657,9 @@ class UrmaAdapter {
 
     [[nodiscard]] virtual bool available() const noexcept = 0;
     [[nodiscard]] virtual uint32_t nativeApiVersion() const noexcept = 0;
+    [[nodiscard]] virtual size_t nativeJettyDescriptorSize() const noexcept {
+        return 0;
+    }
     [[nodiscard]] virtual size_t nativeSegmentDescriptorSize()
         const noexcept = 0;
 
@@ -700,6 +703,13 @@ class UrmaAdapter {
                                const JettyOptions& options,
                                JettyPtr& jetty) = 0;
     virtual Status deleteJetty(JettyPtr& jetty) = 0;
+    virtual Status exportJettyContext(const JettyPtr& jetty,
+                                      std::string& descriptor) {
+        (void)jetty;
+        descriptor.clear();
+        return Status::NotImplemented(
+            "native Jetty descriptor export is not supported by this adapter");
+    }
     // RC-only connection operations. No RM form ever calls bindJetty or
     // unbindJetty: every RM WR carries its own explicit imported target.
     virtual Status bindJetty(const JettyPtr& jetty,
@@ -707,9 +717,9 @@ class UrmaAdapter {
     virtual Status unbindJetty(const JettyPtr& jetty) = 0;
     virtual Status resetJetty(const JettyPtr& jetty) = 0;
 
-    // Unpooled RM remote target import. The descriptor must be a validated
-    // bootstrap v2 target (RM/JETTY/RTP profile); the adapter maps it onto
-    // the native import call and never derives the target from a local bind.
+    // RM remote target import. The hex descriptor must be the peer provider's
+    // complete urma_get_rjetty result, validated against the bootstrap target
+    // identity and profile before native import.
     // unimportRemoteTarget follows the same retryable shared_ptr contract as
     // the other release operations and must only be called after every WR
     // referencing the target has completed or been fenced.
@@ -717,6 +727,7 @@ class UrmaAdapter {
                                       const std::string& eid, uint32_t uasid,
                                       uint32_t id, uint16_t trans_mode,
                                       uint8_t target_type, uint8_t tp_type,
+                                      const std::string& descriptor,
                                       RemoteTargetPtr& target) {
         (void)context;
         (void)eid;
@@ -725,6 +736,7 @@ class UrmaAdapter {
         (void)trans_mode;
         (void)target_type;
         (void)tp_type;
+        (void)descriptor;
         (void)target;
         return Status::NotImplemented(
             "RM remote target import is not supported by this adapter");

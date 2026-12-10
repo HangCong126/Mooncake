@@ -188,14 +188,14 @@ class ContextTargetImportBroker final : public ub::UbTargetImportBroker {
     Status importTarget(const ub::UbImportedTargetKey& key,
                         const std::string& target_descriptor,
                         ub::RemoteTargetPtr& out) override {
-        (void)target_descriptor;
         if (!adapter_ || !context_ || !context_->valid()) {
             return Status::InvalidArgument(
                 "UB import requires an active Context" LOC_MARK);
         }
         const Status status = adapter_->importRemoteTarget(
             context_, key.eid, key.uasid, key.id, key.peer.profile.trans_mode,
-            key.peer.profile.target_type, key.peer.profile.tp_type, out);
+            key.peer.profile.target_type, key.peer.profile.tp_type,
+            target_descriptor, out);
         if (!status.ok()) {
             quarantinePartialHandle(out);
             return status;

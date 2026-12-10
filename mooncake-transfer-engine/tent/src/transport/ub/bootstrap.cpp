@@ -60,6 +60,8 @@ Status validateCapabilities(const std::vector<std::string>& capabilities,
     return Status::OK();
 }
 
+bool isNonEmptyHexString(const std::string& text);
+
 Status validateV2(const UbBootstrapDesc& desc) {
     if (desc.protocol_version != 2) {
         return invalidBootstrap("protocol_version must be 2");
@@ -103,8 +105,10 @@ Status validateV2(const UbBootstrapDesc& desc) {
     std::unordered_set<std::string> native_identities;
     for (const auto& target : rm.targets) {
         if (target.target_identity.empty() || target.id == 0 ||
-            target.target_epoch == 0) {
-            return invalidBootstrap("target identity, ID or epoch is invalid");
+            target.target_epoch == 0 || target.urma_api_version == 0 ||
+            target.urma_abi_size == 0) {
+            return invalidBootstrap(
+                "target identity, ID, epoch or ABI is invalid");
         }
         if (!isCanonicalNonzeroEid(target.eid)) {
             return invalidBootstrap("target EID is malformed or zero");
@@ -120,6 +124,11 @@ Status validateV2(const UbBootstrapDesc& desc) {
         }
         if (target.profile.tp_type != kUrmaTpTypeCtp) {
             return invalidBootstrap("target tp_type must be URMA_CTP");
+        }
+        constexpr size_t kMaxRjettyContextSize = 1U << 20;
+        if (target.descriptor.size() > kMaxRjettyContextSize * 2 ||
+            !isNonEmptyHexString(target.descriptor)) {
+            return invalidBootstrap("target rjetty descriptor is invalid");
         }
         if (!target_identities.insert(target.target_identity).second) {
             return invalidBootstrap("duplicate target identity");

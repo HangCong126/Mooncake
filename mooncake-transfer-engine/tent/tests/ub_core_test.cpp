@@ -586,6 +586,9 @@ UbBootstrapDesc makeValidRmBootstrap() {
     target.profile.trans_mode = kUrmaTransportModeRm;
     target.profile.target_type = kUrmaTargetTypeJetty;
     target.profile.tp_type = kUrmaTpTypeCtp;
+    target.urma_api_version = 1;
+    target.urma_abi_size = 2;
+    target.descriptor = "A1B2";
 
     UbRmBootstrapDesc rm;
     rm.transport_mode = "RM";
@@ -743,6 +746,8 @@ TEST(UbBootstrapTest, RmWireFormatParsesStrictlyAndRejectsUnknownFields) {
     EXPECT_EQ(decoded.rm->targets[0].id, desc.rm->targets[0].id);
     EXPECT_EQ(decoded.rm->targets[0].profile.trans_mode,
               desc.rm->targets[0].profile.trans_mode);
+    EXPECT_EQ(decoded.rm->targets[0].descriptor,
+              desc.rm->targets[0].descriptor);
 
     // A remote target profile is a closed allowlist: unknown extensions and
     // local-only fields are never silently reinterpreted.
@@ -763,6 +768,12 @@ TEST(UbBootstrapTest, RmWireFormatParsesStrictlyAndRejectsUnknownFields) {
         auto rm = wire["rm"];
         rm.erase("targets");
         EXPECT_THROW(rm.get<UbRmBootstrapDesc>(), nlohmann::json::out_of_range);
+    }
+    {
+        auto missing_descriptor = wire["rm"]["targets"][0];
+        missing_descriptor.erase("descriptor");
+        EXPECT_THROW(missing_descriptor.get<UbRmTargetDescriptor>(),
+                     nlohmann::json::out_of_range);
     }
     // v2 wire bytes stay immutable: v1-only fields never leak into v2.
     EXPECT_EQ(wire.count("jetty_ids"), 0U);
@@ -837,6 +848,15 @@ TEST(UbBootstrapTest, ValidatesRmIdentityProfilesAndProbeReferences) {
     desc = makeValidRmBootstrap();
     desc.rm->targets[0].profile.tp_type =
         kUrmaTpTypeRtp;  // RM binds CTP targets only.
+    EXPECT_TRUE(validateUbBootstrap(desc).IsInvalidArgument());
+    desc = makeValidRmBootstrap();
+    desc.rm->targets[0].descriptor.clear();
+    EXPECT_TRUE(validateUbBootstrap(desc).IsInvalidArgument());
+    desc = makeValidRmBootstrap();
+    desc.rm->targets[0].descriptor = "A1B";
+    EXPECT_TRUE(validateUbBootstrap(desc).IsInvalidArgument());
+    desc = makeValidRmBootstrap();
+    desc.rm->targets[0].descriptor = "A1BZ";
     EXPECT_TRUE(validateUbBootstrap(desc).IsInvalidArgument());
     desc = makeValidRmBootstrap();
     desc.rm->targets[0].id = 0;

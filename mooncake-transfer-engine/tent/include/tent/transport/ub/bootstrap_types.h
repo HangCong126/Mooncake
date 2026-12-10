@@ -88,6 +88,10 @@ struct UbRmTargetDescriptor {
     uint32_t id = 0;
     uint64_t target_epoch = 0;
     UbRemoteTargetProfile profile;
+    uint32_t urma_api_version = 0;
+    uint32_t urma_abi_size = 0;
+    // Hex-encoded urma_get_rjetty result, including provider extension bytes.
+    std::string descriptor;
 };
 
 inline void to_json(nlohmann::json& j, const UbRmTargetDescriptor& target) {
@@ -96,7 +100,10 @@ inline void to_json(nlohmann::json& j, const UbRmTargetDescriptor& target) {
                        {"uasid", target.uasid},
                        {"id", target.id},
                        {"target_epoch", target.target_epoch},
-                       {"profile", target.profile}};
+                       {"profile", target.profile},
+                       {"urma_api_version", target.urma_api_version},
+                       {"urma_abi_size", target.urma_abi_size},
+                       {"descriptor", target.descriptor}};
 }
 
 inline void from_json(const nlohmann::json& j, UbRmTargetDescriptor& target) {
@@ -106,6 +113,11 @@ inline void from_json(const nlohmann::json& j, UbRmTargetDescriptor& target) {
     target.id = ubBootstrapJsonUnsigned<uint32_t>(j, "id");
     target.target_epoch = ubBootstrapJsonUnsigned<uint64_t>(j, "target_epoch");
     target.profile = j.at("profile").get<UbRemoteTargetProfile>();
+    target.urma_api_version =
+        ubBootstrapJsonUnsigned<uint32_t>(j, "urma_api_version");
+    target.urma_abi_size =
+        ubBootstrapJsonUnsigned<uint32_t>(j, "urma_abi_size");
+    target.descriptor = j.at("descriptor").get<std::string>();
 }
 
 struct UbRmBootstrapDesc {

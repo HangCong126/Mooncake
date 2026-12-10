@@ -422,6 +422,9 @@ UbBootstrapDesc makeRmBootstrapV2() {
     target.id = 41;
     target.target_epoch = 9;
     target.profile = profile;
+    target.urma_api_version = 1;
+    target.urma_abi_size = 2;
+    target.descriptor = "A1B2";
 
     UbRmBootstrapDesc rm;
     rm.transport_mode = "RM";

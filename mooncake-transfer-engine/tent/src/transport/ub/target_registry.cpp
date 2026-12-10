@@ -36,7 +36,7 @@ Status ImportedTargetRegistry::importLocked(
     auto status = adapter_->importRemoteTarget(
         context_, descriptor.eid, descriptor.uasid, descriptor.id,
         descriptor.profile.trans_mode, descriptor.profile.target_type,
-        descriptor.profile.tp_type, handle);
+        descriptor.profile.tp_type, descriptor.descriptor, handle);
     if (!status.ok()) {
         // A provider may hand back a partially allocated handle together with
         // the error. Adopt it and try one unimport; a failure keeps it

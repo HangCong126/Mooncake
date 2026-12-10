@@ -184,6 +184,7 @@ class AutoImportAdapter final : public UrmaAdapter {
 
     bool available() const noexcept override { return true; }
     uint32_t nativeApiVersion() const noexcept override { return 1; }
+    size_t nativeJettyDescriptorSize() const noexcept override { return 2; }
     size_t nativeSegmentDescriptorSize() const noexcept override { return 16; }
     Status initialize() override {
         initialized_ = true;
@@ -280,6 +281,13 @@ class AutoImportAdapter final : public UrmaAdapter {
         jetty.reset();
         return Status::OK();
     }
+    Status exportJettyContext(const JettyPtr& jetty,
+                              std::string& descriptor) override {
+        auto fake = std::dynamic_pointer_cast<FakeJetty>(jetty);
+        if (!fake || !fake->valid()) return Status::InvalidArgument("bad Jetty");
+        descriptor = "A1B2";
+        return Status::OK();
+    }
     Status bindJetty(const JettyPtr& jetty, const RemoteJettyInfo&) override {
         auto fake = std::dynamic_pointer_cast<FakeJetty>(jetty);
         if (!fake || !fake->valid())
@@ -302,6 +310,7 @@ class AutoImportAdapter final : public UrmaAdapter {
     Status importRemoteTarget(const ContextPtr&, const std::string& eid,
                               uint32_t uasid, uint32_t id, uint16_t trans_mode,
                               uint8_t target_type, uint8_t tp_type,
+                              const std::string& descriptor,
                               RemoteTargetPtr& target) override {
         target.reset();
         import_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -312,6 +321,9 @@ class AutoImportAdapter final : public UrmaAdapter {
         }
         if (id == 0) {
             return Status::InvalidArgument("RM target Jetty ID is zero");
+        }
+        if (descriptor != "A1B2") {
+            return Status::InvalidArgument("wrong RM rjetty descriptor");
         }
         imported_ids_.push_back(id);
         target = std::make_shared<FakeRemoteTarget>(eid, uasid, id);

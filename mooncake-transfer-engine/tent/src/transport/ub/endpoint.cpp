@@ -16,7 +16,6 @@
 #include <functional>
 #include <iterator>
 #include <limits>
-#include <sstream>
 #include <utility>
 
 namespace mooncake::tent::ub {
@@ -626,6 +625,12 @@ Status UbEndpoint::bindRm(const UbBootstrapDesc& peer,
                 "Peer RM target descriptor violates the RM/CTP profile "
                 "contract" LOC_MARK));
         }
+        if (target.urma_api_version != adapter_->nativeApiVersion() ||
+            target.urma_abi_size != adapter_->nativeJettyDescriptorSize()) {
+            return failLocked(Status::InvalidArgument(
+                "Peer RM rjetty descriptor ABI does not match local URMA"
+                LOC_MARK));
+        }
     }
 
     // Import every peer target through the Context registry. A target is a
@@ -654,13 +659,9 @@ Status UbEndpoint::bindRm(const UbBootstrapDesc& peer,
             key.eid = target.eid;
             key.uasid = target.uasid;
             key.id = target.id;
-            std::ostringstream descriptor;
-            descriptor << target.target_identity << '|' << target.target_epoch
-                       << '|' << target.eid << '|' << target.uasid << '|'
-                       << target.id;
             UbImportedTargetRef reference;
             UbTargetAcquireDisposition disposition{};
-            auto status = imports->acquire(key, descriptor.str(),
+            auto status = imports->acquire(key, target.descriptor,
                                            UbTargetReferenceRole::kEndpoint,
                                            reference, disposition);
             if (!status.ok()) return failLocked(std::move(status));
@@ -832,6 +833,14 @@ Status UbEndpoint::makeBootstrapDescV2(const std::string& segment_name,
         target.profile.trans_mode = jetty_options_.trans_mode;
         target.profile.target_type = kUrmaTargetTypeJetty;
         target.profile.tp_type = kUrmaTpTypeCtp;
+        target.urma_api_version = adapter_->nativeApiVersion();
+        target.urma_abi_size =
+            static_cast<uint32_t>(adapter_->nativeJettyDescriptorSize());
+        CHECK_STATUS(adapter_->exportJettyContext(jetty, target.descriptor));
+        if (target.descriptor.empty()) {
+            return Status::InternalError(
+                "URMA adapter returned an empty RM rjetty descriptor" LOC_MARK);
+        }
         rm.targets.push_back(std::move(target));
     }
     output.rm = std::move(rm);

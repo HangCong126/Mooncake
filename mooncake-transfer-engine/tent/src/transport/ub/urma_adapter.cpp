@@ -1456,6 +1456,9 @@ class RealUrmaAdapter final : public UrmaAdapter {
     uint32_t nativeApiVersion() const noexcept override {
         return kUrmaApiVersionWire;
     }
+    size_t nativeJettyDescriptorSize() const noexcept override {
+        return sizeof(urma_rjetty_t);
+    }
     size_t nativeSegmentDescriptorSize() const noexcept override {
         return sizeof(urma_seg_t);
     }
@@ -1920,6 +1923,36 @@ class RealUrmaAdapter final : public UrmaAdapter {
         return outcome;
     }
 
+    Status exportJettyContext(const JettyPtr& jetty,
+                              std::string& descriptor_hex) override {
+        descriptor_hex.clear();
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+
+        std::lock_guard<std::mutex> lock(real_jetty->mutex());
+        urma_rjetty_t* descriptor = nullptr;
+        uint32_t descriptor_size = 0;
+        const int rc = urma_get_rjetty(real_jetty->native(), &descriptor,
+                                       &descriptor_size);
+        if (rc != URMA_SUCCESS || descriptor == nullptr ||
+            descriptor_size < sizeof(urma_rjetty_t)) {
+            if (descriptor != nullptr) urma_put_rjetty(descriptor);
+            return nativeError("urma_get_rjetty",
+                               rc == URMA_SUCCESS ? URMA_FAIL : rc);
+        }
+        constexpr uint32_t kMaxRjettyContextSize = 1U << 20;
+        if (descriptor_size > kMaxRjettyContextSize) {
+            urma_put_rjetty(descriptor);
+            return Status::InvalidArgument(
+                "URMA rjetty descriptor exceeds the wire size limit");
+        }
+        descriptor_hex = encodeHex(descriptor, descriptor_size);
+        urma_put_rjetty(descriptor);
+        return Status::OK();
+    }
+
     Status bindJetty(const JettyPtr& jetty,
                      const RemoteJettyInfo& remote) override {
         std::shared_ptr<RuntimeLease> runtime;
@@ -1946,6 +1979,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
     Status importRemoteTarget(const ContextPtr& context, const std::string& eid,
                               uint32_t uasid, uint32_t id, uint16_t trans_mode,
                               uint8_t target_type, uint8_t tp_type,
+                              const std::string& descriptor_hex,
                               RemoteTargetPtr& target) override {
         target.reset();
         std::shared_ptr<RuntimeLease> runtime;
@@ -1969,20 +2003,65 @@ class RealUrmaAdapter final : public UrmaAdapter {
             return Status::InvalidArgument("invalid or null RM target EID");
         }
 
-        urma_rjetty_t descriptor{};
-        descriptor.jetty_id.eid = remote_eid;
-        descriptor.jetty_id.uasid = uasid;
-        descriptor.jetty_id.id = id;
-        descriptor.trans_mode = URMA_TM_RM;
-        descriptor.type = URMA_JETTY;
-        descriptor.tp_type = URMA_CTP;
+        constexpr size_t kMaxRjettyContextSize = 1U << 20;
+        if (descriptor_hex.size() % 2 != 0 ||
+            descriptor_hex.size() / 2 < sizeof(urma_rjetty_t) ||
+            descriptor_hex.size() / 2 > kMaxRjettyContextSize) {
+            return Status::InvalidArgument("invalid RM rjetty descriptor size");
+        }
+        const size_t descriptor_size = descriptor_hex.size() / 2;
+        std::vector<uint64_t> descriptor_storage(
+            (descriptor_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+        if (!decodeHex(descriptor_hex, descriptor_storage.data(),
+                       descriptor_size)) {
+            return Status::InvalidArgument("malformed RM rjetty descriptor");
+        }
+        auto* descriptor =
+            reinterpret_cast<urma_rjetty_t*>(descriptor_storage.data());
+        if (descriptor->jetty_id.id != id ||
+            descriptor->jetty_id.uasid != uasid ||
+            std::memcmp(descriptor->jetty_id.eid.raw, remote_eid.raw,
+                        URMA_EID_SIZE) != 0 ||
+            descriptor->trans_mode != URMA_TM_RM ||
+            descriptor->type != URMA_JETTY ||
+            descriptor->flag.bs.has_drv_ext != 0) {
+            return Status::InvalidArgument(
+                "RM rjetty descriptor does not match bootstrap metadata");
+        }
+        if (descriptor->flag.bs.has_user_info != 0) {
+            constexpr size_t kExtensionHeaderSize = sizeof(uint32_t);
+            if (descriptor_size < sizeof(urma_rjetty_t) +
+                                      kExtensionHeaderSize) {
+                return Status::InvalidArgument(
+                    "RM rjetty provider extension is truncated");
+            }
+            uint32_t extension_size = 0;
+            std::memcpy(&extension_size,
+                        reinterpret_cast<const uint8_t*>(descriptor) +
+                            sizeof(urma_rjetty_t),
+                        sizeof(extension_size));
+            if (extension_size != descriptor_size - sizeof(urma_rjetty_t) -
+                                      kExtensionHeaderSize) {
+                return Status::InvalidArgument(
+                    "RM rjetty provider extension size is invalid");
+            }
+        } else if (descriptor_size != sizeof(urma_rjetty_t)) {
+            return Status::InvalidArgument(
+                "RM rjetty descriptor has unexpected trailing bytes");
+        } else if (real_context->isBondingDevice()) {
+            return Status::InvalidArgument(
+                "bonding RM rjetty descriptor lacks provider user info");
+        }
+        // CTP is the local path selection for a bonding import. Preserve all
+        // provider-supplied flags and extension bytes from urma_get_rjetty.
+        descriptor->tp_type = URMA_CTP;
 
         // The import token mirrors the receive-side JFR default; the UASID
         // contract itself is decided by the selected provider and validated
         // by native post.
         urma_token_t token{.token = kUrmaJfrDefaultToken};
         urma_target_jetty_t* imported =
-            urma_import_jetty(real_context->native(), &descriptor, &token);
+            urma_import_jetty(real_context->native(), descriptor, &token);
         if (imported == nullptr) {
             return nativePointerError("urma_import_jetty(RM)");
         }
