@@ -66,7 +66,7 @@ ProbePeerBinding makePublication(uint64_t incarnation, uint64_t epoch,
     r0.peer_nic_path = "node-b@ub:peer0:eid0";
     r0.target_epoch = 3;
     r0.jetty = RemoteJettyInfo{kPeerEid0, 101, 0, 0xACFE};
-    r0.area_descriptor.schema_version = 1;
+    r0.area_descriptor.schema_version = SegmentDescriptor::kSchemaVersion;
     r0.area_descriptor.hex = "0011";
     r0.area_length = 4096;
     r0.area_epoch = 1;

@@ -212,12 +212,11 @@ inline Status buildLocalSendProfile(const DeviceInfo& device, int64_t priority,
     return Status::OK();
 }
 
-// The segment descriptor is intentionally an explicit envelope. Raw
-// urma_seg_t bytes are ABI-specific; import must reject a different API
-// version, structure size, schema, or malformed hex instead of copying an
-// arbitrary byte sequence into a native structure.
+// The delegated segment context is ABI-specific. Validate its API version,
+// base structure size, schema, and bounded hex payload before native import.
 struct SegmentDescriptor {
-    static constexpr uint32_t kSchemaVersion = 1;
+    // Version 2 carries the provider's complete delegated segment context.
+    static constexpr uint32_t kSchemaVersion = 2;
 
     uint32_t schema_version = kSchemaVersion;
     uint32_t urma_api_version = 0;

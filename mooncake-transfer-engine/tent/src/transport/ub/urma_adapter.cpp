@@ -1771,11 +1771,28 @@ class RealUrmaAdapter final : public UrmaAdapter {
             return nativePointerError("urma_register_seg");
         }
 
-        urma_seg_t wire_descriptor{};
-        wire_descriptor.ubva = native_segment->seg.ubva;
-        wire_descriptor.len = native_segment->seg.len;
-        wire_descriptor.attr = native_segment->seg.attr;
-        wire_descriptor.token_id = native_segment->seg.token_id;
+        urma_seg_t* segment_context = nullptr;
+        uint32_t segment_context_size = 0;
+        const int export_rc = urma_get_seg_ctx(native_segment, &segment_context,
+                                               &segment_context_size);
+        if (export_rc != URMA_SUCCESS || segment_context == nullptr ||
+            segment_context_size < sizeof(urma_seg_t)) {
+            if (segment_context != nullptr) urma_put_seg_ctx(segment_context);
+            output = std::make_shared<RealLocalSegment>(
+                std::move(real_context), native_segment, address, length,
+                SegmentDescriptor{}, token_id);
+            return Status::InternalError(
+                "urma_get_seg_ctx failed or returned an incomplete context");
+        }
+        constexpr uint32_t kMaxSegmentContextSize = 1U << 20;
+        if (segment_context_size > kMaxSegmentContextSize) {
+            urma_put_seg_ctx(segment_context);
+            output = std::make_shared<RealLocalSegment>(
+                std::move(real_context), native_segment, address, length,
+                SegmentDescriptor{}, token_id);
+            return Status::InvalidArgument(
+                "URMA segment context exceeds the wire size limit");
+        }
 
         MC_LOG_SAMPLED(INFO) << "UB_SEG_TOKEN_ID token_id_valid=1"
                              << " va=0x" << std::hex << address << " len=0x"
@@ -1784,7 +1801,8 @@ class RealUrmaAdapter final : public UrmaAdapter {
 
         descriptor.urma_api_version = kUrmaApiVersionWire;
         descriptor.urma_abi_size = sizeof(urma_seg_t);
-        descriptor.hex = encodeHex(&wire_descriptor, sizeof(wire_descriptor));
+        descriptor.hex = encodeHex(segment_context, segment_context_size);
+        urma_put_seg_ctx(segment_context);
         output = std::make_shared<RealLocalSegment>(
             std::move(real_context), native_segment, address, length,
             std::move(descriptor), token_id);
@@ -1819,12 +1837,22 @@ class RealUrmaAdapter final : public UrmaAdapter {
                 "URMA segment descriptor ABI size mismatch");
         }
 
-        urma_seg_t native_descriptor{};
-        if (!decodeHex(descriptor.hex, &native_descriptor,
-                       sizeof(native_descriptor))) {
+        constexpr size_t kMaxSegmentContextSize = 1U << 20;
+        if (descriptor.hex.size() % 2 != 0 ||
+            descriptor.hex.size() / 2 < sizeof(urma_seg_t) ||
+            descriptor.hex.size() / 2 > kMaxSegmentContextSize) {
+            return Status::InvalidArgument("invalid URMA segment context size");
+        }
+        const size_t context_size = descriptor.hex.size() / 2;
+        std::vector<uint64_t> context_storage(
+            (context_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+        if (!decodeHex(descriptor.hex, context_storage.data(), context_size)) {
             return Status::InvalidArgument(
                 "malformed URMA segment descriptor hex");
         }
+        auto* native_context =
+            reinterpret_cast<urma_seg_t*>(context_storage.data());
+        const urma_seg_t& native_descriptor = *native_context;
         if (native_descriptor.len == 0 ||
             native_descriptor.len > std::numeric_limits<uint64_t>::max() -
                                         native_descriptor.ubva.va ||
@@ -1840,7 +1868,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
         flags.bs.mapping = URMA_SEG_NOMAP;
         urma_token_t token{.token = options.token};
         urma_target_seg_t* imported = urma_import_seg(
-            real_context->native(), &native_descriptor, &token, 0, flags);
+            real_context->native(), native_context, &token, 0, flags);
         if (imported == nullptr) return nativePointerError("urma_import_seg");
 
         // urma_ubva_t is packed; copy its fields before passing them through

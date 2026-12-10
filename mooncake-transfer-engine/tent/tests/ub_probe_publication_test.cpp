@@ -15,7 +15,7 @@ namespace {
 
 SegmentDescriptor descriptor() {
     SegmentDescriptor value;
-    value.schema_version = 1;
+    value.schema_version = SegmentDescriptor::kSchemaVersion;
     value.urma_api_version = 1;
     value.urma_abi_size = 40;
     value.hex = "00112233445566778899aabbccddeeff";
