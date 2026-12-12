@@ -1772,10 +1772,18 @@ struct UbTransport::Impl {
                 // (unknown). Refresh it from the install-time topology that
                 // applyUbDeviceKinds() has already patched.
                 if (local_topology) detail.topology = *local_topology;
-                detail.transport_attrs[TransportType::UB] = nlohmann::json{
+                auto transport_attrs = nlohmann::json{
                     {"schema_version", 1},
                     {"protocol", "urma"},
-                    {"notifications", false}}.dump();
+                    {"notifications", false}};
+                if (runtime_mode == ub::UbRuntimeMode::kRmPooled) {
+                    // The virtual device is the host-facing identity. Keep
+                    // physical descriptors for RM v2 import and peer gates.
+                    transport_attrs["logical_device"] =
+                        ub_reliability::kDeviceName;
+                }
+                detail.transport_attrs[TransportType::UB] =
+                    transport_attrs.dump();
                 std::unordered_set<std::string> existing;
                 for (const auto& device : detail.devices) {
                     existing.insert(device.name);
@@ -2831,6 +2839,12 @@ ub::ColdResolveStats UbTransport::ubAsyncBootstrapStats() const {
     return stats;
 }
 
+ub_reliability::DeviceStats UbTransport::reliableDeviceStats() const {
+    std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
+    return impl_->workers ? impl_->workers->reliableDeviceStats()
+                          : ub_reliability::DeviceStats{};
+}
+
 double UbTransport::getEstimatedBandwidth() const {
     std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     if (!impl_->params.enable_bandwidth_estimation || !impl_->rails)
@@ -2858,6 +2872,30 @@ Status UbTransport::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
     }
 
     const auto device_stats = impl_->quota->allDeviceStats();
+    if (impl_->runtime_mode == ub::UbRuntimeMode::kRmPooled) {
+        NicLoadStats logical{ub_reliability::kDeviceName};
+        bool active = false;
+        for (const auto& device : device_stats) {
+            const auto context = impl_->context_by_topology_id.find(
+                device.local_topology_id);
+            if (context == impl_->context_by_topology_id.end() ||
+                !context->second->active()) {
+                continue;
+            }
+            active = true;
+            const auto remaining = std::numeric_limits<uint64_t>::max() -
+                                   logical.inflight_bytes;
+            logical.inflight_bytes +=
+                std::min(remaining, device.usage.inflight_bytes);
+            const auto bandwidth =
+                bandwidth_by_device.find(device.local_topology_id);
+            if (bandwidth != bandwidth_by_device.end()) {
+                logical.ewma_bandwidth_bps += bandwidth->second;
+            }
+        }
+        if (active) stats.push_back(std::move(logical));
+        return Status::OK();
+    }
     stats.reserve(stats.size() + device_stats.size());
     for (const auto& device : device_stats) {
         std::string name =

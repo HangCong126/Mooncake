@@ -323,6 +323,9 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
     // Monotonic identity of the current probe graph generation; logs carry it
     // so evidence from different topology epochs cannot be confused.
     [[nodiscard]] uint64_t probeGeneration() const;
+    [[nodiscard]] uint64_t routingEpoch() const noexcept {
+        return routing_epoch_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const ProbeParams& params() const { return params_; }
 
    private:
@@ -529,6 +532,7 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
     std::condition_variable inflight_cv_;
     // False after stopPosting(): no new probe may be claimed or created.
     std::atomic<bool> accepting_{true};
+    std::atomic<uint64_t> routing_epoch_{0};
 
     bool initialized_{false};
     uint64_t graph_epoch_{0};

@@ -32,6 +32,7 @@
 #include "tent/transport/ub/params.h"
 #include "tent/transport/ub/path_load_ledger.h"
 #include "tent/transport/ub/path_registry.h"
+#include "ub_reliability/reliable_device.h"
 #include "tent/transport/ub/post_scheduler.h"
 #include "tent/transport/ub/probe_topology.h"
 #include "tent/transport/ub/probe_link_manager.h"
@@ -62,71 +63,8 @@ using EndpointRetirer = std::function<void(const std::shared_ptr<UbEndpoint>&)>;
 using LocalDeviceFailureHandler =
     std::function<Status(Topology::NicID local_topology_id)>;
 
-// Lexicographic path score. Capacity is a hard preference, topology locality
-// remains the primary policy choice, and live pressure breaks ties before
-// learned bandwidth. The deterministic tail makes concurrent workers agree on
-// an order while retry_order rotates otherwise-equivalent rails on retry.
-struct UbPathSelectionScore {
-    bool quota_available{false};
-    size_t topology_rank{Topology::DevicePriorityRanks};
-    double normalized_inflight{1.0};
-    double normalized_quota_wrs{1.0};
-    // W3 D-11 renamed these from endpoint_outstanding_{wrs,bytes}: the value no
-    // longer comes from the endpoint (which resets on every generation change)
-    // but from the per-path in-flight ledger. The rename makes the source
-    // change impossible to miss in review.
-    uint64_t path_inflight_wrs{0};
-    uint64_t path_inflight_bytes{0};
-    bool has_bandwidth_sample{false};
-    double ewma_bandwidth_bytes_per_second{-1.0};
-    size_t retry_order{0};
-    Topology::NicID local_topology_id{-1};
-    int remote_device_id{-1};
-    // C04: aggregated in-flight load of every path in this process that
-    // references the same imported target. Populated from the path registry
-    // for pooled RM only; zero everywhere else, so the legacy ordering is
-    // unchanged. Declared last so the existing positional initializers stay
-    // valid.
-    uint64_t target_inflight_wrs{0};
-    uint64_t target_inflight_bytes{0};
-};
-
-[[nodiscard]] inline bool betterUbPathScore(
-    const UbPathSelectionScore& lhs, const UbPathSelectionScore& rhs) noexcept {
-    if (lhs.quota_available != rhs.quota_available) return lhs.quota_available;
-    if (lhs.topology_rank != rhs.topology_rank)
-        return lhs.topology_rank < rhs.topology_rank;
-    if (lhs.normalized_inflight != rhs.normalized_inflight)
-        return lhs.normalized_inflight < rhs.normalized_inflight;
-    if (lhs.normalized_quota_wrs != rhs.normalized_quota_wrs)
-        return lhs.normalized_quota_wrs < rhs.normalized_quota_wrs;
-    if (lhs.path_inflight_wrs != rhs.path_inflight_wrs) {
-        return lhs.path_inflight_wrs < rhs.path_inflight_wrs;
-    }
-    if (lhs.path_inflight_bytes != rhs.path_inflight_bytes) {
-        return lhs.path_inflight_bytes < rhs.path_inflight_bytes;
-    }
-    // C04: aggregate pressure of every path sharing the same imported target,
-    // applied after the path's own pressure and before learned bandwidth.
-    if (lhs.target_inflight_wrs != rhs.target_inflight_wrs) {
-        return lhs.target_inflight_wrs < rhs.target_inflight_wrs;
-    }
-    if (lhs.target_inflight_bytes != rhs.target_inflight_bytes) {
-        return lhs.target_inflight_bytes < rhs.target_inflight_bytes;
-    }
-    if (lhs.has_bandwidth_sample != rhs.has_bandwidth_sample)
-        return lhs.has_bandwidth_sample;
-    if (lhs.has_bandwidth_sample && lhs.ewma_bandwidth_bytes_per_second !=
-                                        rhs.ewma_bandwidth_bytes_per_second) {
-        return lhs.ewma_bandwidth_bytes_per_second >
-               rhs.ewma_bandwidth_bytes_per_second;
-    }
-    if (lhs.retry_order != rhs.retry_order)
-        return lhs.retry_order < rhs.retry_order;
-    if (lhs.local_topology_id != rhs.local_topology_id)
-        return lhs.local_topology_id < rhs.local_topology_id;
-    return lhs.remote_device_id < rhs.remote_device_id;
-}
+using UbPathSelectionScore = ub_reliability::PathScore;
+inline constexpr auto betterUbPathScore = ub_reliability::betterPathScore;
 
 // Visit the best rail of every local device first. Only sort the other rails
 // if the visitor still needs candidates after those attempts.
@@ -360,6 +298,10 @@ class UbWorkers final : public gate::Sink {
     // every slice parked on the path-availability bucket so the resolve is not
     // paid again on a timed retry. Safe to call after stop().
     void noteColdPathReady();
+    [[nodiscard]] ub_reliability::DeviceStats reliableDeviceStats() const {
+        return {ready_path_selections_.load(std::memory_order_relaxed),
+                ready_path_builds_.load(std::memory_order_relaxed)};
+    }
     void notePoolAvailable();
 
    private:
@@ -389,6 +331,8 @@ class UbWorkers final : public gate::Sink {
     };
     struct Route;
     struct RouteMetadata;
+    struct ReadyPath;
+    struct ReliableRoute;
     struct BusinessRecord;
     // Availability epochs of every defer bucket, sampled once before the
     // admission conditions are evaluated (design §7.4).
@@ -528,7 +472,12 @@ class UbWorkers final : public gate::Sink {
                                     UbPostPath& path,
                                     QuotaReservation& reservation,
                                     DeferPlan* plan = nullptr,
-                                    UbPathVersion* path_version = nullptr);
+                                    UbPathVersion* path_version = nullptr,
+                                    ReliableRoute* prepared = nullptr);
+    Status selectReliablePath(const PendingSlice& pending, Route& route,
+                              std::shared_ptr<UbEndpoint>& endpoint,
+                              UbPostPath& path, QuotaReservation& reservation,
+                              DeferPlan& plan, UbPathVersion& path_version);
     // Namespace first: probe tokens are routed to the PLM before the business
     // table can silently drop them (design §11.2). `local_nic`/`jfc_index`
     // identify the polling slot for the interface-8 reports; the fence/stop
@@ -796,6 +745,9 @@ class UbWorkers final : public gate::Sink {
     // C03 async bootstrap seam. Null keeps the synchronous inline resolve.
     EndpointResolver cached_endpoint_resolver_;
     std::shared_ptr<AsyncColdResolveScheduler> cold_resolver_;
+    std::atomic<uint64_t> ready_path_epoch_{0};
+    std::atomic<uint64_t> ready_path_selections_{0};
+    std::atomic<uint64_t> ready_path_builds_{0};
 
     // W3 business counters. Cumulative except the two sampled depths.
     std::atomic<uint64_t> submit_backpressure_{0};

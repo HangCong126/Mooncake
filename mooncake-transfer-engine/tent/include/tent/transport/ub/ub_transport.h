@@ -13,6 +13,7 @@
 #include "tent/runtime/transport.h"
 #include "tent/transport/ub/cold_resolve_scheduler.h"
 #include "tent/transport/ub/path_registry.h"
+#include "ub_reliability/reliable_device.h"
 #include "tent/transport/ub/probe_resources.h"
 #include "tent/transport/ub/probe_stats.h"
 
@@ -117,6 +118,7 @@ class UbTransport final : public Transport {
     // C03 async bootstrap counters (requested/enqueued/coalesced/completed/
     // failed/dropped). All zero for runtimes without the seam.
     [[nodiscard]] ub::ColdResolveStats ubAsyncBootstrapStats() const;
+    [[nodiscard]] ub_reliability::DeviceStats reliableDeviceStats() const;
 
    private:
     struct Impl;

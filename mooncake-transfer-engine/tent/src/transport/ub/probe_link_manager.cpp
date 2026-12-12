@@ -321,6 +321,7 @@ void ProbeLinkManager::setHealthLocked(const PathVersion& version,
     if (runtime.health == health) return;
     const LinkHealth previous = runtime.health;
     runtime.health = health;
+    routing_epoch_.fetch_add(1, std::memory_order_release);
     effects.health_transitions.push_back(Effects::HealthTransition{
         version, previous, health, reason, runtime.fault_epoch,
         runtime.consecutive_failures, runtime.backoff_ns});
@@ -2361,6 +2362,7 @@ Status ProbeLinkManager::onPoolAvailabilityChange(const ProbeEvent& event) {
         if (!status.ok()) return status;
         graph_epoch_ = event.graph_epoch;
         last_applied_seq_ = event.event_seq;
+        routing_epoch_.fetch_add(1, std::memory_order_release);
     }
     emitEffects(effects);
     return Status::OK();

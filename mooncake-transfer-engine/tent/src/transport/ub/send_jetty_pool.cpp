@@ -1939,4 +1939,14 @@ size_t SendJettyPool::creatingCount(const PoolKey& pool_key) const {
     return bucket->second.creating;
 }
 
+bool SendJettyPool::mayLease(const PoolKey& pool_key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) return false;
+    const auto it = buckets_.find(pool_key);
+    if (it == buckets_.end()) return options_.desired_serving != 0;
+    const auto& bucket = it->second;
+    return !bucket.idle.empty() || bucket.creating != 0 ||
+           bucket.in_use < options_.desired_serving;
+}
+
 }  // namespace mooncake::tent::ub

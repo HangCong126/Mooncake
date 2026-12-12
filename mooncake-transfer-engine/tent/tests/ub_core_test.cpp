@@ -1733,6 +1733,36 @@ TEST(UbQuotaTest, ScoresProjectedPressureAndFallsBackAtomically) {
     EXPECT_TRUE(quota.release(*selected));
 }
 
+TEST(UbReliableDeviceTest, ScansPublishedEdgesAndRejectsStaleGraphs) {
+    using Paths = ub_reliability::ReadyPaths<int>;
+    Paths device;
+    auto graph = std::make_shared<Paths::Graph>();
+    graph->locality = "cpu:0";
+    graph->device_mask = 3;
+    graph->peer = 4;
+    graph->endpoint_epoch = 5;
+    graph->health_epoch = 6;
+    graph->refresh_at_ns = 100;
+    graph->edges = {3, 1, 2};
+    device.publish(std::move(graph));
+    const auto live = device.find("cpu:0", 3, 4, 5, 6, 99);
+    ASSERT_NE(live, nullptr);
+    const auto selected = Paths::select<int>(
+        *live,
+        [](int edge) -> std::optional<int> {
+            if (edge == 1) return std::nullopt;  // Isolated path.
+            return edge;
+        },
+        std::less<int>{});
+    EXPECT_EQ(selected, 2);
+    EXPECT_FALSE(device.find("cpu:0", 1, 4, 5, 6, 99));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 7, 6, 99));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 7, 99));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 6, 100));
+    device.invalidate(live);
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 6, 99));
+}
+
 TEST(UbPathSelectionScoreTest, AppliesCapacityLocalityPressureAndBandwidth) {
     UbPathSelectionScore base;
     base.quota_available = true;

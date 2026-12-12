@@ -3377,6 +3377,19 @@ TEST(UbRmPoolTest, TransportRunsSelfReadWriteThroughPooledSendPool) {
     EXPECT_EQ(adapter->createJettyCalls(), after_first_write)
         << "the read must reuse the pooled member too";
 
+    std::vector<NicLoadStats> devices;
+    ASSERT_TRUE(transport.getNicLoadStats(devices).ok());
+    ASSERT_EQ(devices.size(), 1U);
+    EXPECT_EQ(devices.front().device_name, "reliable_dev");
+    const auto logical_attrs = nlohmann::json::parse(
+        control->segmentManager().getLocal()->getMemory().transport_attrs.at(
+            TransportType::UB));
+    EXPECT_EQ(logical_attrs.at("logical_device"), "reliable_dev");
+    const auto routing = transport.reliableDeviceStats();
+    EXPECT_GE(routing.ready_selections, 1U);
+    EXPECT_GE(routing.graph_builds, 1U);
+    EXPECT_LT(routing.graph_builds, adapter->rmPostCalls());
+
     ASSERT_TRUE(transport.freeSubBatch(batch).ok());
     EXPECT_TRUE(transport.uninstall().ok());
     EXPECT_EQ(adapter->deleteJettyCalls(), adapter->createJettyCalls())

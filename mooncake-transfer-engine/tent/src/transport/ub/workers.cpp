@@ -102,6 +102,16 @@ inline void cpuRelax() {
 
 }  // namespace
 
+struct UbWorkers::ReadyPath {
+    std::weak_ptr<UbEndpoint> endpoint;
+    UbPostPath path;
+    UbPathVersion version;
+    UbPathSelectionScore score;
+};
+
+struct UbWorkers::ReliableRoute
+    : ub_reliability::ReadyPaths<ReadyPath>::Graph {};
+
 struct UbWorkers::RouteMetadata {
     struct RemoteEid {
         std::string eid;
@@ -111,6 +121,7 @@ struct UbWorkers::RouteMetadata {
     UbBufferMetadata buffer;
     std::unordered_map<Topology::NicID, RemoteEid> remote_eids;
     std::vector<Topology::NicID> remote_devices;
+    std::unique_ptr<ub_reliability::ReadyPaths<ReadyPath>> ready_paths;
 };
 
 struct UbWorkers::Route {
@@ -1419,6 +1430,7 @@ bool UbWorkers::pollBusinessSlot(size_t slot_index,
                 slot.jfc->index(),
                 static_cast<uint64_t>(params_.endpoint_cooldown_ms) *
                     1'000'000ULL)) {
+            ready_path_epoch_.fetch_add(1, std::memory_order_release);
             LOG(INFO) << "Recovered UB device "
                       << slot.context->deviceInfo().topology_name
                       << " after endpoint retirement and an error-free JFC "
@@ -1738,6 +1750,10 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                 }
                 parsed->remote_devices =
                     orderedRemoteDevices(*segment, *buffer, parsed->buffer);
+                if (path_registry_) {
+                    parsed->ready_paths = std::make_unique<
+                        ub_reliability::ReadyPaths<ReadyPath>>();
+                }
                 metadata = std::move(parsed);
                 storeRouteMetadata(route.pin, *buffer, metadata);
             } else if (traced) {
@@ -1919,9 +1935,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
     const PendingSlice& pending, Route& route,
     std::shared_ptr<UbEndpoint>& endpoint, UbPostPath& path,
     QuotaReservation& reservation, DeferPlan* plan,
-    UbPathVersion* path_version) {
-    mooncake::transfer_diag::Scope perf_scope_SD_TENT_SELECT(
-        PerfKey::SD_TENT_SELECT);
+    UbPathVersion* path_version, ReliableRoute* prepared) {
     struct Candidate {
         std::shared_ptr<UbEndpoint> endpoint;
         UbPostPath path;
@@ -1930,6 +1944,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
         // registry (pooled RM). The version is what tryCharge() and the
         // finalize release key on.
         UbPathVersion version{};
+        bool leaseable = true;
     };
 
     // One local x remote combination, scored from rail-level state before any
@@ -2311,6 +2326,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
     // parks instead of paying the RPC on this posting thread.
     bool cold_resolve_pending = false;
     size_t cold_resolve_queued = 0;
+    size_t ready_candidates = 0;
     const bool async_resolve =
         cold_resolver_ != nullptr &&
         static_cast<bool>(cached_endpoint_resolver_);
@@ -2346,16 +2362,19 @@ Status UbWorkers::chooseAndResolveEndpoint(
         UbPostPath candidate_path{
             rail.score.local_topology_id, pending.target_id,
             rail.score.remote_device_id, candidate_endpoint->generation()};
+        ++ready_candidates;
         // W3 pooled pre-filter (design §7.1 rule 2). It only avoids collecting
         // a candidate that tryLease would reject anyway; it never admits work
         // on its own, because a positive answer still races other attempts.
-        if (!poolCandidateUsable(candidate_endpoint)) {
+        const bool leaseable = poolCandidateUsable(candidate_endpoint);
+        if (!leaseable) {
             pool_screened_out = true;
-            return;
+            if (!prepared) return;
         }
         paths.push_back(candidate_path);
         candidates.push_back(Candidate{std::move(candidate_endpoint),
-                                       candidate_path, rail.score});
+                                       candidate_path, rail.score, {},
+                                       leaseable});
     };
     visitUbResolutionCandidates(
         rails, local_devices.size(),
@@ -2364,7 +2383,8 @@ Status UbWorkers::chooseAndResolveEndpoint(
         },
         [&](size_t index) {
             resolve_rail(rails[index]);
-            return candidates.size() < resolve_limit;
+            return prepared ? ready_candidates < params_.max_endpoints
+                            : candidates.size() < resolve_limit;
         });
     // Re-score under the resolved generation, which may have created the rail.
     scoreRails(paths, candidates, /*register_missing=*/true);
@@ -2417,10 +2437,12 @@ Status UbWorkers::chooseAndResolveEndpoint(
             if (!publish_status.ok()) {
                 VLOG(1) << "UB path registry publish skipped: "
                         << publish_status.ToString();
-                return true;
+                return false;
             }
-            if (disposition != UbPathPublishDisposition::kPublished)
-                return true;
+            if (disposition != UbPathPublishDisposition::kPublished) {
+                path_registry_screened_out = true;
+                return false;
+            }
             if (!snapshot.target_ready) {
                 path_registry_screened_out = true;
                 return false;
@@ -2440,6 +2462,25 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 selectable.push_back(std::move(candidate));
         }
         candidates.swap(selectable);
+    }
+    if (prepared) {
+        for (const auto& candidate : candidates) {
+            prepared->edges.push_back(ReadyPath{
+                candidate.endpoint, candidate.path, candidate.version,
+                candidate.score});
+        }
+        // A partial graph remains usable while a cold handshake is cooling
+        // down. Its successful completion invalidates the graph immediately;
+        // retry failed or unresolved alternates at a bounded refresh rate.
+        constexpr uint64_t kRefreshIntervalNs = 1'000'000'000;
+        if (prepared->edges.size() < rails.size()) {
+            prepared->refresh_at_ns =
+                deadlineAfter(steadyNowNs(), kRefreshIntervalNs);
+        }
+        std::erase_if(candidates,
+                      [](const Candidate& candidate) {
+                          return !candidate.leaseable;
+                      });
     }
     if (candidates.empty()) {
         if (cold_resolve_pending) {
@@ -2614,6 +2655,146 @@ UbWorkers::DeferEpochs UbWorkers::readDeferEpochs() const {
                        defer_.epoch(DeferReason::kPathUnavailable)};
 }
 
+Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
+                                     std::shared_ptr<UbEndpoint>& endpoint,
+                                     UbPostPath& path,
+                                     QuotaReservation& reservation,
+                                     DeferPlan& plan,
+                                     UbPathVersion& path_version) {
+    using Paths = ub_reliability::ReadyPaths<ReadyPath>;
+    const auto& table = route.metadata->ready_paths;
+    const bool first_attempt = pending.slice->snapshot().retry_count == 0;
+    const uint64_t endpoint_epoch =
+        ready_path_epoch_.load(std::memory_order_acquire);
+    const uint64_t health_epoch =
+        probe_manager_ ? probe_manager_->routingEpoch() : 0;
+    if (first_attempt) {
+        const auto graph = table->find(route.local_location, pending.device_mask,
+                                       pending.target_id, endpoint_epoch,
+                                       health_epoch, steadyNowNs());
+        if (graph && !route.adjacency.peer_eid_unmatched) {
+            struct Choice {
+                const ReadyPath* ready;
+                std::shared_ptr<UbEndpoint> endpoint;
+                UbPathSelectionScore score;
+            };
+            const auto length = pending.slice->spec().length;
+            bool pool_busy = false;
+            bool quota_busy = false;
+            bool stale = false;
+            const auto best = Paths::select<Choice>(
+                *graph,
+                [&](const ReadyPath& edge) -> std::optional<Choice> {
+                    auto candidate = edge.endpoint.lock();
+                    if (!candidate || !candidate->ready() ||
+                        !candidate->context()->active()) {
+                        stale = true;
+                        return std::nullopt;
+                    }
+                    const auto key = probeKeyFor(route, edge.path);
+                    if (route.adjacency.enforced &&
+                        (param_error_edges_.invalid(key) ||
+                         route.adjacency.check(edge.path.local_topology_id,
+                                               edge.path.remote_device_id) !=
+                             AdjacencyDecision::kAllowed)) {
+                        return std::nullopt;
+                    }
+                    if (probe_manager_ &&
+                        !(key.valid()
+                              ? probe_manager_->businessPathUsable(key)
+                              : probe_manager_->businessPathUsable(edge.path))) {
+                        return std::nullopt;
+                    }
+
+                    auto score = edge.score;
+                    if (edge.version.key.pool.valid()) {
+                        UbPathLoad load{};
+                        if (!path_registry_->readReadyLoad(edge.version, load)) {
+                            stale = true;
+                            return std::nullopt;
+                        }
+                        score.path_inflight_wrs = load.path_wrs;
+                        score.path_inflight_bytes = load.path_bytes;
+                        score.target_inflight_wrs = load.target_wrs;
+                        score.target_inflight_bytes = load.target_bytes;
+                    } else {
+                        const auto load = path_load_.load(edge.path);
+                        score.path_inflight_wrs = load.wrs;
+                        score.path_inflight_bytes = load.bytes;
+                    }
+                    if (!poolCandidateUsable(candidate)) {
+                        pool_busy = true;
+                        return std::nullopt;
+                    }
+                    const auto capacity = quota_->availability(edge.path, length);
+                    if (!capacity.can_acquire) {
+                        quota_busy = true;
+                        return std::nullopt;
+                    }
+                    const auto rail = rail_monitor_->statsIfPresent(edge.path);
+                    score.quota_available = true;
+                    score.normalized_inflight = capacity.normalized_inflight;
+                    score.normalized_quota_wrs =
+                        capacity.normalized_outstanding_wrs;
+                    score.ewma_bandwidth_bytes_per_second =
+                        rail.ewma_bandwidth_bytes_per_second;
+                    score.has_bandwidth_sample =
+                        score.ewma_bandwidth_bytes_per_second >= 0.0;
+                    return Choice{&edge, std::move(candidate), score};
+                },
+                [](const Choice& lhs, const Choice& rhs) {
+                    return ub_reliability::betterPathScore(lhs.score, rhs.score);
+                });
+            // An otherwise healthy edge may have been evicted by the endpoint
+            // store. Rebuild on the next dispatch even if another edge can
+            // serve this one, so the lost capacity can rejoin the graph.
+            if (stale) table->invalidate(graph);
+            if (best) {
+                auto acquired = quota_->tryAcquire(best->ready->path, length);
+                if (acquired) {
+                    endpoint = best->endpoint;
+                    path = best->ready->path;
+                    path_version = best->ready->version;
+                    reservation = *acquired;
+                    ready_path_selections_.fetch_add(1,
+                                                    std::memory_order_relaxed);
+                    return Status::OK();
+                }
+                // The quota snapshot raced another post. Use the cold
+                // selector's ordered, atomic quota acquisition in this case.
+            } else if (quota_busy || pool_busy) {
+                plan.reason = quota_busy ? DeferReason::kQuota
+                                         : DeferReason::kPoolIdle;
+                // A different resource can free the first usable edge on a
+                // mixed miss, or an incomplete graph may need refreshing.
+                if (stale || (quota_busy && pool_busy) ||
+                    graph->refresh_at_ns != 0) {
+                    plan.expire_ns = deadlineAfter(steadyNowNs(), kTimedDeferNs);
+                }
+                return Status::TooManyRequests("reliable_dev capacity exhausted");
+            }
+        }
+    }
+
+    std::shared_ptr<ReliableRoute> prepared;
+    if (first_attempt) {
+        prepared = std::make_shared<ReliableRoute>();
+        prepared->locality = route.local_location;
+        prepared->device_mask = pending.device_mask;
+        prepared->peer = pending.target_id;
+        prepared->endpoint_epoch = endpoint_epoch;
+        prepared->health_epoch = health_epoch;
+    }
+    auto status = chooseAndResolveEndpoint(pending, route, endpoint, path,
+                                           reservation, &plan, &path_version,
+                                           prepared.get());
+    if (prepared && !prepared->edges.empty()) {
+        table->publish(std::move(prepared));
+        ready_path_builds_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return status;
+}
+
 std::shared_ptr<SendJettyPool> UbWorkers::pooledPoolFor(
     const std::shared_ptr<UbEndpoint>& endpoint) const {
     if (!endpoint) return nullptr;
@@ -2625,18 +2806,7 @@ bool UbWorkers::poolCandidateUsable(
     const std::shared_ptr<UbEndpoint>& endpoint) const {
     const auto pool = pooledPoolFor(endpoint);
     // Not pooled: the legacy path has no pool resource to pre-filter.
-    if (!pool) return true;
-    if (pool->stopping()) return false;
-    const PoolKey key = poolKeyFor(endpoint);
-    if (pool->idleCount(key) > 0) return true;
-    if (pool->creatingCount(key) > 0) return true;
-    // Below the static serving target a member will be created on demand, so
-    // the pool is not "full" yet. Without this clause a cold pool (serving 0)
-    // would reject every candidate and business traffic could never start,
-    // which is why the literal `servingCount() > 0` pre-screen of design §7.1
-    // is relaxed here; tryLease remains the authority.
-    return pool->servingCount(key) <
-           params_.jetty_pool.business_desired_serving;
+    return !pool || pool->mayLease(poolKeyFor(endpoint));
 }
 
 PoolKey UbWorkers::poolKeyFor(const std::shared_ptr<UbEndpoint>& endpoint) {
@@ -2874,8 +3044,16 @@ void UbWorkers::processPending(const PendingSlice& pending,
     QuotaReservation reservation;
     DeferPlan plan;
     UbPathVersion path_version;
-    status = chooseAndResolveEndpoint(pending, route, endpoint, path,
-                                      reservation, &plan, &path_version);
+    {
+        mooncake::transfer_diag::Scope select_scope(PerfKey::SD_TENT_SELECT);
+        if (route.metadata->ready_paths) {
+            status = selectReliablePath(pending, route, endpoint, path,
+                                        reservation, plan, path_version);
+        } else {
+            status = chooseAndResolveEndpoint(pending, route, endpoint, path,
+                                              reservation, &plan, &path_version);
+        }
+    }
     if (!status.ok()) {
         if (status.IsTooManyRequests()) {
             deferPending(pending, plan.reason,
@@ -3412,6 +3590,7 @@ void UbWorkers::noteColdPathReady() {
     // added path capacity, so it can unblock every admission bucket - not just
     // the path bucket: a slice parked on quota (because the only *cached* rail
     // was saturated) must re-select and see the freshly resolved rail.
+    ready_path_epoch_.fetch_add(1, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         bumpLocked(DeferReason::kPathUnavailable);

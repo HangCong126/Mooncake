@@ -159,6 +159,13 @@ struct UbPathSnapshot {
     uint64_t target_inflight_bytes = 0;
 };
 
+struct UbPathLoad {
+    uint64_t path_wrs;
+    uint64_t path_bytes;
+    uint64_t target_wrs;
+    uint64_t target_bytes;
+};
+
 // Preserved selection layering (C04): admission (ready target) first, then
 // topology rank, path in-flight pressure, per-imported-target aggregate
 // pressure, and finally the stable key tail. Quota availability, bandwidth
@@ -376,6 +383,8 @@ class UbPathRegistry final : public std::enable_shared_from_this<UbPathRegistry>
     // superseded, retired, paused or faulted, i.e. not selectable right now.
     [[nodiscard]] bool snapshotFor(const UbPathVersion& version,
                                    UbPathSnapshot& out) const;
+    [[nodiscard]] bool readReadyLoad(const UbPathVersion& version,
+                                     UbPathLoad& out) const;
 
     // Non-blocking load charge on one published version.
     //  - ready: kCharged with a move-only charge (lock-free release);

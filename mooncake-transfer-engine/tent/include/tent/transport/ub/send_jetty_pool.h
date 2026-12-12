@@ -615,6 +615,7 @@ class SendJettyPool final
     // credit and pool-idle misses share the kPoolIdle defer bucket (§18-2).
     [[nodiscard]] size_t idleCount(const PoolKey& pool_key) const;
     [[nodiscard]] size_t creatingCount(const PoolKey& pool_key) const;
+    [[nodiscard]] bool mayLease(const PoolKey& pool_key) const;
 
     // The JFC credit ledger shared by every lease of this pool. Credits are
     // released by the caller (completion or rollback path), never by the pool.
