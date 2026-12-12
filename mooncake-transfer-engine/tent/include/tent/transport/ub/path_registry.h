@@ -335,11 +335,14 @@ class UbPathRegistry final : public std::enable_shared_from_this<UbPathRegistry>
     //    never reset target load);
     //  - same generation + different content: kConflict, incumbent kept;
     //  - older generation: kStale, incumbent kept.
+    // When requested, return the selection snapshot under the publish lock.
+    // A version that was not made selectable leaves the snapshot empty.
     Status publish(const UbPathVersion& version, size_t topology_rank,
                    UbPathEligibility eligibility,
                    const UbImportedTargetKey& target_key,
                    const std::string& target_descriptor, bool target_ready,
-                   UbPathPublishDisposition& disposition);
+                   UbPathPublishDisposition& disposition,
+                   UbPathSnapshot* snapshot = nullptr);
 
     // Target rebuild pause (V5 18.3): every published or retired version
     // whose imported target matches `scope` and whose target epoch is not

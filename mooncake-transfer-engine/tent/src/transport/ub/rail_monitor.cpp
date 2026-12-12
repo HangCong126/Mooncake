@@ -152,6 +152,29 @@ RailStats RailMonitor::stats(const UbPostPath& path, uint64_t now_ns) {
     return snapshotLocked(state, now_ns);
 }
 
+std::vector<double> RailMonitor::bandwidthFor(
+    const std::vector<UbPostPath>& paths, bool register_missing) {
+    std::vector<double> result(paths.size(), -1.0);
+    const uint64_t now_ns = normalizedNow(0);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t index = 0; index < paths.size(); ++index) {
+        const auto& path = paths[index];
+        if (!path.valid()) continue;
+        RailState* state;
+        if (register_missing) {
+            state = &getOrCreateLocked(path);
+        } else {
+            auto it = rails_.find(UbRailKey::fromPath(path));
+            if (it == rails_.end()) continue;
+            state = &it->second;
+        }
+        const uint64_t observed_ns = observeTimeLocked(*state, now_ns);
+        refreshCooldownLocked(*state, observed_ns);
+        result[index] = state->stats.ewma_bandwidth_bytes_per_second;
+    }
+    return result;
+}
+
 RailStats RailMonitor::snapshotLocked(RailState& state, uint64_t now_ns) {
     now_ns = observeTimeLocked(state, now_ns);
     refreshCooldownLocked(state, now_ns);

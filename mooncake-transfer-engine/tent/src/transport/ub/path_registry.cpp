@@ -73,6 +73,12 @@ struct UbPathRecord {
     std::atomic<uint64_t> inflight_bytes{0};
     std::shared_ptr<UbTargetLoadCell> target_cell;
 
+    bool selectable() const {
+        return !retired && !paused &&
+               eligibility != UbPathEligibility::kFaulted &&
+               eligibility != UbPathEligibility::kInvalid;
+    }
+
     UbPathSnapshot selectionSnapshotLocked() const {
         UbPathSnapshot snapshot;
         snapshot.version = version;
@@ -343,7 +349,8 @@ Status UbPathRegistry::publish(
     const UbPathVersion& version, size_t topology_rank,
     UbPathEligibility eligibility, const UbImportedTargetKey& target_key,
     const std::string& target_descriptor, bool target_ready,
-    UbPathPublishDisposition& disposition) {
+    UbPathPublishDisposition& disposition, UbPathSnapshot* snapshot) {
+    if (snapshot != nullptr) *snapshot = {};
     CHECK_STATUS(validateUbPathVersion(version));
     if (eligibility != UbPathEligibility::kEligibleUnverified &&
         eligibility != UbPathEligibility::kHealthy) {
@@ -394,6 +401,9 @@ Status UbPathRegistry::publish(
                 incumbent->target_ready =
                     incumbent->target_ready || target_ready;
                 disposition = UbPathPublishDisposition::kPublished;
+                if (snapshot != nullptr && incumbent->selectable()) {
+                    *snapshot = incumbent->selectionSnapshotLocked();
+                }
                 return Status::OK();
             }
             disposition = UbPathPublishDisposition::kConflict;
@@ -420,6 +430,7 @@ Status UbPathRegistry::publish(
     record->eligibility = eligibility;
     record->target_ready = target_ready;
     record->target_cell = cellForTargetLocked(target_key);
+    if (snapshot != nullptr) *snapshot = record->selectionSnapshotLocked();
     by_key_[version.key] = std::move(record);
     disposition = UbPathPublishDisposition::kPublished;
     return Status::OK();
@@ -513,11 +524,7 @@ std::vector<UbPathSnapshot> UbPathRegistry::snapshotEligible(
     std::vector<UbPathSnapshot> snapshots;
     for (const auto& [key, record] : by_key_) {
         if (key.peer_incarnation != peer_incarnation) continue;
-        if (record->retired || record->paused) continue;
-        if (record->eligibility == UbPathEligibility::kFaulted ||
-            record->eligibility == UbPathEligibility::kInvalid) {
-            continue;
-        }
+        if (!record->selectable()) continue;
         snapshots.push_back(record->selectionSnapshotLocked());
     }
     std::sort(snapshots.begin(), snapshots.end(),
@@ -536,11 +543,7 @@ bool UbPathRegistry::snapshotFor(const UbPathVersion& version,
     const auto it = by_key_.find(version.key);
     if (it == by_key_.end()) return false;
     const auto& record = it->second;
-    if (!(record->version == version) || record->retired || record->paused ||
-        record->eligibility == UbPathEligibility::kFaulted ||
-        record->eligibility == UbPathEligibility::kInvalid) {
-        return false;
-    }
+    if (!(record->version == version) || !record->selectable()) return false;
     out = record->selectionSnapshotLocked();
     return true;
 }

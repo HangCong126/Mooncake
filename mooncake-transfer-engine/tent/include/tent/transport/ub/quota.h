@@ -128,6 +128,8 @@ class QuotaManager {
     [[nodiscard]] QuotaAvailability availability(const UbPostPath& path,
                                                  uint64_t bytes,
                                                  uint64_t wrs = 1) const;
+    [[nodiscard]] std::vector<QuotaAvailability> availabilityFor(
+        const std::vector<UbPostPath>& paths, uint64_t bytes) const;
 
     // The first release returns true. Releasing the same token again is a
     // harmless no-op and returns false; usage can never underflow.

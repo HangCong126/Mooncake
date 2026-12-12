@@ -2102,6 +2102,8 @@ TEST(UbRailMonitorTest, StatsIfPresentDoesNotCreateOrSeedRails) {
     const auto before = monitor.statsIfPresent(unknown, 100);
     EXPECT_FALSE(before.paused);
     EXPECT_LT(before.ewma_bandwidth_bytes_per_second, 0.0);
+    EXPECT_EQ(monitor.bandwidthFor({unknown}, /*register_missing=*/false),
+              (std::vector<double>{-1.0}));
     EXPECT_EQ(monitor.pathCount(), 0U);
 
     // A real record still creates the rail and a non-creating lookup then
@@ -2114,50 +2116,61 @@ TEST(UbRailMonitorTest, StatsIfPresentDoesNotCreateOrSeedRails) {
     EXPECT_EQ(monitor.pathCount(), 1U);
 }
 
-TEST(UbRailSelectionTest, AttemptOrderTakesOneRailPerLocalDevice) {
-    // Pre-score order puts both rails of device 0 above device 1's, which is
-    // what a cold peer with no quota pressure looks like.
-    const std::vector<Topology::NicID> ids{0, 0, 1, 1};
-    const auto order = ubResolutionAttemptOrder(ids);
-    ASSERT_EQ(order.size(), 4U);
-    // Device 0's best rail first, then device 1's, before device 0's second
-    // rail: the first two attempts must not share a device.
-    EXPECT_EQ(order[0], 0U);
-    EXPECT_EQ(order[1], 2U);
-    EXPECT_EQ(order[2], 1U);
-    EXPECT_EQ(order[3], 3U);
+TEST(UbRailSelectionTest, VisitsBestRailPerDeviceBeforeSortedFallbacks) {
+    struct Rail {
+        size_t local_slot;
+        int score;
+    };
+    const std::vector<Rail> rails{{0, 4}, {0, 1}, {1, 2},
+                                  {2, 4}, {1, 4}, {0, 3}};
+    std::vector<size_t> order;
+    visitUbResolutionCandidates(
+        rails, 4,
+        [](const Rail& lhs, const Rail& rhs) { return lhs.score < rhs.score; },
+        [&](size_t index) {
+            order.push_back(index);
+            return true;
+        });
+    EXPECT_EQ(order, (std::vector<size_t>{1, 2, 3, 5, 0, 4}));
 }
 
-TEST(UbRailSelectionTest, AttemptOrderCoversEveryLocalDevice) {
-    const std::vector<Topology::NicID> ids{0, 0, 1, 1, 2, 2, 3, 3};
-    const auto order = ubResolutionAttemptOrder(ids);
-    ASSERT_EQ(order.size(), 8U);
-    EXPECT_EQ(order[0], 0U);
-    EXPECT_EQ(order[1], 2U);
-    EXPECT_EQ(order[2], 4U);
-    EXPECT_EQ(order[3], 6U);
-    // The resolve limit for four local devices is four, so every device is
-    // represented before any device gets a second candidate.
-    for (size_t index = 0; index < 4; ++index) {
-        EXPECT_EQ(ids[order[index]], static_cast<Topology::NicID>(index));
-    }
+TEST(UbRailSelectionTest, StopsWhenFirstPassFillsResolutionBudget) {
+    struct Rail {
+        size_t local_slot;
+        int score;
+    };
+    const std::vector<Rail> rails{{0, 3}, {0, 1}, {1, 2}, {1, 4}};
+    std::vector<size_t> order;
+    bool compared_fallbacks = false;
+    visitUbResolutionCandidates(
+        rails, 2,
+        [&](const Rail& lhs, const Rail& rhs) {
+            if (lhs.score >= 3 && rhs.score >= 3) compared_fallbacks = true;
+            return lhs.score < rhs.score;
+        },
+        [&](size_t index) {
+            order.push_back(index);
+            return order.size() < 2;
+        });
+    EXPECT_EQ(order, (std::vector<size_t>{1, 2}));
+    EXPECT_FALSE(compared_fallbacks);
 }
 
-TEST(UbRailSelectionTest, SingleDeviceKeepsPreScoreOrder) {
-    const std::vector<Topology::NicID> ids{7, 7, 7};
-    // With one device there is nothing to spread across, so the attempt order
-    // is the pre-score order and the caller's floor of two candidates takes two
-    // rails on that device.
-    EXPECT_EQ(ubResolutionAttemptOrder(ids), (std::vector<size_t>{0, 1, 2}));
-}
-
-TEST(UbRailSelectionTest, AttemptOrderVisitsEveryRailExactlyOnce) {
-    const std::vector<Topology::NicID> ids{3, 1, 3, 2, 1};
-    const auto order = ubResolutionAttemptOrder(ids);
-    ASSERT_EQ(order.size(), ids.size());
-    for (size_t index = 0; index < ids.size(); ++index) {
-        EXPECT_EQ(std::count(order.begin(), order.end(), index), 1);
-    }
+TEST(UbRailSelectionTest, SingleDeviceFallsBackToNextBestRail) {
+    struct Rail {
+        size_t local_slot;
+        int score;
+    };
+    const std::vector<Rail> rails{{0, 2}, {0, 3}, {0, 1}};
+    std::vector<size_t> order;
+    visitUbResolutionCandidates(
+        rails, 1,
+        [](const Rail& lhs, const Rail& rhs) { return lhs.score < rhs.score; },
+        [&](size_t index) {
+            order.push_back(index);
+            return order.size() < 2;
+        });
+    EXPECT_EQ(order, (std::vector<size_t>{2, 0}));
 }
 
 // ---------------------------------------------------------------------------

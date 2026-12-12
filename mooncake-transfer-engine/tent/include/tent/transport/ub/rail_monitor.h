@@ -129,6 +129,9 @@ class RailMonitor {
     // Creates the rail on demand, so the returned stats always reflect a real
     // entry.
     [[nodiscard]] RailStats stats(const UbPostPath& path, uint64_t now_ns = 0);
+    // Results have the same order as paths; a missing sample is reported as -1.
+    [[nodiscard]] std::vector<double> bandwidthFor(
+        const std::vector<UbPostPath>& paths, bool register_missing);
     [[nodiscard]] std::vector<RailStats> allStats(uint64_t now_ns = 0);
 
     // Adds the best usable remote path sample for each local device. Returns
