@@ -116,7 +116,7 @@ void AsyncColdResolveScheduler::run(const EndpointResolveRequest& request,
         "async cold resolve has no resolver" LOC_MARK);
     if (resolve_) status = resolve_(request, endpoint);
 
-    std::function<void()> hint;
+    std::function<void(SegmentID)> hint;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = entries_.find(key);
@@ -135,10 +135,13 @@ void AsyncColdResolveScheduler::run(const EndpointResolveRequest& request,
         }
         hint = ready_hint_;
     }
-    if (status.ok() && endpoint && endpoint->ready() && hint) hint();
+    if (status.ok() && endpoint && endpoint->ready() && hint) {
+        hint(request.remote_segment_id);
+    }
 }
 
-void AsyncColdResolveScheduler::setReadyHint(std::function<void()> hint) {
+void AsyncColdResolveScheduler::setReadyHint(
+    std::function<void(SegmentID)> hint) {
     std::lock_guard<std::mutex> lock(mutex_);
     ready_hint_ = std::move(hint);
 }

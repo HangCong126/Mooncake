@@ -1518,7 +1518,8 @@ struct Device::Impl {
         if (cold_resolver && workers) {
             // shutdown joins the resolve executor before stopping workers.
             ub::UbWorkers* raw = workers.get();
-            cold_resolver->setReadyHint([raw] { raw->noteColdPathReady(); });
+            cold_resolver->setReadyHint(
+                [raw](SegmentID peer) { raw->noteColdPathReady(peer); });
         }
         if (probe_coordinator || connected_probe_source) {
             workers->setProbeRefreshHint([this](const ub::ProbePathKey& key) {

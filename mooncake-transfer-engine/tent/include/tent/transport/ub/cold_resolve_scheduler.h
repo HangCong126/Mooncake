@@ -76,7 +76,7 @@ class AsyncColdResolveScheduler final
 
     // Invoked on the control executor after a successful resolve. Set once at
     // install time; may be null (tests).
-    void setReadyHint(std::function<void()> hint);
+    void setReadyHint(std::function<void(SegmentID)> hint);
 
     [[nodiscard]] ColdResolveStats stats() const;
 
@@ -105,7 +105,7 @@ class AsyncColdResolveScheduler final
 
     mutable std::mutex mutex_;
     std::unordered_map<std::string, Entry> entries_;
-    std::function<void()> ready_hint_;
+    std::function<void(SegmentID)> ready_hint_;
     ColdResolveStats stats_;
 };
 

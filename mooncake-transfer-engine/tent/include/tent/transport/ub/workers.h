@@ -287,7 +287,7 @@ class UbWorkers final : public gate::Sink {
     // C03: a cold endpoint handshake completed on the control executor. Wakes
     // every slice parked on the path-availability bucket so the resolve is not
     // paid again on a timed retry. Safe to call after stop().
-    void noteColdPathReady();
+    void noteColdPathReady(SegmentID peer);
     [[nodiscard]] ub_reliability::DeviceStats reliableDeviceStats() const {
         return {ready_path_selections_.load(std::memory_order_relaxed),
                 ready_path_builds_.load(std::memory_order_relaxed)};
@@ -456,7 +456,8 @@ class UbWorkers final : public gate::Sink {
     [[nodiscard]] std::shared_ptr<const RouteMetadata> cachedRouteMetadata(
         const SegmentDescRef& pin, const BufferDesc& buffer) const;
     void storeRouteMetadata(const SegmentDescRef& pin, const BufferDesc& buffer,
-                            std::shared_ptr<const RouteMetadata> metadata);
+                            SegmentID peer,
+                            const std::shared_ptr<RouteMetadata>& metadata);
     Status chooseAndResolveEndpoint(const PendingSlice& pending, Route& route,
                                     std::shared_ptr<UbEndpoint>& endpoint,
                                     UbPostPath& path,
@@ -614,6 +615,8 @@ class UbWorkers final : public gate::Sink {
     std::unordered_map<RouteMetadataKey, RouteMetadataEntry,
                        RouteMetadataKeyHash>
         route_metadata_cache_;
+    std::unordered_map<SegmentID, std::weak_ptr<std::atomic<uint64_t>>>
+        peer_ready_epochs_;
     size_t route_metadata_inserts_{0};
     // F6a/F6a2 control-executor bookkeeping. `control_jobs_pending_` counts
     // both fence and device-retire jobs so stop() can wait for every queued job

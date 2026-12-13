@@ -15,10 +15,9 @@
 //     it was parked with, so a bump between "evaluate" and "park" cannot be
 //     lost (the park re-checks the snapshot and bounces the item immediately).
 //
-// All methods assume the caller holds the scheduler's queue lock. The registry
-// owns no lock of its own: parked slices and the business queue must be mutated
-// under the same critical section, otherwise a slice could be parked after the
-// bucket it waits on was bumped and never woken again.
+// Mutation and queue inspection require the scheduler's queue lock. Only
+// epoch() can be used without that lock. park() checks the epoch again under
+// the same lock that protects a release's bump and the business queue.
 //
 // The payload is a template parameter so this header stays unit-testable
 // without linking workers.cpp (the admission test drives it with a plain id).
@@ -28,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -104,7 +104,7 @@ class DeferRegistry {
     };
 
     [[nodiscard]] uint64_t epoch(DeferReason reason) const {
-        return buckets_[indexOf(reason)].epoch;
+        return buckets_[indexOf(reason)].epoch.load(std::memory_order_acquire);
     }
 
     // Registers one deferred item. Returns false when the bucket already
@@ -113,7 +113,9 @@ class DeferRegistry {
     // instead of parking it, otherwise the wake-up is lost.
     bool park(Item item) {
         auto& bucket = buckets_[indexOf(item.reason)];
-        if (item.wait_epoch != bucket.epoch) return false;
+        if (item.wait_epoch != bucket.epoch.load(std::memory_order_relaxed)) {
+            return false;
+        }
         ++bucket.count;
         ++parked_total_;
         bucket.items.push_back(std::move(item));
@@ -124,7 +126,8 @@ class DeferRegistry {
     // snapshot can never match a later park().
     void bump(DeferReason reason) {
         auto& bucket = buckets_[indexOf(reason)];
-        ++bucket.epoch;
+        bucket.epoch.store(bucket.epoch.load(std::memory_order_relaxed) + 1,
+                           std::memory_order_release);
         bucket.dirty = true;
     }
 
@@ -237,7 +240,7 @@ class DeferRegistry {
    private:
     struct Bucket {
         std::deque<Item> items;
-        uint64_t epoch{0};
+        std::atomic<uint64_t> epoch{0};
         size_t count{0};
         bool dirty{false};
     };
@@ -246,7 +249,9 @@ class DeferRegistry {
     // when its own timed deadline passed (no release site can bump those).
     static bool actionable(const Bucket& bucket, const Item& item,
                            uint64_t now_ns) {
-        if (item.wait_epoch < bucket.epoch) return true;
+        if (item.wait_epoch < bucket.epoch.load(std::memory_order_relaxed)) {
+            return true;
+        }
         return item.expire_ns != 0 && item.expire_ns <= now_ns;
     }
 

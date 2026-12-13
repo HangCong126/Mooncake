@@ -107,6 +107,7 @@ struct UbWorkers::ReadyPath {
     std::weak_ptr<UbEndpoint> endpoint;
     UbPostPath path;
     UbPathVersion version;
+    ProbePathKey probe_key;
     size_t topology_rank;
     size_t rail_index;
     size_t rail_count;
@@ -127,6 +128,8 @@ struct UbWorkers::RouteMetadata {
     std::unordered_map<Topology::NicID, std::string> remote_eids;
     std::vector<Topology::NicID> remote_devices;
     std::unique_ptr<ub_reliability::ReadyPaths<ReadyPath>> ready_paths;
+    // All buffer and locality graphs for one peer share its endpoint epoch.
+    std::shared_ptr<const std::atomic<uint64_t>> peer_ready_epoch;
 };
 
 struct UbWorkers::Route {
@@ -1777,8 +1780,9 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                         probe_topology_->probePeerId(segment->name)
                             .value_or(LOCAL_SEGMENT_ID);
                 }
+                storeRouteMetadata(route.pin, *buffer, pending.target_id,
+                                   parsed);
                 metadata = std::move(parsed);
-                storeRouteMetadata(route.pin, *buffer, metadata);
             } else if (traced) {
                 decode_metadata_ns = steadyNowNs();
             }
@@ -1831,14 +1835,23 @@ std::shared_ptr<const UbWorkers::RouteMetadata> UbWorkers::cachedRouteMetadata(
 
 void UbWorkers::storeRouteMetadata(
     const SegmentDescRef& pin, const BufferDesc& buffer,
-    std::shared_ptr<const RouteMetadata> metadata) {
+    SegmentID peer, const std::shared_ptr<RouteMetadata>& metadata) {
     std::unique_lock<std::shared_mutex> lock(route_metadata_mutex_);
+    if (metadata->ready_paths) {
+        auto& weak_epoch = peer_ready_epochs_[peer];
+        auto epoch = weak_epoch.lock();
+        if (!epoch) {
+            epoch = std::make_shared<std::atomic<uint64_t>>(0);
+            weak_epoch = epoch;
+        }
+        metadata->peer_ready_epoch = std::move(epoch);
+    }
     // Overwrite unconditionally: concurrent posters parsed the same
     // immutable string, and this also refreshes an entry raced in after its
     // snapshot died.
     auto& entry = route_metadata_cache_[{pin.get(), &buffer}];
     entry.snapshot = pin;
-    entry.metadata = std::move(metadata);
+    entry.metadata = metadata;
     // Amortized prune of entries whose snapshot has expired. Entries are
     // bounded (one per live buffer per snapshot), so a full sweep every
     // kRouteMetadataPruneInterval inserts stays cheap.
@@ -1852,6 +1865,8 @@ void UbWorkers::storeRouteMetadata(
                 ++it;
             }
         }
+        std::erase_if(peer_ready_epochs_,
+                      [](const auto& entry) { return entry.second.expired(); });
     }
 }
 
@@ -2518,6 +2533,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
             for (const auto& candidate : candidates) {
                 prepared->edges.push_back(ReadyPath{
                     candidate.endpoint, candidate.path, candidate.version,
+                    probeKeyFor(route, candidate.path),
                     candidate.score.topology_rank,
                     (candidate.score.retry_order + start) % combinations,
                     combinations});
@@ -2698,7 +2714,10 @@ Status UbWorkers::chooseAndResolveEndpoint(
 }
 
 UbWorkers::DeferEpochs UbWorkers::readDeferEpochs() const {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
+    // Each reason is validated independently by park(). Pooled workers can
+    // sample the four epochs without contending with submit, pop or release.
+    std::unique_lock<std::mutex> lock(queue_mutex_, std::defer_lock);
+    if (!path_registry_) lock.lock();
     return DeferEpochs{defer_.epoch(DeferReason::kTaskPermit),
                        defer_.epoch(DeferReason::kQuota),
                        defer_.epoch(DeferReason::kPoolIdle),
@@ -2715,6 +2734,8 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
     const auto& table = route.metadata->ready_paths;
     const uint64_t endpoint_epoch =
         ready_path_epoch_.load(std::memory_order_acquire);
+    const uint64_t peer_endpoint_epoch =
+        route.metadata->peer_ready_epoch->load(std::memory_order_acquire);
     const uint64_t health_epoch =
         probe_manager_ ? probe_manager_->routingEpoch() : 0;
     const uint64_t now = steadyNowNs();
@@ -2724,7 +2745,8 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                                  : 0;
     const auto graph = table->find(route.local_location, pending.device_mask,
                                    pending.target_id, endpoint_epoch,
-                                   health_epoch, now, publication_revision);
+                                   health_epoch, now, publication_revision,
+                                   peer_endpoint_epoch);
     if (graph && !route.adjacency().peer_eid_unmatched) {
         struct Choice {
             const ReadyPath* edge;
@@ -2744,7 +2766,7 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                 stale = true;
                 return std::nullopt;
             }
-            const auto key = probeKeyFor(route, edge.path);
+            const auto& key = edge.probe_key;
             if (route.adjacency().enforced &&
                 (param_error_edges_.invalid(key) ||
                  route.adjacency().check(edge.path.local_topology_id,
@@ -2766,7 +2788,8 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                 path_busy |= current == UbPathReadResult::kBlocked;
                 return std::nullopt;
             }
-            if (!poolCandidateUsable(candidate)) {
+            const auto pool = candidate->context()->pooledSendPool();
+            if (pool && !pool->mayLease(edge.version.key.pool)) {
                 pool_busy = true;
                 return std::nullopt;
             }
@@ -2882,6 +2905,7 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
         prepared.device_mask = pending.device_mask;
         prepared.peer = pending.target_id;
         prepared.endpoint_epoch = endpoint_epoch;
+        prepared.peer_endpoint_epoch = peer_endpoint_epoch;
         prepared.health_epoch = health_epoch;
         prepared.publication_revision = publication_revision;
         table->publish(std::make_shared<ReliableRoute>(std::move(prepared)));
@@ -3416,7 +3440,9 @@ void UbWorkers::processPendingPooled(
     // ⑥ Lease (+ JFC credit). tryLease is non-blocking and already performs the
     // LIFO scan, the credit reservation and the budget gate, so this side never
     // keeps a second credit ledger.
-    const PoolKey pool_key = poolKeyFor(endpoint);
+    const PoolKey pool_key = path_version.key.pool.valid()
+                                 ? path_version.key.pool
+                                 : poolKeyFor(endpoint);
     const AttemptKey attempt_key{reinterpret_cast<uint64_t>(pending.task.get()),
                                  attempt.slice_id, attempt.attempt};
     LeaseWithCredit leased;
@@ -3703,12 +3729,20 @@ void UbWorkers::notePoolAvailable() {
     queue_cv_.notify_all();
 }
 
-void UbWorkers::noteColdPathReady() {
+void UbWorkers::noteColdPathReady(SegmentID peer) {
     // Runs on the cold-resolve control executor thread. A new ready endpoint is
     // added path capacity, so it can unblock every admission bucket - not just
     // the path bucket: a slice parked on quota (because the only *cached* rail
     // was saturated) must re-select and see the freshly resolved rail.
-    ready_path_epoch_.fetch_add(1, std::memory_order_release);
+    {
+        std::shared_lock<std::shared_mutex> lock(route_metadata_mutex_);
+        const auto it = peer_ready_epochs_.find(peer);
+        if (it != peer_ready_epochs_.end()) {
+            if (const auto epoch = it->second.lock()) {
+                epoch->fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         bumpLocked(DeferReason::kPathUnavailable);

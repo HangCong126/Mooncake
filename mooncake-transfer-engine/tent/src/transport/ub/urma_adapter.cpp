@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -606,8 +607,21 @@ class RealJfc final : public Jfc {
         flush_done_jetty_ids_.erase(jetty_id);
     }
 
+    Status retainSegment(uint32_t jetty_id, const WorkRequest& request) {
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        const auto [_, inserted] = inflight_segments_.try_emplace(
+            request.token,
+            InflightSegments{request.local_segment, request.remote_segment,
+                             jetty_id});
+        if (!inserted) {
+            return Status::InvalidArgument(
+                "work request token is already in flight on this JFC");
+        }
+        return Status::OK();
+    }
+
     Status retainSegments(uint32_t jetty_id,
-                          const std::vector<WorkRequest>& requests) {
+                          std::span<const WorkRequest> requests) {
         std::lock_guard<std::mutex> lock(inflight_mutex_);
         std::unordered_set<uint64_t> new_tokens;
         new_tokens.reserve(requests.size());
@@ -2341,9 +2355,17 @@ class RealUrmaAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
-    PostOutcome postDetailed(
-        const JettyPtr& jetty,
-        const std::vector<WorkRequest>& requests) override {
+   private:
+    struct NativeWorkRequest {
+        bondp_jfs_wr_t extended{};
+        urma_jfs_wr_t& base() { return extended.base; }
+        urma_sge_t local_sge{};
+        urma_sge_t remote_sge{};
+    };
+
+    PostOutcome postNative(const JettyPtr& jetty,
+                           std::span<const WorkRequest> requests,
+                           NativeWorkRequest* single) {
         PostOutcome outcome;
         outcome.request_count = requests.size();
         // F5: a failure before the native call (validation, retention) proves
@@ -2370,13 +2392,9 @@ class RealUrmaAdapter final : public UrmaAdapter {
             return outcome;
         }
 
-        struct NativeWorkRequest {
-            bondp_jfs_wr_t extended{};
-            urma_jfs_wr_t& base() { return extended.base; }
-            urma_sge_t local_sge{};
-            urma_sge_t remote_sge{};
-        };
-        std::vector<NativeWorkRequest> native_requests(requests.size());
+        std::vector<NativeWorkRequest> batch;
+        if (!single) batch.resize(requests.size());
+        auto native_requests = single ? std::span(single, 1) : std::span(batch);
 
         std::lock_guard<std::mutex> jetty_lock(real_jetty->mutex());
         const bool rm_mode = real_jetty->rmMode();
@@ -2489,8 +2507,10 @@ class RealUrmaAdapter final : public UrmaAdapter {
         // boundary. This prevents buffer removal from unregistering memory
         // while a WR is still in flight. poll() releases the references by
         // completion token.
-        const Status retained =
-            real_jetty->jfc()->retainSegments(real_jetty->id(), requests);
+        const auto& jfc = real_jetty->jfc();
+        const Status retained = single
+            ? jfc->retainSegment(real_jetty->id(), requests.front())
+            : jfc->retainSegments(real_jetty->id(), requests);
         if (!retained.ok()) return fail(retained);
 
         urma_jfs_wr_t* bad_wr = nullptr;
@@ -2518,11 +2538,30 @@ class RealUrmaAdapter final : public UrmaAdapter {
         }
         outcome.evidence = position_reported ? PostEvidence::kProviderReported
                                              : PostEvidence::kNoFailingWr;
-        if (!position_reported) outcome.posted_count = 0;
+        if (!position_reported && single) {
+            // The provider did not prove rejection. Keep the segment pins
+            // until the completion or flush fence resolves this WR.
+            return outcome;
+        }
         for (size_t i = outcome.posted_count; i < requests.size(); ++i) {
-            real_jetty->jfc()->releaseSegment(requests[i].token);
+            jfc->releaseSegment(requests[i].token);
         }
         return outcome;
+    }
+
+   public:
+    PostOutcome postDetailed(
+        const JettyPtr& jetty,
+        const std::vector<WorkRequest>& requests) override {
+        return postNative(jetty, requests, nullptr);
+    }
+
+    PostResult postOne(const JettyPtr& jetty,
+                       const WorkRequest& request) override {
+        NativeWorkRequest wr;
+        const auto outcome = postNative(jetty, std::span(&request, 1), &wr);
+        return PostResult{outcome.status, classifyPostAcceptance(outcome),
+                          outcome.posted_count};
     }
 
     Status post(const JettyPtr& jetty, const std::vector<WorkRequest>& requests,
