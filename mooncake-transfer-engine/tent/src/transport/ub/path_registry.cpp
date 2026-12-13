@@ -351,8 +351,7 @@ Status UbPathRegistry::publish(
     const UbPathVersion& version, size_t topology_rank,
     UbPathEligibility eligibility, const UbImportedTargetKey& target_key,
     const std::string& target_descriptor, bool target_ready,
-    UbPathPublishDisposition& disposition, UbPathSnapshot* snapshot) {
-    if (snapshot != nullptr) *snapshot = {};
+    UbPathPublishDisposition& disposition) {
     CHECK_STATUS(validateUbPathVersion(version));
     if (eligibility != UbPathEligibility::kEligibleUnverified &&
         eligibility != UbPathEligibility::kHealthy) {
@@ -403,9 +402,6 @@ Status UbPathRegistry::publish(
                 incumbent->target_ready =
                     incumbent->target_ready || target_ready;
                 disposition = UbPathPublishDisposition::kPublished;
-                if (snapshot != nullptr && incumbent->selectable()) {
-                    *snapshot = incumbent->selectionSnapshotLocked();
-                }
                 return Status::OK();
             }
             disposition = UbPathPublishDisposition::kConflict;
@@ -432,7 +428,6 @@ Status UbPathRegistry::publish(
     record->eligibility = eligibility;
     record->target_ready = target_ready;
     record->target_cell = cellForTargetLocked(target_key);
-    if (snapshot != nullptr) *snapshot = record->selectionSnapshotLocked();
     by_key_[version.key] = std::move(record);
     disposition = UbPathPublishDisposition::kPublished;
     return Status::OK();

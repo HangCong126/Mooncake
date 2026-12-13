@@ -350,8 +350,7 @@ class UbPathRegistry final : public std::enable_shared_from_this<UbPathRegistry>
                    UbPathEligibility eligibility,
                    const UbImportedTargetKey& target_key,
                    const std::string& target_descriptor, bool target_ready,
-                   UbPathPublishDisposition& disposition,
-                   UbPathSnapshot* snapshot = nullptr);
+                   UbPathPublishDisposition& disposition);
 
     // Target rebuild pause (V5 18.3): every published or retired version
     // whose imported target matches `scope` and whose target epoch is not

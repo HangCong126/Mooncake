@@ -1684,6 +1684,14 @@ void TransferEngineOperationState::check_task_status() {
             case TransferStatusEnum::COMPLETED:
                 // This transfer is done successfully
                 break;
+            case TransferStatusEnum::TIMEOUT:
+                // TENT reports TIMEOUT after settling the task. The classic
+                // status query can also report a soft timeout on live work.
+                if (!tent_engine_) {
+                    all_terminated = false;
+                    break;
+                }
+                [[fallthrough]];
             case TransferStatusEnum::FAILED:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:

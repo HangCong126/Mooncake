@@ -3910,7 +3910,8 @@ TEST(UbRmPoolTest, PooledTaskPermitMissDefersWithoutRetryCharge) {
 // flush-done fence and drain the remaining WRs before the member is reset and
 // deleted. The member never re-enters circulation: the retry leases a freshly
 // created member.
-TEST(UbRmPoolTest, PooledMemberRetiresAfterCqeError) {
+static void runPooledErrorRetirement(CompletionCategory error) {
+    const bool timeout = error == CompletionCategory::TIMEOUT;
     auto device = rmCapableDevice();
     auto adapter = std::make_shared<FakeUrmaAdapter>(device);
     auto topology = fakeTopology(false);
@@ -3940,7 +3941,7 @@ TEST(UbRmPoolTest, PooledMemberRetiresAfterCqeError) {
     config->set("transports/ub/jfc_per_context", 1);
     config->set("transports/ub/jetty_per_endpoint", 1);
     config->set("transports/ub/max_endpoints", 16);
-    config->set("transports/ub/slice_size", 16);
+    config->set("transports/ub/slice_size", timeout ? 64 : 16);
     config->set("transports/ub/max_slices_per_task", 4);
     config->set("transports/ub/max_retries", 1);
     config->set("transports/ub/slice_timeout_ms", 1000);
@@ -3988,9 +3989,7 @@ TEST(UbRmPoolTest, PooledMemberRetiresAfterCqeError) {
     request.target_id = LOCAL_SEGMENT_ID;
     request.target_offset = reinterpret_cast<uint64_t>(target.data());
     request.length = source.size();
-    // The first attempt completes with a real error CQE; the retry (one
-    // allowed) must run on a replacement member and succeed.
-    adapter->failNextCompletion(CompletionCategory::REMOTE_PATH_ERROR);
+    adapter->failNextCompletion(error);
     ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
 
     TransferStatus transfer{PENDING, 0};
@@ -4001,8 +4000,12 @@ TEST(UbRmPoolTest, PooledMemberRetiresAfterCqeError) {
         ASSERT_TRUE(transport.getTransferStatus(batch, 0, transfer).ok());
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    EXPECT_EQ(transfer.s, COMPLETED);
-    EXPECT_EQ(source, target);
+    EXPECT_EQ(transfer.s, timeout ? TIMEOUT : COMPLETED);
+    if (timeout) {
+        EXPECT_EQ(adapter->rmPostCalls(), 1U);
+    } else {
+        EXPECT_EQ(source, target);
+    }
 
     // Asynchronous drain chain (design §4.4/§5.2): the error completion closes
     // the post gate and hands the member to the control executor, which runs
@@ -4027,13 +4030,22 @@ TEST(UbRmPoolTest, PooledMemberRetiresAfterCqeError) {
     }
     EXPECT_GE(adapter->deleteJettyCalls(), 1U)
         << "the errored member must be reset and deleted, never reused";
-    EXPECT_GE(adapter->createJettyCalls(), 3U)
-        << "the retry must lease a freshly created member after the errored "
-           "one was retired";
+    if (!timeout) {
+        EXPECT_GE(adapter->createJettyCalls(), 3U)
+            << "the retry must lease a freshly created member";
+    }
 
     ASSERT_TRUE(transport.freeSubBatch(batch).ok());
     EXPECT_TRUE(transport.uninstall().ok());
     EXPECT_EQ(adapter->deleteJettyCalls(), adapter->createJettyCalls());
+}
+
+TEST(UbRmPoolTest, PooledMemberRetiresAfterCqeError) {
+    runPooledErrorRetirement(CompletionCategory::REMOTE_PATH_ERROR);
+}
+
+TEST(UbRmPoolTest, PooledWriteTimeoutCqeReachesTerminalStatus) {
+    runPooledErrorRetirement(CompletionCategory::TIMEOUT);
 }
 
 // T-11 / G-04: a success CQE whose byte count contradicts the submitted WR
@@ -4761,6 +4773,8 @@ TEST(UbRmPoolTest, PerContextProfilesKeepHeterogeneousPriorityAndMask) {
     }
     EXPECT_EQ(transfer.s, COMPLETED);
     EXPECT_EQ(source, target);
+    EXPECT_EQ(transport.reliableDeviceStats().graph_builds, 0U)
+        << "a multi-rail task must use live candidate resolution under load";
 
     // Background refill tops each known PoolKey up to desired_serving.
     const auto refill_deadline =

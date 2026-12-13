@@ -66,49 +66,38 @@ using LocalDeviceFailureHandler =
 using UbPathSelectionScore = ub_reliability::PathScore;
 inline constexpr auto betterUbPathScore = ub_reliability::betterPathScore;
 
-// Visit the best rail of every local device first. Only sort the other rails
-// if the visitor still needs candidates after those attempts.
-template <typename Rail, typename Better, typename Visit>
-void visitUbResolutionCandidates(const std::vector<Rail>& rails,
-                                 size_t local_count, Better better,
-                                 Visit visit) {
-    const size_t count = rails.size();
-    if (count <= 1) {
-        if (count == 1) visit(0);
-        return;
-    }
-    std::vector<size_t> best_by_local(local_count, count);
-    for (size_t index = 0; index < count; ++index) {
-        auto& best = best_by_local[rails[index].local_slot];
-        if (best == count || better(rails[index], rails[best])) best = index;
-    }
-
-    const auto better_index = [&](size_t lhs, size_t rhs) {
-        if (better(rails[lhs], rails[rhs])) return true;
-        if (better(rails[rhs], rails[lhs])) return false;
-        return lhs < rhs;
-    };
+// Orders pre-scored rails for lazy endpoint resolution. `local_topology_ids`
+// holds each rail's local device in pre-score order, and the returned values
+// are indices into it.
+//
+// Pass one takes the highest-scoring rail of every local device, so the
+// candidates that actually get resolved span devices instead of piling onto
+// whichever device ranks best. Pass two appends the remaining rails, so a
+// caller that still needs candidates - a single-device topology, or a rail that
+// failed to resolve - can fill its floor without attempting a rail twice.
+[[nodiscard]] inline std::vector<size_t> ubResolutionAttemptOrder(
+    const std::vector<Topology::NicID>& local_topology_ids) {
+    const size_t count = local_topology_ids.size();
+    std::vector<bool> taken(count, false);
     std::vector<size_t> order;
     order.reserve(count);
-    for (size_t best : best_by_local) {
-        if (best != count) order.push_back(best);
-    }
-    std::sort(order.begin(), order.end(), better_index);
-    for (size_t index : order) {
-        if (!visit(index)) return;
-    }
-    if (order.size() == count) return;
-
-    order.clear();
     for (size_t index = 0; index < count; ++index) {
-        if (best_by_local[rails[index].local_slot] != index) {
-            order.push_back(index);
+        const auto id = local_topology_ids[index];
+        bool known_device = false;
+        for (size_t earlier : order) {
+            if (local_topology_ids[earlier] == id) {
+                known_device = true;
+                break;
+            }
         }
+        if (known_device) continue;
+        order.push_back(index);
+        taken[index] = true;
     }
-    std::sort(order.begin(), order.end(), better_index);
-    for (size_t index : order) {
-        if (!visit(index)) return;
+    for (size_t index = 0; index < count; ++index) {
+        if (!taken[index]) order.push_back(index);
     }
+    return order;
 }
 
 // W3 business-path counters (design §13). The values are cumulative except
@@ -586,7 +575,6 @@ class UbWorkers final : public gate::Sink {
     std::shared_ptr<UrmaAdapter> adapter_;
     std::vector<UbContextPtr> contexts_;
     std::unordered_map<Topology::NicID, UbContextPtr> context_by_topology_id_;
-    std::unordered_map<Topology::NicID, EidScope> local_eid_scopes_;
     std::shared_ptr<Topology> local_topology_;
     SegmentLookup* segment_manager_;
     std::function<std::string(void*)> locate_memory_;

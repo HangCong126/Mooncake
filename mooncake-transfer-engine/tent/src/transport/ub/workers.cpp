@@ -105,20 +105,14 @@ struct UbWorkers::ReadyPath {
     std::weak_ptr<UbEndpoint> endpoint;
     UbPostPath path;
     UbPathVersion version;
-    UbPathSelectionScore score;
 };
 
 struct UbWorkers::ReliableRoute
     : ub_reliability::ReadyPaths<ReadyPath>::Graph {};
 
 struct UbWorkers::RouteMetadata {
-    struct RemoteEid {
-        std::string eid;
-        EidScope scope;
-    };
-
     UbBufferMetadata buffer;
-    std::unordered_map<Topology::NicID, RemoteEid> remote_eids;
+    std::unordered_map<Topology::NicID, std::string> remote_eids;
     std::vector<Topology::NicID> remote_devices;
     std::unique_ptr<ub_reliability::ReadyPaths<ReadyPath>> ready_paths;
 };
@@ -237,8 +231,6 @@ UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
     for (const auto& context : contexts_) {
         if (!context) continue;
         context_by_topology_id_[context->topologyId()] = context;
-        local_eid_scopes_.insert_or_assign(
-            context->topologyId(), eidScopeForEid(context->deviceInfo().eid));
         auto drain = context->drainController();
         for (const auto& jfc : context->jfcs()) {
             if (jfc) {
@@ -1744,10 +1736,8 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                 if (!status.ok()) return status;
                 parsed->remote_eids.reserve(parsed->buffer.segments.size());
                 for (const auto& remote : parsed->buffer.segments) {
-                    parsed->remote_eids.try_emplace(
-                        remote.topology_id,
-                        RouteMetadata::RemoteEid{remote.eid,
-                                                 eidScopeForEid(remote.eid)});
+                    parsed->remote_eids.try_emplace(remote.topology_id,
+                                                    remote.eid);
                 }
                 parsed->remote_devices =
                     orderedRemoteDevices(*segment, *buffer, parsed->buffer);
@@ -1946,30 +1936,32 @@ Status UbWorkers::chooseAndResolveEndpoint(
         // registry (pooled RM). The version is what tryCharge() and the
         // finalize release key on.
         UbPathVersion version{};
-        bool leaseable = true;
+        bool has_version{false};
     };
 
     // One local x remote combination, scored from rail-level state before any
     // endpoint is resolved. Endpoint-level load is deliberately absent: it is
     // only available after resolution and is applied to the finalists below.
     struct RailCandidate {
-        size_t local_slot;
-        UbPathSelectionScore score;
+        Topology::NicID local_id;
+        int remote_id;
+        size_t topology_rank;
+        size_t retry_order;
+        UbPostPath probe_path;
+        RailStats rail_stats;
+        QuotaAvailability capacity;
     };
 
     // The local buffer's location is resolved once per slice (yuanhao-1113);
     // a single-location buffer therefore costs no NUMA probe here.
     auto local_devices = orderedLocalDevices(pending, route.local_location);
-    const auto& advertised_devices = route.metadata->remote_devices;
-    const auto& remote_devices = route.adjacency.enforced
-                                     ? route.adjacency.remote_nics
-                                     : advertised_devices;
+    auto remote_devices = route.metadata->remote_devices;
     // INV-1/INV-2: in declared mode the candidate set is exactly the resolved
     // bindings x declared adjacency, not the full local x remote discovery
     // product. Unpublished/withdrawn/gated remote ports stay in the view so
     // the gate can classify them as transient.
     if (route.adjacency.enforced) {
-        if (route.adjacency.peer_eid_unmatched || advertised_devices.empty()) {
+        if (route.adjacency.peer_eid_unmatched || remote_devices.empty()) {
             if (plan != nullptr) {
                 plan->reason = DeferReason::kPathUnavailable;
                 plan->expire_ns = deadlineAfter(steadyNowNs(), kTimedDeferNs);
@@ -1986,6 +1978,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
                                return declared_locals.count(candidate.id) == 0;
                            }),
             local_devices.end());
+        remote_devices = route.adjacency.remote_nics;
         if (remote_devices.empty()) {
             if (plan != nullptr) {
                 plan->reason = DeferReason::kPathUnavailable;
@@ -2038,13 +2031,12 @@ Status UbWorkers::chooseAndResolveEndpoint(
             "All local UB devices remained unavailable" LOC_MARK);
     }
     struct DeclaredPair {
-        size_t local_slot;
+        LocalDeviceCandidate local;
         Topology::NicID remote_id;
     };
     std::vector<DeclaredPair> declared_pairs;
     if (route.adjacency.enforced) {
-        for (size_t slot = 0; slot < local_devices.size(); ++slot) {
-            const auto& local = local_devices[slot];
+        for (const auto& local : local_devices) {
             const auto local_it =
                 std::find(route.adjacency.local_nics.begin(),
                           route.adjacency.local_nics.end(), local.id);
@@ -2062,7 +2054,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
                     continue;
                 }
                 declared_pairs.push_back(DeclaredPair{
-                    slot, route.adjacency.remote_nics[remote_slot]});
+                    local, route.adjacency.remote_nics[remote_slot]});
             }
         }
         if (declared_pairs.empty()) {
@@ -2078,36 +2070,19 @@ Status UbWorkers::chooseAndResolveEndpoint(
     Status first_error = Status::DeviceNotFound(
         "No ready UB endpoint for any posting path" LOC_MARK);
 
-    const auto scoreRails = [&](const auto& paths, auto& candidates,
-                                bool register_missing) {
-        const auto updateScore = [](UbPathSelectionScore& score,
-                                    const QuotaAvailability& capacity,
-                                    double bandwidth) {
-            score.quota_available = capacity.can_acquire;
-            score.normalized_inflight = capacity.normalized_inflight;
-            score.normalized_quota_wrs = capacity.normalized_outstanding_wrs;
-            score.has_bandwidth_sample = bandwidth >= 0.0;
-            score.ewma_bandwidth_bytes_per_second = bandwidth;
-        };
-        if (paths.empty()) return;
-        const size_t length = pending.slice->spec().length;
-        if (paths.size() == 1) {
-            const auto& path = paths.front();
-            const auto stats = register_missing
-                                   ? rail_monitor_->stats(path)
-                                   : rail_monitor_->statsIfPresent(path);
-            updateScore(candidates.front().score,
-                        quota_->availability(path, length),
-                        stats.ewma_bandwidth_bytes_per_second);
-            return;
-        }
-        const auto bandwidth =
-            rail_monitor_->bandwidthFor(paths, register_missing);
-        const auto capacity = quota_->availabilityFor(paths, length);
-        for (size_t index = 0; index < paths.size(); ++index) {
-            updateScore(candidates[index].score, capacity[index],
-                        bandwidth[index]);
-        }
+    auto railScore = [](const RailCandidate& candidate) {
+        return UbPathSelectionScore{
+            candidate.capacity.can_acquire,
+            candidate.topology_rank,
+            candidate.capacity.normalized_inflight,
+            candidate.capacity.normalized_outstanding_wrs,
+            0,
+            0,
+            candidate.rail_stats.ewma_bandwidth_bytes_per_second >= 0.0,
+            candidate.rail_stats.ewma_bandwidth_bytes_per_second,
+            candidate.retry_order,
+            candidate.local_id,
+            candidate.remote_id};
     };
 
     // Phase 1: rank every combination from rail-level state only. Resolving an
@@ -2115,8 +2090,6 @@ Status UbWorkers::chooseAndResolveEndpoint(
     // not resolve anything.
     std::vector<RailCandidate> rails;
     rails.reserve(combinations);
-    std::vector<UbPostPath> paths;
-    paths.reserve(combinations);
     bool health_screened_out = false;
     // Declared adjacency is a static configuration fence and runs before any
     // health/load judgement (design §5.1 step 2). The first denial is kept for
@@ -2138,15 +2111,11 @@ Status UbWorkers::chooseAndResolveEndpoint(
                                              std::memory_order_relaxed);
     }
     for (size_t flat = 0; flat < combinations; ++flat) {
-        const size_t local_slot = route.adjacency.enforced
-                                      ? declared_pairs[flat].local_slot
-                                      : flat / remote_devices.size();
-        const auto& local = local_devices[local_slot];
-        const auto remote_id =
-            route.adjacency.enforced
-                ? declared_pairs[flat].remote_id
-                : remote_devices[flat % remote_devices.size()];
+        LocalDeviceCandidate local;
+        Topology::NicID remote_id = -1;
         if (route.adjacency.enforced) {
+            local = declared_pairs[flat].local;
+            remote_id = declared_pairs[flat].remote_id;
             const ProbePathKey candidate_key{
                 local.id, static_cast<SegmentID>(route.probe_peer_id),
                 remote_id};
@@ -2154,25 +2123,29 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 ++invalid_edge_denied;
                 continue;
             }
-        } else if (params_.require_same_eid_scope) {
-            const auto local_scope = local_eid_scopes_.find(local.id);
-            const auto& remote_eids = route.metadata->remote_eids;
-            const auto remote_eid = remote_eids.find(remote_id);
-            // A missing or untrusted EID cannot establish a scope mismatch.
-            if (local_scope != local_eid_scopes_.end() &&
-                local_scope->second.trusted &&
-                remote_eid != remote_eids.end() &&
-                remote_eid->second.scope.trusted &&
-                local_scope->second.key != remote_eid->second.scope.key) {
-                ++scope_denied;
-                eid_scope_denied_.fetch_add(1, std::memory_order_relaxed);
-                VLOG(1)
-                    << "UB endpoint select: cross EID scope pair "
-                    << "local_nic=" << local.id << " local_eid="
-                    << context_by_topology_id_.at(local.id)->deviceInfo().eid
-                    << " remote_nic=" << remote_id
-                    << " remote_eid=" << remote_eid->second.eid;
-                continue;
+        } else {
+            local = local_devices[flat / remote_devices.size()];
+            remote_id = remote_devices[flat % remote_devices.size()];
+            if (params_.require_same_eid_scope) {
+                const auto local_context =
+                    context_by_topology_id_.find(local.id);
+                const auto remote_eid = route.metadata->remote_eids.find(remote_id);
+                // A missing local context or a peer that did not publish its
+                // EID is not evidence of a cross-scope pair: let the normal
+                // resolution produce the precise error instead.
+                if (local_context != context_by_topology_id_.end() &&
+                    remote_eid != route.metadata->remote_eids.end() &&
+                    !sameEidScope(local_context->second->deviceInfo().eid,
+                                  remote_eid->second)) {
+                    ++scope_denied;
+                    eid_scope_denied_.fetch_add(1, std::memory_order_relaxed);
+                    VLOG(1) << "UB endpoint select: cross EID scope pair "
+                            << "local_nic=" << local.id << " local_eid="
+                            << local_context->second->deviceInfo().eid
+                            << " remote_nic=" << remote_id
+                            << " remote_eid=" << remote_eid->second;
+                    continue;
+                }
             }
         }
         if (route.adjacency.enforced) {
@@ -2227,14 +2200,16 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 continue;
             }
         }
-        paths.push_back(probe_path);
+        // A non-inserting lookup: an unknown rail scores as "no health history
+        // yet" without being added to the map, so probing every local x remote
+        // combination cannot grow the rail map or seed a generation for a rail
+        // that is never posted to.
+        auto rail_stats = rail_monitor_->statsIfPresent(probe_path);
         rails.push_back(RailCandidate{
-            local_slot,
-            UbPathSelectionScore{
-                .topology_rank = local.topology_rank,
-                .retry_order = (flat + combinations - start) % combinations,
-                .local_topology_id = local.id,
-                .remote_device_id = remote_id}});
+            local.id, remote_id, local.topology_rank,
+            (flat + combinations - start) % combinations, probe_path,
+            std::move(rail_stats),
+            quota_->availability(probe_path, pending.slice->spec().length)});
     }
     const size_t counted_denied =
         adjacency_denied + invalid_edge_denied + scope_denied;
@@ -2314,12 +2289,26 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 LOC_MARK);
         }
     }
-    // Scoring an unknown rail must not create a health entry for it.
-    scoreRails(paths, rails, /*register_missing=*/false);
-    paths.clear();
+    std::stable_sort(rails.begin(), rails.end(),
+                     [&](const RailCandidate& lhs, const RailCandidate& rhs) {
+                         return betterUbPathScore(railScore(lhs),
+                                                  railScore(rhs));
+                     });
 
+    // Phase 2: resolve lazily in the order produced by
+    // ubResolutionAttemptOrder(), which takes the best rail of each local
+    // device first and the remaining rails only after that. So the candidates
+    // span devices instead of piling onto whichever device ranks best, and a
+    // rail that cannot be resolved simply yields to the next attempt -
+    // including the remaining rails on its own device from pass two. The
+    // bootstrap fan-out is therefore bounded by the number of local devices -
+    // one endpoint per device on a cold peer - rather than by the local x
+    // remote combination count.
     const size_t resolve_limit =
         std::max(kMinResolvedCandidates, local_devices.size());
+    std::vector<Topology::NicID> rail_local_ids;
+    rail_local_ids.reserve(rails.size());
+    for (const auto& rail : rails) rail_local_ids.push_back(rail.local_id);
     std::vector<Candidate> candidates;
     candidates.reserve(std::min(rails.size(), resolve_limit));
     bool pool_screened_out = false;
@@ -2328,14 +2317,15 @@ Status UbWorkers::chooseAndResolveEndpoint(
     // parks instead of paying the RPC on this posting thread.
     bool cold_resolve_pending = false;
     size_t cold_resolve_queued = 0;
-    size_t ready_candidates = 0;
     const bool async_resolve =
         cold_resolver_ != nullptr &&
         static_cast<bool>(cached_endpoint_resolver_);
-    const auto resolve_rail = [&](const RailCandidate& rail) {
-        auto context = context_by_topology_id_.at(rail.score.local_topology_id);
+    for (size_t attempt : ubResolutionAttemptOrder(rail_local_ids)) {
+        if (candidates.size() >= resolve_limit) break;
+        const auto& rail = rails[attempt];
+        auto context = context_by_topology_id_.at(rail.local_id);
         EndpointResolveRequest request{context, pending.target_id, route.pin,
-                                       rail.score.remote_device_id,
+                                       rail.remote_id,
                                        route.metadata->buffer.generation};
         std::shared_ptr<UbEndpoint> candidate_endpoint;
         Status status;
@@ -2350,7 +2340,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
                     ++cold_resolve_queued;
                 }
                 cold_resolve_pending = true;
-                return;
+                continue;
             }
         } else {
             status = endpoint_resolver_(request, candidate_endpoint);
@@ -2359,60 +2349,59 @@ Status UbWorkers::chooseAndResolveEndpoint(
             !candidate_endpoint->ready()) {
             if (first_error.IsDeviceNotFound() && !status.ok())
                 first_error = status;
-            return;
+            continue;
         }
-        UbPostPath candidate_path{
-            rail.score.local_topology_id, pending.target_id,
-            rail.score.remote_device_id, candidate_endpoint->generation()};
-        ++ready_candidates;
+        UbPostPath candidate_path{rail.local_id, pending.target_id,
+                                  rail.remote_id,
+                                  candidate_endpoint->generation()};
         // W3 pooled pre-filter (design §7.1 rule 2). It only avoids collecting
         // a candidate that tryLease would reject anyway; it never admits work
         // on its own, because a positive answer still races other attempts.
-        const bool leaseable = poolCandidateUsable(candidate_endpoint);
-        if (!leaseable) {
+        if (!poolCandidateUsable(candidate_endpoint)) {
             pool_screened_out = true;
-            if (!prepared) return;
+            continue;
         }
-        paths.push_back(candidate_path);
-        candidates.push_back(Candidate{std::move(candidate_endpoint),
-                                       candidate_path, rail.score, {},
-                                       leaseable});
-    };
-    visitUbResolutionCandidates(
-        rails, local_devices.size(),
-        [](const RailCandidate& lhs, const RailCandidate& rhs) {
-            return betterUbPathScore(lhs.score, rhs.score);
-        },
-        [&](size_t index) {
-            resolve_rail(rails[index]);
-            return prepared ? ready_candidates < params_.max_endpoints
-                            : candidates.size() < resolve_limit;
-        });
-    // Re-score under the resolved generation, which may have created the rail.
-    scoreRails(paths, candidates, /*register_missing=*/true);
-    for (auto& candidate : candidates) {
-        const auto load = path_load_.load(candidate.path);
-        candidate.score.path_inflight_wrs = load.wrs;
-        candidate.score.path_inflight_bytes = load.bytes;
+        // Re-read rail state under the real generation: the rail may only have
+        // been created by the resolution above.
+        const auto rail_stats = rail_monitor_->stats(candidate_path);
+        const auto capacity =
+            quota_->availability(candidate_path, pending.slice->spec().length);
+        // W3 D-11: score from the per-path ledger, not from the endpoint
+        // counters. The endpoint counter resets with the generation, which
+        // used to make a fresh endpoint look like an idle path.
+        const auto load = path_load_.load(candidate_path);
+        candidates.push_back(Candidate{
+            std::move(candidate_endpoint), candidate_path,
+            UbPathSelectionScore{
+                capacity.can_acquire, rail.topology_rank,
+                capacity.normalized_inflight,
+                capacity.normalized_outstanding_wrs, load.wrs, load.bytes,
+                rail_stats.ewma_bandwidth_bytes_per_second >= 0.0,
+                rail_stats.ewma_bandwidth_bytes_per_second, rail.retry_order,
+                rail.local_id, rail.remote_id}});
     }
-    // Pooled RM publishes the resolved version and samples its load under the
-    // same registry lock. The final charge still validates current eligibility.
+    // C04 path layer (pooled RM only). Publish one version per resolved path,
+    // then read the registry snapshot back: it is the authoritative source of
+    // path in-flight pressure and aggregated imported-target pressure, and a
+    // path that is paused / faulted / superseded is no longer selectable.
+    // RC, unpooled RM and pool-less transports keep path_registry_ ==
+    // nullptr and skip this block entirely.
     bool path_registry_screened_out = false;
     if (path_registry_ != nullptr && !candidates.empty()) {
-        const auto publish_path = [&](Candidate& candidate) {
-            if (!candidate.endpoint->rmMode()) return true;
-            if (!pooledPoolFor(candidate.endpoint)) return true;
+        for (auto& candidate : candidates) {
+            if (!candidate.endpoint->rmMode()) continue;
+            if (!pooledPoolFor(candidate.endpoint)) continue;
             UbImportedTargetKey target_key;
             std::string target_descriptor;
             if (!candidate.endpoint->pooledImportedTarget(
                     0, target_key, target_descriptor)) {
-                return true;
+                continue;
             }
             const uint64_t peer_topology_epoch =
                 candidate.endpoint->peerTopologyEpoch();
             // A peer that did not publish a topology epoch cannot be keyed
             // without guessing; such a candidate stays on the legacy ledger.
-            if (peer_topology_epoch == 0) return true;
+            if (peer_topology_epoch == 0) continue;
             UbPathVersion version;
             version.key.pool = poolKeyFor(candidate.endpoint);
             version.key.peer_incarnation = target_key.peer.node_incarnation;
@@ -2431,58 +2420,40 @@ Status UbWorkers::chooseAndResolveEndpoint(
             // us here), so the version is published ready. A cold path version
             // would need an inventory-driven publisher, which this transport
             // does not have.
-            UbPathSnapshot snapshot;
             const Status publish_status = path_registry_->publish(
-                version, candidate.score.topology_rank, eligibility, target_key,
-                target_descriptor, /*target_ready=*/true, disposition,
-                &snapshot);
+                version, candidate.score.topology_rank, eligibility,
+                target_key, target_descriptor, /*target_ready=*/true,
+                disposition);
             if (!publish_status.ok()) {
                 VLOG(1) << "UB path registry publish skipped: "
                         << publish_status.ToString();
-                return false;
+                continue;
             }
-            if (disposition != UbPathPublishDisposition::kPublished) {
-                path_registry_screened_out = true;
-                return false;
-            }
-            if (!snapshot.target_ready) {
-                path_registry_screened_out = true;
-                return false;
-            }
+            if (disposition != UbPathPublishDisposition::kPublished) continue;
             candidate.version = version;
+            candidate.has_version = true;
+        }
+        std::vector<Candidate> selectable;
+        selectable.reserve(candidates.size());
+        for (auto& candidate : candidates) {
+            if (!candidate.has_version) {
+                selectable.push_back(std::move(candidate));
+                continue;
+            }
+            UbPathSnapshot snapshot;
+            if (!path_registry_->snapshotFor(candidate.version, snapshot) ||
+                !snapshot.target_ready) {
+                path_registry_screened_out = true;
+                continue;
+            }
             candidate.score.path_inflight_wrs = snapshot.path_inflight_wrs;
             candidate.score.path_inflight_bytes = snapshot.path_inflight_bytes;
             candidate.score.target_inflight_wrs = snapshot.target_inflight_wrs;
             candidate.score.target_inflight_bytes =
                 snapshot.target_inflight_bytes;
-            return true;
-        };
-        std::vector<Candidate> selectable;
-        selectable.reserve(candidates.size());
-        for (auto& candidate : candidates) {
-            if (publish_path(candidate))
-                selectable.push_back(std::move(candidate));
+            selectable.push_back(std::move(candidate));
         }
         candidates.swap(selectable);
-    }
-    if (prepared) {
-        for (const auto& candidate : candidates) {
-            prepared->edges.push_back(ReadyPath{
-                candidate.endpoint, candidate.path, candidate.version,
-                candidate.score});
-        }
-        // A partial graph remains usable while a cold handshake is cooling
-        // down. Its successful completion invalidates the graph immediately;
-        // retry failed or unresolved alternates at a bounded refresh rate.
-        constexpr uint64_t kRefreshIntervalNs = 1'000'000'000;
-        if (prepared->edges.size() < rails.size()) {
-            prepared->refresh_at_ns =
-                deadlineAfter(steadyNowNs(), kRefreshIntervalNs);
-        }
-        std::erase_if(candidates,
-                      [](const Candidate& candidate) {
-                          return !candidate.leaseable;
-                      });
     }
     if (candidates.empty()) {
         if (cold_resolve_pending) {
@@ -2579,7 +2550,13 @@ Status UbWorkers::chooseAndResolveEndpoint(
     endpoint = selected->endpoint;
     path = selected->path;
     reservation = *acquired;
-    if (path_version != nullptr && selected->version.key.pool.valid()) {
+    if (prepared && combinations == 1 && selected->has_version) {
+        // When there is no alternative to rank, the graph can reuse the
+        // proven path. A multi-rail request must rescore and resolve candidates
+        // live, including alternates under quota and pool pressure.
+        prepared->edges.push_back(ReadyPath{endpoint, path, selected->version});
+    }
+    if (path_version != nullptr && selected->has_version) {
         *path_version = selected->version;
     }
     {
@@ -2591,9 +2568,9 @@ Status UbWorkers::chooseAndResolveEndpoint(
             const size_t limit = std::min<size_t>(rails.size(), 8);
             for (size_t i = 0; i < limit; ++i) {
                 if (i != 0) out += ",";
-                out += std::to_string(rails[i].score.local_topology_id);
+                out += std::to_string(rails[i].local_id);
                 out += ":";
-                out += std::to_string(rails[i].score.remote_device_id);
+                out += std::to_string(rails[i].remote_id);
             }
             if (rails.size() > limit) out += ",...";
             return out;
@@ -2663,135 +2640,66 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                                      QuotaReservation& reservation,
                                      DeferPlan& plan,
                                      UbPathVersion& path_version) {
-    using Paths = ub_reliability::ReadyPaths<ReadyPath>;
     const auto& table = route.metadata->ready_paths;
     const bool first_attempt = pending.slice->snapshot().retry_count == 0;
     const uint64_t endpoint_epoch =
         ready_path_epoch_.load(std::memory_order_acquire);
     const uint64_t health_epoch =
         probe_manager_ ? probe_manager_->routingEpoch() : 0;
+    const auto length = pending.slice->spec().length;
     if (first_attempt) {
         const auto graph = table->find(route.local_location, pending.device_mask,
                                        pending.target_id, endpoint_epoch,
                                        health_epoch, steadyNowNs());
-        if (graph && !route.adjacency.peer_eid_unmatched) {
-            struct Choice {
-                const ReadyPath* ready;
-                std::shared_ptr<UbEndpoint> endpoint;
-                UbPathSelectionScore score;
-            };
-            const auto length = pending.slice->spec().length;
-            bool pool_busy = false;
-            bool quota_busy = false;
-            bool stale = false;
-            const auto best = Paths::select<Choice>(
-                *graph,
-                [&](const ReadyPath& edge) -> std::optional<Choice> {
-                    auto candidate = edge.endpoint.lock();
-                    if (!candidate || !candidate->ready() ||
-                        !candidate->context()->active()) {
-                        stale = true;
-                        return std::nullopt;
+        if (graph && graph->edges.size() == 1 &&
+            !route.adjacency.peer_eid_unmatched) {
+            const auto& edge = graph->edges.front();
+            auto candidate = edge.endpoint.lock();
+            UbPathLoad load{};
+            if (!candidate || !candidate->ready() ||
+                !candidate->context()->active() ||
+                !path_registry_->readReadyLoad(edge.version, load)) {
+                table->invalidate(graph);
+            } else if (load.path_wrs == 0 && load.target_wrs == 0) {
+                // Keep the original resolver and quota arbitration when
+                // either this path or its shared target has traffic in flight.
+                const auto key = probeKeyFor(route, edge.path);
+                const bool allowed =
+                    !route.adjacency.enforced ||
+                    (!param_error_edges_.invalid(key) &&
+                     route.adjacency.check(edge.path.local_topology_id,
+                                           edge.path.remote_device_id) ==
+                         AdjacencyDecision::kAllowed);
+                const bool healthy =
+                    !probe_manager_ ||
+                    (key.valid() ? probe_manager_->businessPathUsable(key)
+                                 : probe_manager_->businessPathUsable(edge.path));
+                if (allowed && healthy && poolCandidateUsable(candidate)) {
+                    if (auto acquired = quota_->tryAcquire(edge.path, length)) {
+                        endpoint = std::move(candidate);
+                        path = edge.path;
+                        path_version = edge.version;
+                        reservation = *acquired;
+                        ready_path_selections_.fetch_add(
+                            1, std::memory_order_relaxed);
+                        return Status::OK();
                     }
-                    const auto key = probeKeyFor(route, edge.path);
-                    if (route.adjacency.enforced &&
-                        (param_error_edges_.invalid(key) ||
-                         route.adjacency.check(edge.path.local_topology_id,
-                                               edge.path.remote_device_id) !=
-                             AdjacencyDecision::kAllowed)) {
-                        return std::nullopt;
-                    }
-                    if (probe_manager_ &&
-                        !(key.valid()
-                              ? probe_manager_->businessPathUsable(key)
-                              : probe_manager_->businessPathUsable(edge.path))) {
-                        return std::nullopt;
-                    }
-
-                    auto score = edge.score;
-                    if (edge.version.key.pool.valid()) {
-                        UbPathLoad load{};
-                        if (!path_registry_->readReadyLoad(edge.version, load)) {
-                            stale = true;
-                            return std::nullopt;
-                        }
-                        score.path_inflight_wrs = load.path_wrs;
-                        score.path_inflight_bytes = load.path_bytes;
-                        score.target_inflight_wrs = load.target_wrs;
-                        score.target_inflight_bytes = load.target_bytes;
-                    } else {
-                        const auto load = path_load_.load(edge.path);
-                        score.path_inflight_wrs = load.wrs;
-                        score.path_inflight_bytes = load.bytes;
-                    }
-                    if (!poolCandidateUsable(candidate)) {
-                        pool_busy = true;
-                        return std::nullopt;
-                    }
-                    const auto capacity = quota_->availability(edge.path, length);
-                    if (!capacity.can_acquire) {
-                        quota_busy = true;
-                        return std::nullopt;
-                    }
-                    const auto rail = rail_monitor_->statsIfPresent(edge.path);
-                    score.quota_available = true;
-                    score.normalized_inflight = capacity.normalized_inflight;
-                    score.normalized_quota_wrs =
-                        capacity.normalized_outstanding_wrs;
-                    score.ewma_bandwidth_bytes_per_second =
-                        rail.ewma_bandwidth_bytes_per_second;
-                    score.has_bandwidth_sample =
-                        score.ewma_bandwidth_bytes_per_second >= 0.0;
-                    return Choice{&edge, std::move(candidate), score};
-                },
-                [](const Choice& lhs, const Choice& rhs) {
-                    return ub_reliability::betterPathScore(lhs.score, rhs.score);
-                });
-            // An otherwise healthy edge may have been evicted by the endpoint
-            // store. Rebuild on the next dispatch even if another edge can
-            // serve this one, so the lost capacity can rejoin the graph.
-            if (stale) table->invalidate(graph);
-            if (best) {
-                auto acquired = quota_->tryAcquire(best->ready->path, length);
-                if (acquired) {
-                    endpoint = best->endpoint;
-                    path = best->ready->path;
-                    path_version = best->ready->version;
-                    reservation = *acquired;
-                    ready_path_selections_.fetch_add(1,
-                                                    std::memory_order_relaxed);
-                    return Status::OK();
                 }
-                // The quota snapshot raced another post. Use the cold
-                // selector's ordered, atomic quota acquisition in this case.
-            } else if (quota_busy || pool_busy) {
-                plan.reason = quota_busy ? DeferReason::kQuota
-                                         : DeferReason::kPoolIdle;
-                // A different resource can free the first usable edge on a
-                // mixed miss, or an incomplete graph may need refreshing.
-                if (stale || (quota_busy && pool_busy) ||
-                    graph->refresh_at_ns != 0) {
-                    plan.expire_ns = deadlineAfter(steadyNowNs(), kTimedDeferNs);
-                }
-                return Status::TooManyRequests("reliable_dev capacity exhausted");
             }
         }
     }
 
-    std::shared_ptr<ReliableRoute> prepared;
-    if (first_attempt) {
-        prepared = std::make_shared<ReliableRoute>();
-        prepared->locality = route.local_location;
-        prepared->device_mask = pending.device_mask;
-        prepared->peer = pending.target_id;
-        prepared->endpoint_epoch = endpoint_epoch;
-        prepared->health_epoch = health_epoch;
-    }
+    ReliableRoute prepared;
     auto status = chooseAndResolveEndpoint(pending, route, endpoint, path,
                                            reservation, &plan, &path_version,
-                                           prepared.get());
-    if (prepared && !prepared->edges.empty()) {
-        table->publish(std::move(prepared));
+                                           first_attempt ? &prepared : nullptr);
+    if (!prepared.edges.empty()) {
+        prepared.locality = route.local_location;
+        prepared.device_mask = pending.device_mask;
+        prepared.peer = pending.target_id;
+        prepared.endpoint_epoch = endpoint_epoch;
+        prepared.health_epoch = health_epoch;
+        table->publish(std::make_shared<ReliableRoute>(std::move(prepared)));
         ready_path_builds_.fetch_add(1, std::memory_order_relaxed);
     }
     return status;
