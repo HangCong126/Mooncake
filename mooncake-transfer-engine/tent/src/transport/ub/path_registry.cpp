@@ -545,21 +545,23 @@ bool UbPathRegistry::snapshotFor(const UbPathVersion& version,
     return true;
 }
 
-bool UbPathRegistry::readReadyLoad(const UbPathVersion& version,
-                                   UbPathLoad& out) const {
+UbPathReadResult UbPathRegistry::readReadyLoad(const UbPathVersion& version,
+                                               UbPathLoad& out) const {
     std::lock_guard<std::mutex> guard(mutex_);
     const auto it = by_key_.find(version.key);
-    if (it == by_key_.end()) return false;
+    if (it == by_key_.end()) return UbPathReadResult::kStale;
     const auto& record = *it->second;
-    if (record.version != version || !record.selectable() ||
-        !record.target_ready) {
-        return false;
+    if (record.version != version || record.retired) {
+        return UbPathReadResult::kStale;
+    }
+    if (!record.selectable() || !record.target_ready) {
+        return UbPathReadResult::kBlocked;
     }
     out = {record.inflight_wrs.load(std::memory_order_relaxed),
            record.inflight_bytes.load(std::memory_order_relaxed),
            record.target_cell->inflight_wrs.load(std::memory_order_relaxed),
            record.target_cell->inflight_bytes.load(std::memory_order_relaxed)};
-    return true;
+    return UbPathReadResult::kReady;
 }
 
 Status UbPathRegistry::tryCharge(const UbPathVersion& version, uint64_t bytes,

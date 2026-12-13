@@ -1740,10 +1740,11 @@ TEST(UbReliableDeviceTest, ScansPublishedEdgesAndRejectsStaleGraphs) {
     graph->peer = 4;
     graph->endpoint_epoch = 5;
     graph->health_epoch = 6;
+    graph->publication_revision = 8;
     graph->refresh_at_ns = 100;
     graph->edges = {3, 1, 2};
     device.publish(std::move(graph));
-    const auto live = device.find("cpu:0", 3, 4, 5, 6, 99);
+    const auto live = device.find("cpu:0", 3, 4, 5, 6, 99, 8);
     ASSERT_NE(live, nullptr);
     const auto selected = Paths::select<int>(
         *live,
@@ -1753,12 +1754,13 @@ TEST(UbReliableDeviceTest, ScansPublishedEdgesAndRejectsStaleGraphs) {
         },
         std::less<int>{});
     EXPECT_EQ(selected, 2);
-    EXPECT_FALSE(device.find("cpu:0", 1, 4, 5, 6, 99));
-    EXPECT_FALSE(device.find("cpu:0", 3, 4, 7, 6, 99));
-    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 7, 99));
-    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 6, 100));
+    EXPECT_FALSE(device.find("cpu:0", 1, 4, 5, 6, 99, 8));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 7, 6, 99, 8));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 7, 99, 8));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 6, 100, 8));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 6, 99, 9));
     device.invalidate(live);
-    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 6, 99));
+    EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 6, 99, 8));
 }
 
 TEST(UbPathSelectionScoreTest, AppliesCapacityLocalityPressureAndBandwidth) {

@@ -140,6 +140,7 @@ Status ProbePeerRegistry::apply(const ProbePeerBinding& publication,
     current.stale = false;
     current.last_success_ns = now_ns;
     current.ports = std::move(next);
+    publication_revision_.fetch_add(1, std::memory_order_release);
     if (applied != nullptr) *applied = true;
     return Status::OK();
 }

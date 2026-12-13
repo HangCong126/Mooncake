@@ -102,19 +102,22 @@ class ReadyPaths {
         uint64_t peer{0};
         uint64_t endpoint_epoch{0};
         uint64_t health_epoch{0};
+        uint64_t publication_revision{0};
         uint64_t refresh_at_ns{0};
         std::vector<Edge> edges;
     };
 
     [[nodiscard]] std::shared_ptr<const Graph> find(
         std::string_view locality, uint64_t device_mask, uint64_t peer,
-        uint64_t endpoint_epoch, uint64_t health_epoch, uint64_t now_ns) const {
+        uint64_t endpoint_epoch, uint64_t health_epoch, uint64_t now_ns,
+        uint64_t publication_revision = 0) const {
         auto graph = slots_[slot(locality, device_mask, peer)].load(
             std::memory_order_acquire);
         if (!graph || graph->locality != locality ||
             graph->device_mask != device_mask || graph->peer != peer ||
             graph->endpoint_epoch != endpoint_epoch ||
             graph->health_epoch != health_epoch ||
+            graph->publication_revision != publication_revision ||
             (graph->refresh_at_ns != 0 && now_ns >= graph->refresh_at_ns)) {
             return {};
         }

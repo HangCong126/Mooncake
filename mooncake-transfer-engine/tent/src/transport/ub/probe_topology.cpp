@@ -429,6 +429,10 @@ Status ProbeTopology::resolve(const ProbeParams& params,
     return Status::OK();
 }
 
+uint64_t ProbeTopology::publicationRevision() const noexcept {
+    return peer_registry_ ? peer_registry_->publicationRevision() : 0;
+}
+
 AdjacencyView ProbeTopology::viewFor(const std::string& peer,
                                      const SegmentDesc& remote) const {
     AdjacencyView view;

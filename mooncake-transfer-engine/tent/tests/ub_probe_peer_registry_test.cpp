@@ -103,6 +103,7 @@ TEST(UbProbePeerRegistryTest, AppliesPublicationsAndShortCircuitsUnchanged) {
     EXPECT_FALSE(binding->stale);
     EXPECT_EQ(binding->node_incarnation, 11U);
     EXPECT_EQ(binding->publication_epoch, 1U);
+    EXPECT_EQ(registry.publicationRevision(), 1U);
     ASSERT_EQ(binding->ports.size(), 2U);
     EXPECT_EQ(binding->ports[0].id, "R0");
     EXPECT_FALSE(binding->ports[0].withdrawn);
@@ -129,6 +130,7 @@ TEST(UbProbePeerRegistryTest, AppliesPublicationsAndShortCircuitsUnchanged) {
     ASSERT_TRUE(registry.apply(older, 400, &applied).ok());
     EXPECT_FALSE(applied);
     EXPECT_EQ(registry.find("node-b")->publication_epoch, 2U);
+    EXPECT_EQ(registry.publicationRevision(), 2U);
 }
 
 TEST(UbProbePeerRegistryTest, RejectsAPublicationWithTheWrongPeerId) {

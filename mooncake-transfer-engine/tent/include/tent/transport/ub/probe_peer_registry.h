@@ -9,6 +9,7 @@
 #ifndef TENT_TRANSPORT_UB_PROBE_PEER_REGISTRY_H_
 #define TENT_TRANSPORT_UB_PROBE_PEER_REGISTRY_H_
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -100,6 +101,11 @@ class ProbePeerRegistry {
     [[nodiscard]] std::optional<ProbePeerPublicationView> publicationView(
         const std::string& peer) const;
 
+    // Advances only when an accepted publication changes the stored view.
+    [[nodiscard]] uint64_t publicationRevision() const noexcept {
+        return publication_revision_.load(std::memory_order_acquire);
+    }
+
     // A failed handshake keeps the last usable publication but marks it stale
     // for observation; it never removes edges or blocks business by itself.
     void markStale(const std::string& peer, uint64_t now_ns);
@@ -117,6 +123,7 @@ class ProbePeerRegistry {
     std::map<std::string, std::vector<ProbeDeclaredPeerPort>> declared_;
     uint32_t withdraw_grace_;
     uint64_t next_peer_id_{kProbePeerIdBase};
+    std::atomic<uint64_t> publication_revision_{0};
 };
 
 }  // namespace ub

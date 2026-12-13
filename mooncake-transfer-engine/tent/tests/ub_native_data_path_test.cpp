@@ -4773,8 +4773,66 @@ TEST(UbRmPoolTest, PerContextProfilesKeepHeterogeneousPriorityAndMask) {
     }
     EXPECT_EQ(transfer.s, COMPLETED);
     EXPECT_EQ(source, target);
-    EXPECT_EQ(transport.reliableDeviceStats().graph_builds, 0U)
-        << "a multi-rail task must use live candidate resolution under load";
+    ASSERT_TRUE(transport.freeSubBatch(batch).ok());
+
+    // Repeat against the same registered buffers and the ready multi-rail
+    // table. Hold the first WR in flight so the next WR must use an alternate.
+    // Initial bootstrap can publish another endpoint just after the first
+    // write completes. Prime until a full write reuses the same table.
+    ub_reliability::DeviceStats warmed{};
+    bool warm = false;
+    const auto warm_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (!warm && std::chrono::steady_clock::now() < warm_deadline) {
+        const auto before = transport.reliableDeviceStats();
+        ASSERT_TRUE(transport.allocateSubBatch(batch, 1).ok());
+        ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
+        transfer = {PENDING, 0};
+        while (transfer.s == PENDING &&
+               std::chrono::steady_clock::now() < warm_deadline) {
+            ASSERT_TRUE(transport.getTransferStatus(batch, 0, transfer).ok());
+            if (transfer.s == PENDING) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        ASSERT_EQ(transfer.s, COMPLETED);
+        ASSERT_TRUE(transport.freeSubBatch(batch).ok());
+        warmed = transport.reliableDeviceStats();
+        const auto bootstrap = transport.ubAsyncBootstrapStats();
+        warm = bootstrap.enqueued == bootstrap.completed + bootstrap.failed &&
+               warmed.graph_builds == before.graph_builds &&
+               warmed.ready_selections >= before.ready_selections + 4;
+    }
+    ASSERT_TRUE(warm);
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 1).ok());
+    const auto initial_posts = adapter->rmPostCalls();
+    adapter->holdAllCompletions();
+    const auto submit_status = transport.submitTransferTasks(batch, {request});
+    const auto under_load_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (submit_status.ok() &&
+           adapter->rmPostCalls() < initial_posts + 2 &&
+           std::chrono::steady_clock::now() < under_load_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto under_load = transport.reliableDeviceStats();
+    const auto posts_while_held = adapter->rmPostCalls();
+    adapter->releaseHeldCompletions();
+    ASSERT_TRUE(submit_status.ok()) << submit_status.ToString();
+    EXPECT_GE(posts_while_held, initial_posts + 2);
+    EXPECT_GE(under_load.ready_selections, warmed.ready_selections + 2);
+    EXPECT_EQ(under_load.graph_builds, warmed.graph_builds)
+        << "a saturated edge must lead to another table entry without rebuilding";
+
+    transfer = {PENDING, 0};
+    const auto warmed_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (transfer.s == PENDING &&
+           std::chrono::steady_clock::now() < warmed_deadline) {
+        ASSERT_TRUE(transport.getTransferStatus(batch, 0, transfer).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(transfer.s, COMPLETED);
 
     // Background refill tops each known PoolKey up to desired_serving.
     const auto refill_deadline =

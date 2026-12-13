@@ -210,7 +210,9 @@ class ProbeTopology {
         return found->second;
     }
 
-    // Builds the per-slice view. Never fails: an unmatched declared EID is
+    [[nodiscard]] uint64_t publicationRevision() const noexcept;
+
+    // Builds a view for the current peer publication. Never fails: an unmatched declared EID is
     // reported through AdjacencyView::peer_eid_unmatched so the routing gate
     // can fail closed with a specific reason.
     [[nodiscard]] AdjacencyView viewFor(const std::string& peer,

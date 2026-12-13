@@ -159,6 +159,9 @@ struct UbPathSnapshot {
     uint64_t target_inflight_bytes = 0;
 };
 
+// A blocked current version stays in the path table for later recovery.
+enum class UbPathReadResult : uint8_t { kStale, kBlocked, kReady };
+
 struct UbPathLoad {
     uint64_t path_wrs;
     uint64_t path_bytes;
@@ -384,8 +387,8 @@ class UbPathRegistry final : public std::enable_shared_from_this<UbPathRegistry>
     // superseded, retired, paused or faulted, i.e. not selectable right now.
     [[nodiscard]] bool snapshotFor(const UbPathVersion& version,
                                    UbPathSnapshot& out) const;
-    [[nodiscard]] bool readReadyLoad(const UbPathVersion& version,
-                                     UbPathLoad& out) const;
+    [[nodiscard]] UbPathReadResult readReadyLoad(
+        const UbPathVersion& version, UbPathLoad& out) const;
 
     // Non-blocking load charge on one published version.
     //  - ready: kCharged with a move-only charge (lock-free release);
