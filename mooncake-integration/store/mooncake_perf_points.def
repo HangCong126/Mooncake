@@ -456,3 +456,8 @@ PERF_KEY_DEF(SD_RPC_DECODE, "master_client.cpp::invoke_rpc", "ResultDecode")
 PERF_KEY_DEF(SD_RPC_POOL_LOOKUP, "master_client.cpp::invoke_rpc", "PoolLookup")
 
 PERF_KEY_DEF(SD_TENT_CQH, "workers.cpp::handleCompletion", "CompletionHandle")
+
+PERF_KEY_DEF(SD_TENT_SELECT_TABLE, "workers.cpp::SelectPath", "SelectPathTable")
+PERF_KEY_DEF(SD_TENT_SELECT_RESOLVE, "workers.cpp::SelectPath", "SelectPathResolve")
+PERF_KEY_DEF(SD_TENT_SELECT_REVISIT, "workers.cpp::SelectPath", "SelectPathRevisit")
+PERF_KEY_DEF(SD_TENT_SLICE, "workers.cpp::processPending", "SliceTotal")

@@ -467,7 +467,8 @@ class UbWorkers final : public gate::Sink {
     Status selectReliablePath(const PendingSlice& pending, Route& route,
                               std::shared_ptr<UbEndpoint>& endpoint,
                               UbPostPath& path, QuotaReservation& reservation,
-                              DeferPlan& plan, UbPathVersion& path_version);
+                              DeferPlan& plan, UbPathVersion& path_version,
+                              bool& table_only);
     // Namespace first: probe tokens are routed to the PLM before the business
     // table can silently drop them (design §11.2). `local_nic`/`jfc_index`
     // identify the polling slot for the interface-8 reports; the fence/stop

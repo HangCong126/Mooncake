@@ -536,6 +536,9 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     void notePostReturned(uint64_t now_ns) {
         post_returned_ns_.store(now_ns, std::memory_order_relaxed);
     }
+    bool notePathSelection() {
+        return path_selections_.fetch_add(1, std::memory_order_relaxed) != 0;
+    }
     void noteDeferred() {
         defer_count_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -673,6 +676,7 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     std::atomic<uint64_t> dequeued_ns_{0};
     std::atomic<uint64_t> post_returned_ns_{0};
     std::atomic<uint32_t> defer_count_{0};
+    std::atomic<uint32_t> path_selections_{0};
     std::atomic<uint64_t> route_ready_ns_{0};
     std::atomic<uint64_t> path_selected_ns_{0};
     std::atomic<uint64_t> segments_ready_ns_{0};

@@ -2698,7 +2698,8 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                                      UbPostPath& path,
                                      QuotaReservation& reservation,
                                      DeferPlan& plan,
-                                     UbPathVersion& path_version) {
+                                     UbPathVersion& path_version,
+                                     bool& table_only) {
     using Paths = ub_reliability::ReadyPaths<ReadyPath>;
     const auto& table = route.metadata->ready_paths;
     const uint64_t endpoint_epoch =
@@ -2800,6 +2801,7 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                 reservation = *acquired;
                 if (stale) table->invalidate(graph);
                 ready_path_selections_.fetch_add(1, std::memory_order_relaxed);
+                table_only = true;
                 return Status::OK();
             }
             quota_busy = true;
@@ -2813,6 +2815,7 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                           : pool_busy ? DeferReason::kPoolIdle
                                       : DeferReason::kPathUnavailable;
             plan.expire_ns = deadlineAfter(now, kTimedDeferNs);
+            table_only = true;
             return Status::TooManyRequests(
                 "reliable_dev paths are temporarily unavailable");
         }
@@ -3069,29 +3072,48 @@ void UbWorkers::processPending(const PendingSlice& pending,
         }
         return;
     }
+    if (traced) pending.slice->noteRouteMetadata(steadyNowNs());
     route.local_location = localLocationOf(pending);
+    const uint64_t route_ready_ns = traced ? steadyNowNs() : 0;
     if (traced && pending.slice->spec().request_offset == 0) {
         pending.task->noteTraceLocations(
             route.local_location == kWildcardLocation ? std::string()
                                                       : route.local_location,
             route.remote_buffer->location);
     }
-    const uint64_t route_ready_ns = traced ? steadyNowNs() : 0;
-    if (traced) pending.slice->noteRouteMetadata(route_ready_ns);
 
     std::shared_ptr<UbEndpoint> endpoint;
     UbPostPath path;
     QuotaReservation reservation;
     DeferPlan plan;
     UbPathVersion path_version;
-    {
-        mooncake::transfer_diag::Scope select_scope(PerfKey::SD_TENT_SELECT);
-        if (route.metadata->ready_paths) {
-            status = selectReliablePath(pending, route, endpoint, path,
-                                        reservation, plan, path_version);
-        } else {
-            status = chooseAndResolveEndpoint(pending, route, endpoint, path,
-                                              reservation, &plan, &path_version);
+    // Count once on the posting thread, including failed and deferred passes.
+    // Completion-time trace export only records final slice checkpoints.
+    const bool measure_selection = mooncake::transfer_diag::enabled();
+    const bool revisit = measure_selection && pending.slice->notePathSelection();
+    const uint64_t select_start = measure_selection ? steadyNowNs() : 0;
+    bool table_only = false;
+    if (route.metadata->ready_paths) {
+        status = selectReliablePath(pending, route, endpoint, path, reservation,
+                                    plan, path_version, table_only);
+    } else {
+        status = chooseAndResolveEndpoint(pending, route, endpoint, path,
+                                          reservation, &plan, &path_version);
+    }
+    const uint64_t path_selected_ns =
+        (measure_selection || traced) ? steadyNowNs() : 0;
+    if (measure_selection) {
+        const int result = status.ok() ? 0 : -1;
+        const uint64_t duration = path_selected_ns - select_start;
+        mooncake::transfer_diag::record(PerfKey::SD_TENT_SELECT, duration,
+                                        result);
+        mooncake::transfer_diag::record(
+            table_only ? PerfKey::SD_TENT_SELECT_TABLE
+                       : PerfKey::SD_TENT_SELECT_RESOLVE,
+            duration, result);
+        if (revisit) {
+            mooncake::transfer_diag::record(PerfKey::SD_TENT_SELECT_REVISIT,
+                                            duration, result);
         }
     }
     if (!status.ok()) {
@@ -3111,7 +3133,6 @@ void UbWorkers::processPending(const PendingSlice& pending,
         }
         return;
     }
-    const uint64_t path_selected_ns = traced ? steadyNowNs() : 0;
 
     LocalSegmentRef local;
     status = buffers_->findLocal(

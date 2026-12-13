@@ -85,6 +85,8 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
     uint64_t first = 0, last = 0;
     for (const auto& slice : task.slices()) {
         const auto s = slice->snapshot();
+        mooncake::transfer_diag::interval(PerfKey::SD_TENT_SLICE, s.created_ns,
+                                          s.terminal_ns);
         if (s.queued_ns)
             first = first ? std::min(first, s.queued_ns) : s.queued_ns;
         last = std::max(last, s.terminal_ns);
@@ -109,8 +111,6 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
                                           s.dequeued_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_PREPARE,
                                           s.dequeued_ns, s.posted_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_ROUTE, s.dequeued_ns,
-                                          s.route_ready_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_METADATA,
                                           s.dequeued_ns, s.route_metadata_ns);
         mooncake::transfer_diag::interval(
@@ -125,8 +125,6 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_LOCALLOCATION,
                                           s.route_metadata_ns,
                                           s.route_ready_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_SELECT,
-                                          s.route_ready_ns, s.path_selected_ns);
         mooncake::transfer_diag::interval(
             PerfKey::SD_TENT_SEGMENTS, s.path_selected_ns, s.segments_ready_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_COMMIT,
