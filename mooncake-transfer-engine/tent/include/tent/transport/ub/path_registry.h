@@ -267,6 +267,8 @@ class UbThreadedPathControlExecutor final : public UbPathControlExecutor {
         size_t capacity,
         std::shared_ptr<UbThreadedPathControlExecutor>& out);
     ~UbThreadedPathControlExecutor() override;
+    // Drains queued work and joins the worker from its owning thread.
+    void stop();
 
     bool enqueue(std::function<void()> work) override;
 

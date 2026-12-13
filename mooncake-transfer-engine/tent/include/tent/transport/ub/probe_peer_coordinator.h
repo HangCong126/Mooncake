@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "tent/common/status.h"
-#include "tent/runtime/segment_manager.h"
+#include "tent/runtime/segment.h"
 #include "tent/transport/ub/control_executor.h"
 #include "tent/transport/ub/probe_bootstrap.h"
 #include "tent/transport/ub/probe_peer_registry.h"
@@ -37,7 +37,7 @@ class ProbePeerCoordinator {
    public:
     using Clock = std::function<uint64_t()>;
     // Blocking RPC seam. Tests inject a deterministic implementation; the
-    // transport uses ControlClient::probeBootstrapUb. The coordinator only
+    // transport supplies the host bootstrap exchange. The coordinator only
     // ever schedules this off the caller's thread.
     using HandshakeRpc = std::function<Status(
         const std::string& server_addr, const ProbeBootstrapRequest& request,
@@ -49,7 +49,7 @@ class ProbePeerCoordinator {
         std::function<void(Status, ProbeBootstrapResponse)> callback)>;
 
     struct Dependencies {
-        SegmentManager* segment_manager{nullptr};
+        SegmentLookup* segment_manager{nullptr};
         ProbePeerRegistry* registry{nullptr};
         StandaloneProbeResourceProvider* provider{nullptr};
         const ProbeTopology* topology{nullptr};

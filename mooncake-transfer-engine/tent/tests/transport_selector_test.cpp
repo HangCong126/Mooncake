@@ -1970,6 +1970,60 @@ uint64_t selectDeviceMask(TransportSelector& selector) {
     return selector.select(ctx, transports).device_mask;
 }
 
+TEST(TransportSelectorTest, VirtualUbDeviceOwnsPhysicalRouting) {
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes> transports{};
+    auto ub = std::make_shared<FakeTransport>(UB);
+    ub->setDramToDram(true);
+    transports[UB] = ub;
+    auto rdma = std::make_shared<FakeTransport>(RDMA);
+    rdma->setDramToDram(true);
+    transports[RDMA] = rdma;
+    const std::vector<TransportType> registered{UB, RDMA};
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = false;
+    ctx.local_memory_type = MTYPE_CPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.transfer_size = 4096;
+    ctx.priority_level = PRIO_HIGH;
+    ctx.buffer_transports = &registered;
+
+    auto config = [](const std::vector<std::string>& devices) {
+        auto conf = std::make_shared<Config>();
+        json policy = {{"name", "ub_or_rdma"},
+                       {"segment_type", "memory"},
+                       {"transports", {"ub", "rdma"}},
+                       {"devices", devices}};
+        conf->set("policy", json::array({policy}));
+        return conf;
+    };
+    auto topology = topologyWithNics(2);
+    Topology::NicEntry bonded_nic;
+    bonded_nic.name = "bonding0";
+    bonded_nic.type = Topology::NIC_UB;
+    topology->nic_list_.push_back(std::move(bonded_nic));
+    TransportSelector shared(config({"reliable_dev", "mlx5_1"}));
+    shared.setTopology(topology, "reliable_dev");
+    const auto virtual_path = shared.select(ctx, transports);
+    EXPECT_EQ(virtual_path.transport, UB);
+    EXPECT_EQ(virtual_path.device_mask, ~0ULL);
+    const auto rdma_path = shared.select(ctx, transports, 1);
+    EXPECT_EQ(rdma_path.transport, RDMA);
+    EXPECT_EQ(rdma_path.device_mask, 1ULL << 1);
+
+    TransportSelector bonding(config({"bonding0"}));
+    bonding.setTopology(topology);
+    const auto legacy_path = bonding.select(ctx, transports);
+    EXPECT_EQ(legacy_path.transport, UB);
+    EXPECT_EQ(legacy_path.device_mask, 1ULL << 2);
+    bonding.setTopology(topology, "reliable_dev");
+    EXPECT_NE(bonding.select(ctx, transports).transport, UB);
+
+    TransportSelector unpinned(config({}));
+    unpinned.setTopology(topology, "reliable_dev");
+    EXPECT_EQ(unpinned.select(ctx, transports).transport, UB);
+}
+
 TEST(TransportSelectorTest, DeviceMaskResolvesNamedNics) {
     TransportSelector selector(configWithDeviceList({"mlx5_1", "mlx5_3"}));
     selector.setTopology(topologyWithNics(4));

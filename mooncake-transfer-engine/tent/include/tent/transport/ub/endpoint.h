@@ -14,9 +14,9 @@
 
 #include "tent/common/status.h"
 #include "tent/common/types.h"
-#include "tent/runtime/control_plane.h"
 #include "tent/runtime/topology.h"
 #include "tent/transport/ub/bootstrap.h"
+#include "tent/transport/ub/bootstrap_types.h"
 #include "tent/transport/ub/context.h"
 #include "tent/transport/ub/urma_adapter.h"
 

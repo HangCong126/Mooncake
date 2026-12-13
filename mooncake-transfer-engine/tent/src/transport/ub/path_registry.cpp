@@ -279,7 +279,9 @@ UbThreadedPathControlExecutor::UbThreadedPathControlExecutor(size_t capacity)
     thread_ = std::thread([this] { run(); });
 }
 
-UbThreadedPathControlExecutor::~UbThreadedPathControlExecutor() {
+UbThreadedPathControlExecutor::~UbThreadedPathControlExecutor() { stop(); }
+
+void UbThreadedPathControlExecutor::stop() {
     {
         std::lock_guard<std::mutex> guard(mutex_);
         stopping_ = true;

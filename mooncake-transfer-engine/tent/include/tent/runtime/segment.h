@@ -15,25 +15,19 @@
 #ifndef SEGMENT_H
 #define SEGMENT_H
 
-#include <glog/logging.h>
-#include <netdb.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
-#include <thread>
 #include <unordered_map>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include "tent/common/concurrent/rw_spinlock.h"
-#include "tent/common/concurrent/thread_local_storage.h"
-#include "tent/runtime/metastore.h"
-#include "tent/rpc/rpc.h"
+#include "tent/common/types.h"
 #include "tent/runtime/topology.h"
 #include "tent/thirdparty/nlohmann/json.h"
 
@@ -226,6 +220,79 @@ inline void from_json(const json& j, SegmentDesc& s) {
 }
 
 using SegmentDescRef = std::shared_ptr<SegmentDesc>;
+
+// Host-supplied directory of immutable local and peer metadata snapshots.
+class SegmentLookup {
+   public:
+    virtual ~SegmentLookup() = default;
+    virtual SegmentDescRef getLocal() = 0;
+    virtual Status getRemote(SegmentDescRef& desc, const std::string& name) = 0;
+    virtual Status getRemoteCached(SegmentDescRef& desc, SegmentID handle) = 0;
+    virtual Status invalidateRemote(SegmentID handle) = 0;
+
+    // Execute an operation with automatic cache invalidation and retry.
+    //
+    // This helper wraps segment cache lookups with automatic retry logic:
+    // 1. For local segment, the operation is executed directly without
+    //    caching or retrying.
+    // 2. For remote segments, it first tries the cached segment.
+    //    If the operation returns NeedsRefreshCache, the cache is
+    //    invalidated, the segment is refetched and the operation is retried.
+    template <typename Func>
+    Status withCachedSegment(SegmentID segment_id, Func operation) {
+        SegmentDescRef pin;
+        return withCachedSegment(segment_id, pin, operation);
+    }
+
+    // Same as above, but additionally hands the caller an owning reference
+    // to the segment snapshot in `pin`. Use this variant whenever a raw
+    // pointer obtained inside `operation` (e.g. a BufferDesc* from
+    // findBuffer()) must remain valid after `operation` returns: the pointer
+    // is guaranteed valid only for as long as `pin` is held.
+    template <typename Func>
+    Status withCachedSegment(SegmentID segment_id, SegmentDescRef &pin,
+                             Func operation) {
+        static_assert(
+            std::is_same_v<std::invoke_result_t<Func &, SegmentDesc *>, Status>,
+            "operation must return Status");
+
+        // Local segment: no cache lookup or retry required. Pin the current
+        // snapshot so pointers into it survive concurrent updateLocal().
+        if (segment_id == LOCAL_SEGMENT_ID) {
+            pin = getLocal();
+            return operation(pin.get());
+        }
+
+        // First get a cached version.
+        SegmentDesc *desc = nullptr;
+        CHECK_STATUS(getRemoteCached(pin, segment_id));
+        desc = pin.get();
+
+        // Do operation under the cached segment.
+        Status res = operation(desc);
+        if (!res.IsNeedsRefreshCache()) {
+            return res;
+        }
+
+        // If result status is IsNeedsRefreshCache, invalidate cache and retry
+        invalidateRemote(segment_id);
+        CHECK_STATUS(getRemoteCached(pin, segment_id));
+        desc = pin.get();
+
+        // Do operation again
+        res = operation(desc);
+
+        // If the operation still fails, return the error.
+        // Convert the status to InvalidEntry if it is NeedsRefreshCache.
+        if (res.IsNeedsRefreshCache()) {
+            res = Status::InvalidEntry(
+                "Segment refetched from registry but still invalid: " +
+                std::string{res.message()});
+        }
+        return res;
+    }
+
+};
 
 // Coalesce a contiguous per-page NUMA probe into a small list of
 // routing-hint Regions. Each bucket emits one Region carrying the bucket's

@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "tent/common/status.h"
-#include "tent/runtime/segment_manager.h"
+#include "tent/runtime/segment.h"
 #include "tent/runtime/topology.h"
 #include "tent/transport/ub/buffers.h"
 #include "tent/transport/ub/completion_record.h"
@@ -194,7 +194,7 @@ class UbWorkers final : public gate::Sink {
     UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
               std::vector<UbContextPtr> contexts,
               std::shared_ptr<Topology> local_topology,
-              SegmentManager* segment_manager, UbBufferManager* buffers,
+              SegmentLookup* segment_manager, UbBufferManager* buffers,
               RailMonitor* rail_monitor, QuotaManager* quota, UbParams params,
               EndpointResolver endpoint_resolver,
               EndpointRetirer endpoint_retirer = {},
@@ -218,7 +218,8 @@ class UbWorkers final : public gate::Sink {
               // synchronous inline resolve of every legacy runtime.
               EndpointResolver cached_resolver = {},
               std::shared_ptr<AsyncColdResolveScheduler> cold_resolver =
-                  nullptr);
+                  nullptr,
+              std::function<std::string(void*)> locate_memory = {});
     ~UbWorkers();
 
     UbWorkers(const UbWorkers&) = delete;
@@ -587,7 +588,8 @@ class UbWorkers final : public gate::Sink {
     std::unordered_map<Topology::NicID, UbContextPtr> context_by_topology_id_;
     std::unordered_map<Topology::NicID, EidScope> local_eid_scopes_;
     std::shared_ptr<Topology> local_topology_;
-    SegmentManager* segment_manager_;
+    SegmentLookup* segment_manager_;
+    std::function<std::string(void*)> locate_memory_;
     UbBufferManager* buffers_;
     RailMonitor* rail_monitor_;
     QuotaManager* quota_;

@@ -47,7 +47,7 @@ namespace ub {
 // orthogonal keys — trans_mode (rc|rm) and jetty_pool/enable. RC legacy is
 // the default (trans_mode=rc). RM must be requested explicitly
 // (trans_mode=rm); with jetty_pool.enable=true it runs the pooled data path
-// and additionally requires physical_only=true, with jetty_pool.enable=false
+// on physical devices, with jetty_pool.enable=false
 // it runs the unpooled RM data path, which doubles as the escape channel from
 // pooling and may run on bonding devices. Every structural
 // constraint is checked by the config gate before any native resource is
@@ -333,10 +333,6 @@ struct UbParams {
         CHECK_STATUS(readBondingLevel(config, parsed.bonding.level));
         CHECK_STATUS(
             ReadAutoImportEidLimit(config, parsed.auto_import_eids_per_device));
-        if (parsed.physical_only && parsed.device_identities.empty()) {
-            return Status::InvalidArgument(
-                "transports/ub/physical_only requires device_identities");
-        }
         CHECK_STATUS(readTransportMode(config, parsed.trans_mode));
         CHECK_STATUS(readPositive(config, "transports/ub/worker_count",
                                   parsed.worker_count, parsed.worker_count));
@@ -862,6 +858,11 @@ struct UbParams {
             }
         }
 
+        if (parsed.physical_only && !parsed.pooledSendPoolRequested() &&
+            parsed.device_identities.empty()) {
+            return Status::InvalidArgument(
+                "transports/ub/physical_only requires device_identities");
+        }
         output = std::move(parsed);
         return Status::OK();
     }
@@ -870,6 +871,12 @@ struct UbParams {
                                          uint32_t& output) {
         return readPositive(config, "transports/ub/auto_import/eids_per_device",
                             1U, output);
+    }
+
+    // Pooled RM only opens physical devices. The legacy option continues to
+    // constrain selection for RC and unpooled RM configurations that use it.
+    [[nodiscard]] bool usePhysicalDevices() const {
+        return physical_only || pooledSendPoolRequested();
     }
 
     // W3 data-path gate (D-2): the pooled admission path is entered if and
@@ -1684,14 +1691,6 @@ inline Status resolveUbRuntimeMode(const UbParams& params,
         return reject(Status::InvalidArgument(
             "trans_mode=rm with jetty_pool/enable=true is rejected while "
             "jetty_pool/force_disable=true"));
-    }
-    // Pooled RM shares one Jetty set across endpoint incarnations, so it only
-    // runs on non-bonding devices: physical_only=true is a hard requirement
-    // and is rejected here instead of failing later at install time.
-    if (!params.physical_only) {
-        return reject(Status::InvalidArgument(
-            "trans_mode=rm with jetty_pool/enable=true requires "
-            "physical_only=true"));
     }
     if (reuse) {
         return reject(Status::InvalidArgument(

@@ -465,7 +465,6 @@ Status TransferEngineImpl::construct() {
 
     // Initialize transport selector
     transport_selector_ = std::make_unique<TransportSelector>(conf_);
-    transport_selector_->setTopology(topology_);
 
     // Check if legacy mode is enabled (use original getTransportType logic)
     bool legacy_mode = conf_->get("use_legacy_transport_selection", false);
@@ -522,6 +521,11 @@ Status TransferEngineImpl::construct() {
             transport_string += " ";
         }
     }
+    const auto& ub_transport = transport_list_[UB];
+    const char* virtual_ub_device =
+        ub_transport ? ub_transport->virtualDeviceName() : nullptr;
+    transport_selector_->setTopology(topology_,
+                                     virtual_ub_device ? virtual_ub_device : "");
 
     staging_proxy_ = std::make_unique<ProxyManager>(this);
 

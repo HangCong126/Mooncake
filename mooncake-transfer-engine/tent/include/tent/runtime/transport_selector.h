@@ -154,6 +154,7 @@ struct SelectionPolicy {
     // does not repeat a name lookup per request. ~0ULL means "all devices":
     // no device filter, no topology yet, or a filter that resolved to nothing.
     uint64_t resolved_device_mask{~0ULL};
+    bool allows_virtual_ub_device{true};
 };
 
 /**
@@ -186,7 +187,8 @@ class TransportSelector {
      * reports what did not resolve. Safe to call again if the topology is
      * replaced.
      */
-    void setTopology(std::shared_ptr<Topology> topology);
+    void setTopology(std::shared_ptr<Topology> topology,
+                     std::string virtual_ub_device = {});
 
     /**
      * @brief Select the best transport for a given context
@@ -238,6 +240,7 @@ class TransportSelector {
 
     std::shared_ptr<Config> config_;
     std::shared_ptr<Topology> topology_;
+    std::string virtual_ub_device_;
     std::vector<SelectionPolicy> policies_;
     bool force_tcp_{false};
     bool legacy_mode_{false};  // If true, skip selector and return empty result

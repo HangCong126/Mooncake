@@ -39,6 +39,10 @@
 
 #include "tent/transport/ub/device_selection.h"
 
+#ifdef TENT_UB_MOCK_ADAPTER
+#include "loopback_urma_adapter.h"
+#endif
+
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 #include <urma_api.h>
 #include <urma_ubagg.h>
@@ -2712,6 +2716,9 @@ class RealUrmaAdapter final : public UrmaAdapter {
 }  // namespace
 
 std::shared_ptr<UrmaAdapter> createDefaultUrmaAdapter() {
+#ifdef TENT_UB_MOCK_ADAPTER
+    if (mock::loopbackRequested()) return mock::createLoopbackUrmaAdapter();
+#endif
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
     return std::make_shared<RealUrmaAdapter>();
 #else

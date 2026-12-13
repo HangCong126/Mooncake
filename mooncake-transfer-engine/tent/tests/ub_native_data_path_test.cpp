@@ -1792,7 +1792,9 @@ TEST(UbNativeDataPathTest,
 }
 
 TEST(UbNativeDataPathTest, UbTransportRejectsPooledRmBeforeNativeAllocation) {
-    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    auto device = fakeDevice();
+    device.capabilities.transport_modes = 3;
+    auto adapter = std::make_shared<FakeUrmaAdapter>(device);
     auto topology = fakeTopology();
     auto control = std::make_shared<ControlService>("p2p", "", nullptr);
     uint16_t port = 0;
@@ -1800,14 +1802,13 @@ TEST(UbNativeDataPathTest, UbTransportRejectsPooledRmBeforeNativeAllocation) {
     const std::string segment_name =
         "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
 
-    // The pooled profile is structurally incomplete here (no physical_only
-    // identities): the config gate must fail closed before any native
-    // resource is allocated.
+    // Conflicting settings fail closed before any native resource is allocated.
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/jetty_pool/enable", true);
-    config->set("transports/ub/probe/enabled", true);
+    config->set("transports/ub/jetty_pool/force_disable", true);
+    setPhysicalOnlyIdentity(*config, device);
 
     UbTransport transport(adapter);
     std::string mutable_segment_name = segment_name;
@@ -3202,16 +3203,16 @@ TEST(UbRmPoolTest, RuntimeGateOpensAndStaysFailClosedOnMissingGuards) {
     ASSERT_TRUE(resolveUbRuntimeMode(params, mode).ok());
     EXPECT_EQ(mode, UbRuntimeMode::kRmPooled);
 
-    // Without physical_only the pooled profile fails closed: it never falls
-    // back to name-based device classification.
-    auto loose_config = std::make_shared<Config>();
-    loose_config->set("transports/ub/enable", true);
-    loose_config->set("transports/ub/trans_mode", "rm");
-    loose_config->set("transports/ub/jetty_pool/enable", true);
-    loose_config->set("transports/ub/probe/enabled", true);
-    UbParams loose_params;
-    ASSERT_TRUE(UbParams::FromConfig(*loose_config, loose_params).ok());
-    EXPECT_TRUE(resolveUbRuntimeMode(loose_params, mode).IsInvalidArgument());
+    // The pool switch alone selects physical-device routing for RM.
+    Config defaults;
+    defaults.set("transports/ub/trans_mode", "rm");
+    defaults.set("transports/ub/jetty_pool/enable", true);
+    UbParams derived;
+    ASSERT_TRUE(UbParams::FromConfig(defaults, derived).ok());
+    EXPECT_FALSE(derived.physical_only);
+    EXPECT_TRUE(derived.usePhysicalDevices());
+    ASSERT_TRUE(resolveUbRuntimeMode(derived, mode).ok());
+    EXPECT_EQ(mode, UbRuntimeMode::kRmPooled);
 
     // force_disable is the runtime brake: it overrides an otherwise
     // well-formed pooled request.
@@ -3270,7 +3271,6 @@ TEST(UbRmPoolTest, TransportRunsSelfReadWriteThroughPooledSendPool) {
     // Pooled RM requires the background executors. Install prefills the single
     // serving member and refill keeps that ceiling, so createJettyCalls below
     // only ever counts the endpoint Jetty on the hot path.
-    setPhysicalOnlyIdentity(*config, device);
 
     UbTransport transport(adapter);
     std::string mutable_segment_name = segment_name;
@@ -3278,6 +3278,7 @@ TEST(UbRmPoolTest, TransportRunsSelfReadWriteThroughPooledSendPool) {
         transport.install(mutable_segment_name, control, topology, config);
     ASSERT_TRUE(install_status.ok()) << install_status.ToString();
     EXPECT_EQ(adapter->openContextCalls(), 1U);
+    EXPECT_STREQ(transport.virtualDeviceName(), "reliable_dev");
 
     // S2: install synchronously prefills desired_serving pooled members; the
     // endpoint Jetty is still created lazily on first use.
@@ -3311,6 +3312,8 @@ TEST(UbRmPoolTest, TransportRunsSelfReadWriteThroughPooledSendPool) {
 
     Transport::SubBatchRef batch = nullptr;
     ASSERT_TRUE(transport.allocateSubBatch(batch, 3).ok());
+    // Physical NIC masks from the host do not route a virtual-device batch.
+    batch->device_mask = 0;
     Request request{};
     request.opcode = Request::WRITE;
     request.source = source.data();

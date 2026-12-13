@@ -423,8 +423,8 @@ TEST(TransferEngineConfigOverrideTest, LocalHostnameEnvOverridesMcTentConf) {
 // The historical rm_pool/rm_legacy spellings are rejected fail-closed with
 // migration guidance: pooling is an independent switch
 // (transports/ub/jetty_pool/enable or MC_URMA_JETTY_POOL_ENABLE), not a
-// transfer mode. physical_only is required only by the pooled RM runtime, so
-// the env var never forces it; device_identities (required by physical_only)
+// transfer mode. Pooled RM derives physical selection from its pool switch;
+// the env var never changes physical_only or device_identities, which
 // still come from MC_TENT_CONF; an unset/empty env keeps the JSON values; an
 // illegal value fails loadFromEnv with a clear error.
 TEST(TransferEngineConfigOverrideTest, UrmaTransModeEnvOverridesMcTentConf) {
@@ -499,7 +499,7 @@ TEST(TransferEngineConfigOverrideTest, UrmaTransModeRmKeepsJsonPoolChoice) {
 
 // MC_URMA_TRANS_MODE=rm must not clobber a pooled RM config selected by the
 // JSON config: the jetty_pool/send_pool/native_budget tuning survives the
-// env override, physical_only stays as configured (pooled RM requires it),
+// env override, physical_only stays as configured,
 // and the full gate resolves to pooled RM with the JSON values still
 // effective.
 TEST(TransferEngineConfigOverrideTest,

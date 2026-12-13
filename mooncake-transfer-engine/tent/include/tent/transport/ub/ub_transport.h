@@ -17,32 +17,18 @@
 #include "tent/transport/ub/probe_resources.h"
 #include "tent/transport/ub/probe_stats.h"
 
+namespace mooncake::ub_reliability {
+class Device;
+}  // namespace mooncake::ub_reliability
+
 namespace mooncake::tent {
 
 namespace ub {
 class UrmaAdapter;
-class ProbePeerCoordinator;
-class ProbeTopology;
-struct UbTask;
-class UbTaskTraceReporter;
-}  // namespace ub
-
-struct UbSubBatch final : public Transport::SubBatch {
-    std::vector<std::shared_ptr<ub::UbTask>> task_list;
-    size_t max_size{0};
-    // Set only while MC_TRANSFER_TRACE_MIN_BYTES enables task tracing.
-    std::shared_ptr<ub::UbTaskTraceReporter> trace_reporter;
-
-    size_t size() const override { return task_list.size(); }
-};
-
-// TENT-native UB transport. The implementation owns its task/slice scheduler,
-// endpoint store and URMA resources; it never converts requests to Classic TE
-// types or calls the Classic UbTransport/UbWorkerPool data path.
-namespace ub {
 class ProbePeerDescriptorSource;
 }  // namespace ub
 
+// Maps TENT transport batches and control-service calls to the UB device.
 class UbTransport final : public Transport {
    public:
     // probe_provider/probe_poster are the W1 seam for the pooling-side
@@ -85,6 +71,7 @@ class UbTransport final : public Transport {
     bool warmupMemory(void* addr, size_t length) override;
 
     const char* getName() const override { return "ub"; }
+    const char* virtualDeviceName() const override;
     double getEstimatedBandwidth() const override;
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const override;
     bool supportNotification() const override { return false; }
@@ -121,8 +108,7 @@ class UbTransport final : public Transport {
     [[nodiscard]] ub_reliability::DeviceStats reliableDeviceStats() const;
 
    private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<ub_reliability::Device> device_;
 };
 
 }  // namespace mooncake::tent

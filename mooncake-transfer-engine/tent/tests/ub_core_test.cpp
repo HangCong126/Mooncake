@@ -391,11 +391,9 @@ TEST(UbParamsTest, RuntimeMatrixRejectsInconsistentOrUnsupportedModes) {
     // Probing stays independent of the RM form as well.
     EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, true, true).ok());
 
-    // Pooled RM is physical-only: no bonding device may be selected.
-    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, true, false)
-                    .IsInvalidArgument());
-    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, false, false)
-                    .IsInvalidArgument());
+    // Pooled RM derives physical-only selection from the chosen runtime.
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, true, false).ok());
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, false, false).ok());
     // Pooling does not require probing to be enabled (M-3): the pooled data
     // path only needs the pool switch and the RM transport.
     EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, false, true).ok());

@@ -12,14 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "tent/runtime/segment_registry.h"
-
-#include <cassert>
-#include <set>
-
-#include "tent/common/status.h"
-#include "tent/common/utils/os.h"
-#include "tent/runtime/control_plane.h"
+#include "tent/runtime/segment.h"
 
 namespace mooncake {
 namespace tent {

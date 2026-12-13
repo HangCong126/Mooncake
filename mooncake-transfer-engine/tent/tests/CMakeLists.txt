@@ -990,6 +990,11 @@ if(USE_UB)
 
   # Engine-level UB run on the test-only loopback adapter (no UB hardware).
   if(USE_UB_MOCK)
+    add_executable(tent_ub_device_host_test ub_device_host_test.cpp)
+    target_link_libraries(tent_ub_device_host_test PRIVATE ub_reliability
+                                                         gtest_main)
+    add_test(NAME tent_ub_device_host_test COMMAND tent_ub_device_host_test)
+
     add_executable(tent_ub_loopback_engine_test ub_loopback_engine_test.cpp)
     target_link_libraries(tent_ub_loopback_engine_test PRIVATE gtest gtest_main
                                                                tent_link_group)

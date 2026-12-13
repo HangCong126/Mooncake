@@ -24,7 +24,6 @@
 
 #include "tent/transport/ub/cold_resolve_scheduler.h"
 
-#include "tent/runtime/platform.h"
 #include "tent/transport/ub/endpoint.h"
 #include "tent/transport/ub/device_selection.h"
 #include "tent/transport/ub/task_trace.h"
@@ -198,7 +197,7 @@ struct UbWorkers::BusinessRecord {
 UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
                      std::vector<UbContextPtr> contexts,
                      std::shared_ptr<Topology> local_topology,
-                     SegmentManager* segment_manager, UbBufferManager* buffers,
+                     SegmentLookup* segment_manager, UbBufferManager* buffers,
                      RailMonitor* rail_monitor, QuotaManager* quota,
                      UbParams params, EndpointResolver endpoint_resolver,
                      EndpointRetirer endpoint_retirer,
@@ -210,11 +209,13 @@ UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
                      std::shared_ptr<ControlExecutor> control_executor,
                      std::shared_ptr<UbPathRegistry> path_registry,
                      EndpointResolver cached_resolver,
-                     std::shared_ptr<AsyncColdResolveScheduler> cold_resolver)
+                     std::shared_ptr<AsyncColdResolveScheduler> cold_resolver,
+                     std::function<std::string(void*)> locate_memory)
     : adapter_(std::move(adapter)),
       contexts_(std::move(contexts)),
       local_topology_(std::move(local_topology)),
       segment_manager_(segment_manager),
+      locate_memory_(std::move(locate_memory)),
       buffers_(buffers),
       rail_monitor_(rail_monitor),
       quota_(quota),
@@ -222,13 +223,13 @@ UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
       endpoint_resolver_(std::move(endpoint_resolver)),
       endpoint_retirer_(std::move(endpoint_retirer)),
       local_device_failure_handler_(std::move(local_device_failure_handler)),
+      control_executor_(std::move(control_executor)),
       probe_manager_(probe_manager),
       probe_topology_(probe_topology),
       param_error_edges_(
           params_.probe.adjacency_policy.param_error_invalidate_threshold),
       local_access_error_edges_(params_.probe.failure_threshold),
       tombstones_(std::move(tombstones)),
-      control_executor_(std::move(control_executor)),
       path_registry_(std::move(path_registry)),
       cached_endpoint_resolver_(std::move(cached_resolver)),
       cold_resolver_(std::move(cold_resolver)) {
@@ -1830,9 +1831,10 @@ std::string UbWorkers::localLocationOf(const PendingSlice& pending) const {
     auto location = buffers_->localLocation(
         reinterpret_cast<uint64_t>(pending.slice->spec().local_address));
     if (!location.empty()) return location;
-    auto locations = Platform::getLoader().getLocation(
-        pending.slice->spec().local_address, 1, true);
-    if (!locations.empty()) return locations.front().location;
+    if (locate_memory_) {
+        location = locate_memory_(pending.slice->spec().local_address);
+        if (!location.empty()) return location;
+    }
     return kWildcardLocation;
 }
 

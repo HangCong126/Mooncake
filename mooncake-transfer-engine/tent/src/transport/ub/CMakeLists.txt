@@ -1,9 +1,17 @@
 if(USE_UB)
   file(GLOB TENT_UB_SOURCES CONFIGURE_DEPENDS "*.cpp")
-  add_library(tent_xport_ub STATIC ${TENT_UB_SOURCES})
-  target_link_libraries(tent_xport_ub PUBLIC tent_common Urma::urma)
+  set(TENT_UB_ADAPTER "${CMAKE_CURRENT_SOURCE_DIR}/ub_transport.cpp")
+  list(REMOVE_ITEM TENT_UB_SOURCES "${TENT_UB_ADAPTER}")
+  add_library(ub_reliability STATIC ${TENT_UB_SOURCES})
+  target_link_libraries(ub_reliability PUBLIC tent_common Urma::urma)
+  if(TARGET mooncake_common)
+    target_link_libraries(ub_reliability PRIVATE mooncake_common)
+  endif()
+
+  add_library(tent_xport_ub STATIC "${TENT_UB_ADAPTER}")
+  target_link_libraries(tent_xport_ub PUBLIC ub_reliability)
   if(URMA_LIBRARY)
-    target_compile_definitions(tent_xport_ub PRIVATE TENT_HAS_REAL_URMA=1)
+    target_compile_definitions(ub_reliability PRIVATE TENT_HAS_REAL_URMA=1)
   endif()
   # BONDP bonding control is always compiled: FindUrma.cmake requires the
   # bonding headers (urma_ubagg.h) for every USE_UB build and puts them on
@@ -29,10 +37,10 @@ if(USE_UB)
   # only when USE_UB_MOCK=ON, so normal builds are unchanged.
   if(USE_UB_MOCK)
     set(TENT_UB_MOCK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/ub_mock)
-    target_sources(tent_xport_ub
+    target_sources(ub_reliability
                    PRIVATE ${TENT_UB_MOCK_DIR}/loopback_urma_adapter.cpp)
-    target_include_directories(tent_xport_ub PUBLIC ${TENT_UB_MOCK_DIR})
-    target_compile_definitions(tent_xport_ub PRIVATE TENT_UB_MOCK_ADAPTER=1)
+    target_include_directories(ub_reliability PUBLIC ${TENT_UB_MOCK_DIR})
+    target_compile_definitions(ub_reliability PRIVATE TENT_UB_MOCK_ADAPTER=1)
     message(WARNING "USE_UB_MOCK is ON: TENT UB includes a test-only "
                     "loopback adapter (MC_TENT_UB_MOCK=1 enables it)")
   endif()
