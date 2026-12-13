@@ -105,6 +105,15 @@ QuotaAvailability QuotaManager::availability(const UbPostPath& path,
     return availabilityLocked(path, bytes, wrs);
 }
 
+void QuotaManager::readAvailability(std::span<const UbPostPath> paths,
+                                    uint64_t bytes,
+                                    std::span<QuotaAvailability> output) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t index = 0; index < paths.size(); ++index) {
+        output[index] = availabilityLocked(paths[index], bytes, 1);
+    }
+}
+
 std::optional<QuotaReservation> QuotaManager::tryAcquireLocked(
     const UbPostPath& path, uint64_t bytes, uint64_t wrs,
     bool count_aggregate_reject) {

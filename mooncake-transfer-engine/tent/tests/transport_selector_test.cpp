@@ -2010,6 +2010,12 @@ TEST(TransportSelectorTest, VirtualUbDeviceOwnsPhysicalRouting) {
     const auto rdma_path = shared.select(ctx, transports, 1);
     EXPECT_EQ(rdma_path.transport, RDMA);
     EXPECT_EQ(rdma_path.device_mask, 1ULL << 1);
+    EXPECT_EQ(shared.select(ctx, transports, 0, UB).transport, UB);
+    EXPECT_EQ(shared.select(ctx, transports, 1, UB).transport, RDMA);
+    ub->setDramToDram(false);
+    EXPECT_EQ(shared.select(ctx, transports, 0, UB).transport, UNSPEC);
+    EXPECT_EQ(shared.select(ctx, transports).transport, RDMA);
+    ub->setDramToDram(true);
 
     TransportSelector bonding(config({"bonding0"}));
     bonding.setTopology(topology);
@@ -2018,6 +2024,7 @@ TEST(TransportSelectorTest, VirtualUbDeviceOwnsPhysicalRouting) {
     EXPECT_EQ(legacy_path.device_mask, 1ULL << 2);
     bonding.setTopology(topology, "reliable_dev");
     EXPECT_NE(bonding.select(ctx, transports).transport, UB);
+    EXPECT_EQ(bonding.select(ctx, transports, 0, UB).transport, UNSPEC);
 
     TransportSelector unpinned(config({}));
     unpinned.setTopology(topology, "reliable_dev");

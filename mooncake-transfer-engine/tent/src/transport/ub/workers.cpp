@@ -5,10 +5,12 @@
 #include "tent/transport/ub/workers.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -734,6 +736,7 @@ Status UbWorkers::submitBatch(const std::vector<UbTask::Ptr>& tasks,
         } else {
             try {
                 for (const auto& task : tasks) {
+                    bool trace_first_enqueue = task->traceEnabled();
                     const int priority = std::clamp(task->request().priority,
                                                     static_cast<int>(PRIO_HIGH),
                                                     static_cast<int>(PRIO_LOW));
@@ -751,7 +754,12 @@ Status UbWorkers::submitBatch(const std::vector<UbTask::Ptr>& tasks,
                                            task->request().target_id,
                                            task->request().opcode};
                         entry.submit_ns = steadyNowNs();
+                        const auto submit_ns = entry.submit_ns;
                         queues_[priority].push_back(std::move(entry));
+                        if (trace_first_enqueue) {
+                            task->noteFirstEnqueue(submit_ns);
+                            trace_first_enqueue = false;
+                        }
                         ++inserted_counts[priority];
                         ++inserted_count;
                         ++queued_;
@@ -1331,6 +1339,9 @@ void UbWorkers::logBusinessSummary(uint64_t now_ns) {
               << ",pool=" << stats.defer_epoch_wakeup[2]
               << ",path=" << stats.defer_epoch_wakeup[3]
               << "] repark=" << stats.defer_reflow_repark
+              << " defer_raced=" << stats.defer_bucket_snapshot_retry
+              << " retry_enqueued="
+              << retry_enqueued_.load(std::memory_order_relaxed)
               << " k_wait=" << stats.task_K_wait
               << " lease{try=" << stats.pool_lease_attempts
               << ",miss=" << stats.pool_lease_misses
@@ -1634,6 +1645,7 @@ void UbWorkers::enqueueRetry(const PendingSlice& pending) {
         pending.slice->requestCancellation();
         return;
     }
+    retry_enqueued_.fetch_add(1, std::memory_order_relaxed);
     queue_cv_.notify_one();
 }
 
@@ -2700,7 +2712,6 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                                      DeferPlan& plan,
                                      UbPathVersion& path_version,
                                      bool& table_only) {
-    using Paths = ub_reliability::ReadyPaths<ReadyPath>;
     const auto& table = route.metadata->ready_paths;
     const uint64_t endpoint_epoch =
         ready_path_epoch_.load(std::memory_order_acquire);
@@ -2759,25 +2770,13 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                 pool_busy = true;
                 return std::nullopt;
             }
-            const auto capacity = quota_->availability(edge.path, length);
-            if (!capacity.can_acquire) {
-                quota_busy = true;
-                return std::nullopt;
-            }
-            const auto rail = rail_monitor_->statsIfPresent(edge.path, now);
             return Choice{
                 &edge, std::move(candidate),
                 UbPathSelectionScore{
                     .quota_available = true,
                     .topology_rank = edge.topology_rank,
-                    .normalized_inflight = capacity.normalized_inflight,
-                    .normalized_quota_wrs = capacity.normalized_outstanding_wrs,
                     .path_inflight_wrs = load.path_wrs,
                     .path_inflight_bytes = load.path_bytes,
-                    .has_bandwidth_sample =
-                        rail.ewma_bandwidth_bytes_per_second >= 0.0,
-                    .ewma_bandwidth_bytes_per_second =
-                        rail.ewma_bandwidth_bytes_per_second,
                     .retry_order =
                         (edge.rail_index + edge.rail_count -
                          retry % edge.rail_count) % edge.rail_count,
@@ -2786,13 +2785,66 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
                     .target_inflight_wrs = load.target_wrs,
                     .target_inflight_bytes = load.target_bytes}};
         };
-        const auto better = [](const Choice& lhs, const Choice& rhs) {
-            return betterUbPathScore(lhs.score, rhs.score);
+        const auto pick = [&]() {
+            // Bound the work under each shared lock. Larger graphs are read
+            // in chunks and compared with the same best-so-far score.
+            constexpr size_t kReadBatch = 8;
+            std::array<Choice, kReadBatch> choices;
+            std::array<UbPostPath, kReadBatch> paths;
+            std::array<QuotaAvailability, kReadBatch> capacity;
+            std::array<double, kReadBatch> bandwidth;
+            std::optional<Choice> best;
+            size_t count = 0;
+            const auto rank = [&] {
+                if (count == 0) return;
+                quota_->readAvailability(std::span(paths).first(count), length,
+                                         std::span(capacity).first(count));
+                size_t eligible = 0;
+                for (size_t index = 0; index < count; ++index) {
+                    if (!capacity[index].can_acquire) {
+                        quota_busy = true;
+                        continue;
+                    }
+                    auto& choice = choices[index];
+                    choice.score.normalized_inflight =
+                        capacity[index].normalized_inflight;
+                    choice.score.normalized_quota_wrs =
+                        capacity[index].normalized_outstanding_wrs;
+                    paths[eligible] = choice.edge->path;
+                    if (eligible != index) choices[eligible] = std::move(choice);
+                    ++eligible;
+                }
+                if (eligible == 0) return;
+                rail_monitor_->readBandwidth(
+                    std::span(paths).first(eligible), now,
+                    std::span(bandwidth).first(eligible));
+                for (size_t index = 0; index < eligible; ++index) {
+                    auto& choice = choices[index];
+                    choice.score.has_bandwidth_sample = bandwidth[index] >= 0.0;
+                    choice.score.ewma_bandwidth_bytes_per_second =
+                        bandwidth[index];
+                    if (!best || betterUbPathScore(choice.score, best->score)) {
+                        best = std::move(choice);
+                    }
+                }
+            };
+            for (const auto& edge : graph->edges) {
+                auto choice = evaluate(edge);
+                if (!choice) continue;
+                paths[count] = edge.path;
+                choices[count] = std::move(*choice);
+                if (++count == kReadBatch) {
+                    rank();
+                    count = 0;
+                }
+            }
+            rank();
+            return best;
         };
         // Retry the table once if another posting lane wins the reservation
         // after scoring. A single raced edge must not stall a free alternate.
         for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto best = Paths::select<Choice>(*graph, evaluate, better);
+            const auto best = pick();
             if (!best) break;
             if (auto acquired = quota_->tryAcquire(best->edge->path, length)) {
                 endpoint = best->endpoint;
@@ -3369,7 +3421,11 @@ void UbWorkers::processPendingPooled(
                                  attempt.slice_id, attempt.attempt};
     LeaseWithCredit leased;
     pool_lease_attempts_.fetch_add(1, std::memory_order_relaxed);
+    SpDiag::PerfPoint lease_point(PerfKey::SD_TENT_POOL_LEASE,
+                                 SpDiag::PerfLevel::MODULE);
+    lease_point.Start();
     const Status lease_status = pool->tryLease(pool_key, attempt_key, leased);
+    lease_point.End(lease_status.ok() ? 0 : -1);
     if (!lease_status.ok()) {
         // Quota, endpoint counter and the K slot are already held: undo them in
         // reverse order before deciding what the attempt becomes.

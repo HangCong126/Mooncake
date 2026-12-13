@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <span>
 #include <glog/logging.h>
 
 namespace mooncake {
@@ -597,13 +598,24 @@ SelectionResult TransportSelector::select(
     if (transport_index < 0) return result;
     const int original_index = transport_index;
 
-    auto candidates = reorderWithHint(raw, hint);
-    if (!candidates) return result;  // UNSPEC -> task FAILED downstream
+    const bool virtual_ub_mode = hasVirtualUbDevice();
+    std::span<const TransportType> candidates(raw);
+    std::optional<std::vector<TransportType>> reordered;
+    if (virtual_ub_mode && hint == UB && transport_index == 0) {
+        // A pinned primary must be authorized and usable. The normal loop
+        // rejects it if unavailable, so there is no fallback to enumerate.
+        if (std::find(raw.begin(), raw.end(), UB) == raw.end()) return result;
+        candidates = std::span(&hint, 1);
+    } else if (!virtual_ub_mode || hint != UNSPEC) {
+        reordered = reorderWithHint(raw, hint);
+        if (!reordered) return result;
+        candidates = std::span(*reordered);
+    }
 
     const bool has_hint = (hint != UNSPEC);
-    for (size_t i = 0; i < candidates->size(); ++i) {
-        TransportType type = (*candidates)[i];
-        const bool virtual_ub = type == UB && !virtual_ub_device_.empty();
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        TransportType type = candidates[i];
+        const bool virtual_ub = type == UB && virtual_ub_mode;
         if ((virtual_ub && !matching_policy->allows_virtual_ub_device) ||
             !isTransportAvailable(type, context, available_transports)) {
             // The pinned hint at slot 0 must be available; if it isn't,

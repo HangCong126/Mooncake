@@ -15,6 +15,7 @@
 #include "tent/runtime/transfer_engine_impl.h"
 #include "mooncake_logging.h"
 #include "tent/runtime/control_plane.h"
+#include "transfer_spdiag.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1581,6 +1582,11 @@ Status TransferEngineImpl::validateTransportHint(const Request& req,
 
 SelectionResult TransferEngineImpl::getTransportType(const Request& request,
                                                      int transport_index) {
+    const bool measure = transport_selector_ &&
+                         transport_selector_->hasVirtualUbDevice() &&
+                         mooncake::transfer_diag::enabled();
+    const auto route_started = measure ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
     bool device_direct = false;
     auto result =
         planTransport(request, transport_index, true, true, &device_direct);
@@ -1590,6 +1596,13 @@ SelectionResult TransferEngineImpl::getTransportType(const Request& request,
     // host stage buffers can be carried by any host-DRAM transport.
     if (result.transport == UNSPEC && device_direct)
         result = planTransport(request, transport_index, false, true, nullptr);
+    if (measure && result.transport == UB) {
+        const auto elapsed = std::chrono::steady_clock::now() - route_started;
+        mooncake::transfer_diag::record(
+            PerfKey::SD_TENT_RELIABLE_HOST_ROUTE,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
+                .count());
+    }
     return result;
 }
 

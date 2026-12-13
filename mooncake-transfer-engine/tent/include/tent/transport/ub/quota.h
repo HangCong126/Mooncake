@@ -20,6 +20,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -128,6 +129,10 @@ class QuotaManager {
     [[nodiscard]] QuotaAvailability availability(const UbPostPath& path,
                                                  uint64_t bytes,
                                                  uint64_t wrs = 1) const;
+    // Writes one result per path in order. The caller supplies equally sized
+    // spans so the posting worker can use stack storage.
+    void readAvailability(std::span<const UbPostPath> paths, uint64_t bytes,
+                          std::span<QuotaAvailability> output) const;
 
     // The first release returns true. Releasing the same token again is a
     // harmless no-op and returns false; usage can never underflow.

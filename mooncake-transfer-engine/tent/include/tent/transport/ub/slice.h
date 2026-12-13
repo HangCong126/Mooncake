@@ -787,6 +787,14 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     // Must be called before the task is submitted to the workers.
     void enableTrace() { trace_enabled_ = true; }
     [[nodiscard]] bool traceEnabled() const { return trace_enabled_; }
+    void noteFirstEnqueue(uint64_t now_ns) {
+        uint64_t unset = 0;
+        first_enqueue_ns_.compare_exchange_strong(unset, now_ns,
+                                                  std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t firstEnqueueNs() const {
+        return first_enqueue_ns_.load(std::memory_order_relaxed);
+    }
     void setLogContext(uint64_t trace_id, bool sampled) {
         log_trace_id_ = trace_id;
         diagnostics_sampled_ = sampled;
@@ -971,6 +979,7 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     uint64_t terminal_ns_{0};
     TerminalCallback terminal_callback_;
     bool trace_enabled_{false};
+    std::atomic<uint64_t> first_enqueue_ns_{0};
     uint64_t log_trace_id_{0};
     bool diagnostics_sampled_{false};
     std::string trace_local_location_;

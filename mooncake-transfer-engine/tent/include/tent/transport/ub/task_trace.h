@@ -82,13 +82,11 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
     const auto snap = task.snapshot();
     mooncake::transfer_diag::interval(PerfKey::SD_TENT_TASK, snap.created_ns,
                                       snap.terminal_ns);
-    uint64_t first = 0, last = 0;
+    uint64_t last = 0;
     for (const auto& slice : task.slices()) {
         const auto s = slice->snapshot();
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_SLICE, s.created_ns,
                                           s.terminal_ns);
-        if (s.queued_ns)
-            first = first ? std::min(first, s.queued_ns) : s.queued_ns;
         last = std::max(last, s.terminal_ns);
         mooncake::transfer_diag::interval(PerfKey::SD_TENT_SUBMITBUILD,
                                           s.created_ns, s.submit_started_ns);
@@ -150,7 +148,7 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
                                           s.rail_recorded_ns, s.terminal_ns);
     }
     mooncake::transfer_diag::interval(PerfKey::SD_TENT_BUILD, snap.created_ns,
-                                      first);
+                                      task.firstEnqueueNs());
     mooncake::transfer_diag::interval(PerfKey::SD_TENT_FINALIZE, last,
                                       snap.terminal_ns);
     mooncake::transfer_diag::taskEdges(batch, snap.created_ns,
@@ -208,7 +206,7 @@ inline std::string formatUbTaskTrace(
     std::vector<uint64_t> cqh_wait, cqh_inflight, cqh_release, cqh_rail,
         cqh_resolve;
     std::vector<uint64_t> rel_endpoint, rel_quota, rel_notify;
-    uint64_t first_queued = 0, first_post = 0, last_post = 0;
+    uint64_t first_post = 0, last_post = 0;
     uint64_t first_complete = 0, last_complete = 0;
     uint64_t retries = 0, defers = 0;
     size_t slice_size = 0;
@@ -288,9 +286,6 @@ inline std::string formatUbTaskTrace(
             cqh_resolve.push_back(
                 delta(item.rail_recorded_ns, item.terminal_ns));
         }
-        first_queued = first_queued == 0
-                           ? item.queued_ns
-                           : std::min(first_queued, item.queued_ns);
         first_post = first_post == 0 ? item.posted_ns
                                      : std::min(first_post, item.posted_ns);
         last_post = std::max(last_post, item.posted_ns);
@@ -333,7 +328,7 @@ inline std::string formatUbTaskTrace(
         << " first_post_ns=" << first_post
         << " last_complete_ns=" << last_complete << " completion_finalize_us="
         << us(delta(last_complete, snapshot.terminal_ns))
-        << " build_us=" << since_start(first_queued)
+        << " build_us=" << since_start(task.firstEnqueueNs())
         << " first_post_us=" << since_start(first_post)
         << " last_post_us=" << since_start(last_post)
         << " first_complete_us=" << since_start(first_complete)

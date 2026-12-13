@@ -217,6 +217,7 @@ class TransportSelector {
     bool isLegacyMode() const { return legacy_mode_; }
 
     bool isForceTcp() const { return force_tcp_; }
+    bool hasVirtualUbDevice() const { return !virtual_ub_device_.empty(); }
 
     static std::optional<std::vector<TransportType>> reorderWithHint(
         const std::vector<TransportType>& raw, TransportType hint);

@@ -751,6 +751,7 @@ class UbWorkers final : public gate::Sink {
     std::array<std::atomic<uint64_t>, kDeferReasonCount> defer_epoch_wakeup_{};
     std::atomic<uint64_t> defer_reflow_repark_{0};
     std::atomic<uint64_t> defer_bucket_snapshot_retry_{0};
+    std::atomic<uint64_t> retry_enqueued_{0};
     std::atomic<uint64_t> reflow_requeued_{0};
     std::atomic<uint64_t> reflow_cancelled_{0};
     std::atomic<uint64_t> task_K_wait_{0};

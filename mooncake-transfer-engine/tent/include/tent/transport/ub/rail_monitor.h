@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -126,6 +127,10 @@ class RailMonitor {
     // advances the time watermark and cooldown state of a rail that does exist.
     [[nodiscard]] RailStats statsIfPresent(const UbPostPath& path,
                                            uint64_t now_ns = 0);
+    // Writes one bandwidth sample per path in order, or -1 for an unknown
+    // rail. The caller supplies equally sized spans.
+    void readBandwidth(std::span<const UbPostPath> paths, uint64_t now_ns,
+                       std::span<double> output);
     // Creates the rail on demand, so the returned stats always reflect a real
     // entry.
     [[nodiscard]] RailStats stats(const UbPostPath& path, uint64_t now_ns = 0);

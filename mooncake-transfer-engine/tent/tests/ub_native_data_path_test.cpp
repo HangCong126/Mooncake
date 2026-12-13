@@ -1698,7 +1698,7 @@ TEST(UbNativeDataPathTest, SingleWrReadTimeoutFenceRetriesUnderBudget) {
 
     harness.adapter->holdNextCompletion();
     harness.adapter->dropQuiesceCompletions();
-    auto task = harness.submit(1, Request::READ);
+    auto task = harness.submit(1, Request::READ, true);
     ASSERT_NE(task, nullptr)
         << "failed to submit the single-READ task; " << harness.diagnostics();
     ASSERT_TRUE(
@@ -1719,6 +1719,10 @@ TEST(UbNativeDataPathTest, SingleWrReadTimeoutFenceRetriesUnderBudget) {
         << "payload mismatch after the READ timeout retry; " << snapshot();
     EXPECT_GE(harness.adapter->quiesceCalls(), 1U)
         << "provider-lost WR was never fenced; " << snapshot();
+    const auto slice = task->slices().front()->snapshot();
+    EXPECT_GE(task->firstEnqueueNs(), task->snapshot().created_ns);
+    EXPECT_LT(task->firstEnqueueNs(), slice.queued_ns)
+        << "a retry must not overwrite the task's first submission time";
 
     EXPECT_EQ(harness.workers->inflightCount(), 0U) << snapshot();
     EXPECT_EQ(harness.context->outstandingWrs(), 0U) << snapshot();
