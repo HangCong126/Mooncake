@@ -13,11 +13,11 @@
 #include <utility>
 #include <vector>
 
-#include "tent/transport/ub/buffers.h"
-#include "tent/transport/ub/context.h"
-#include "tent/transport/ub/endpoint.h"
-#include "tent/transport/ub/endpoint_store.h"
-#include "tent/transport/ub/topology_attrs.h"
+#include "ub_reliability/buffers.h"
+#include "ub_reliability/context.h"
+#include "ub_reliability/endpoint.h"
+#include "ub_reliability/endpoint_store.h"
+#include "ub_reliability/topology_attrs.h"
 
 namespace mooncake::tent::ub {
 namespace {

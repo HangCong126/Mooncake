@@ -30,6 +30,7 @@ endif()
 option(TENT_METRICS_ENABLED "Enable TENT metrics collection" OFF)
 
 set(TENT_REPOSITORY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(UB_RELIABILITY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ub-reliability")
 execute_process(
   COMMAND git rev-parse HEAD
   WORKING_DIRECTORY "${TENT_REPOSITORY_ROOT}"

@@ -15,9 +15,9 @@
 #include <vector>
 
 #include "tent/common/config.h"
-#include "tent/transport/ub/params.h"
-#include "tent/transport/ub/post_scheduler.h"
-#include "tent/transport/ub/slice.h"
+#include "ub_reliability/params.h"
+#include "ub_reliability/post_scheduler.h"
+#include "ub_reliability/slice.h"
 
 namespace mooncake::tent::ub {
 namespace {

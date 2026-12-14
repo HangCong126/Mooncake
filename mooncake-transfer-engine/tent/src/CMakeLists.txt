@@ -193,6 +193,10 @@ if(USE_SUNRISE)
 endif()
 
 add_subdirectory(common)
+add_subdirectory("${UB_RELIABILITY_DIR}"
+                 "${CMAKE_CURRENT_BINARY_DIR}/ub-reliability")
+# The control plane and topology also use shared UB descriptors with USE_UB=OFF.
+target_link_libraries(tent_interface INTERFACE ub_reliability_headers)
 add_subdirectory(rpc)
 add_subdirectory(metastore)
 add_subdirectory(runtime)

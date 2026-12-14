@@ -22,7 +22,7 @@
 
 #include "tent/runtime/platform.h"
 #ifdef USE_UB
-#include "tent/transport/ub/topology_attrs.h"
+#include "ub_reliability/topology_attrs.h"
 #endif
 
 namespace mooncake::tent {

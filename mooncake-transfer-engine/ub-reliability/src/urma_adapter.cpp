@@ -1,0 +1,2770 @@
+#include "transfer_spdiag.h"
+// Copyright 2026 KVCache.AI
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "ub_reliability/urma_adapter.h"
+#include "mooncake_logging.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <glog/logging.h>
+
+#include "ub_reliability/device_selection.h"
+
+#ifdef TENT_UB_MOCK_ADAPTER
+#include "loopback_urma_adapter.h"
+#endif
+
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+#include <urma_api.h>
+#include <urma_ubagg.h>
+#endif
+
+namespace mooncake {
+namespace tent {
+namespace ub {
+namespace {
+
+// Counts RESET requests refused because the Jetty was not in the ERROR state
+// with a proven flush fence. See jettyResetStateViolations().
+std::atomic<uint64_t>& resetStateViolations() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+}  // namespace
+
+uint64_t jettyResetStateViolations() {
+    return resetStateViolations().load(std::memory_order_relaxed);
+}
+
+void resetJettyResetStateViolations() {
+    resetStateViolations().store(0, std::memory_order_relaxed);
+}
+
+namespace {
+
+
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+static_assert(kUrmaTransportModeRm == URMA_TM_RM);
+static_assert(kUrmaTransportModeRc == URMA_TM_RC);
+static_assert(kUrmaTransportModeUm == URMA_TM_UM);
+static_assert(kUrmaMaxPriority == URMA_MAX_PRIORITY);
+static_assert(kUrmaPriorityCount == URMA_MAX_PRIORITY_CNT);
+static_assert(kUrmaTargetTypeJetty == URMA_JETTY);
+static_assert(kUrmaTpTypeCtp == URMA_CTP);
+static_assert(kUrmaTpTypeCtpMask == (1U << URMA_CTP));
+#endif
+
+constexpr char kUnavailableMessage[] =
+    "native TENT UB is unavailable because this build has no liburma";
+
+class UnavailableUrmaAdapter final : public UrmaAdapter {
+   public:
+    bool available() const noexcept override { return false; }
+    uint32_t nativeApiVersion() const noexcept override { return 0; }
+    size_t nativeSegmentDescriptorSize() const noexcept override { return 0; }
+
+    Status initialize() override { return unavailable(); }
+    Status shutdown() override { return Status::OK(); }
+
+    Status discoverDevices(std::vector<DeviceInfo>& devices) override {
+        devices.clear();
+        return unavailable();
+    }
+
+    Status openContext(const DeviceInfo&, ContextPtr& context) override {
+        context.reset();
+        return unavailable();
+    }
+
+    Status closeContext(ContextPtr& context) override {
+        context.reset();
+        return Status::OK();
+    }
+
+    Status createJfc(const ContextPtr&, const JfcOptions&,
+                     JfcPtr& jfc) override {
+        jfc.reset();
+        return unavailable();
+    }
+
+    Status deleteJfc(JfcPtr& jfc) override {
+        jfc.reset();
+        return Status::OK();
+    }
+
+    Status registerLocalSegment(const ContextPtr&, uint64_t, size_t,
+                                const SegmentOptions&,
+                                LocalSegmentPtr& segment) override {
+        segment.reset();
+        return unavailable();
+    }
+
+    Status unregisterLocalSegment(LocalSegmentPtr& segment) override {
+        segment.reset();
+        return Status::OK();
+    }
+
+    Status importRemoteSegment(const ContextPtr&, const SegmentDescriptor&,
+                               const SegmentOptions&,
+                               RemoteSegmentPtr& segment) override {
+        segment.reset();
+        return unavailable();
+    }
+
+    Status unimportRemoteSegment(RemoteSegmentPtr& segment) override {
+        segment.reset();
+        return Status::OK();
+    }
+
+    Status createJetty(const ContextPtr&, const JfcPtr&, const JettyOptions&,
+                       JettyPtr& jetty) override {
+        jetty.reset();
+        return unavailable();
+    }
+
+    Status deleteJetty(JettyPtr& jetty) override {
+        jetty.reset();
+        return Status::OK();
+    }
+
+    Status bindJetty(const JettyPtr&, const RemoteJettyInfo&) override {
+        return unavailable();
+    }
+
+    Status unbindJetty(const JettyPtr& jetty) override {
+        return jetty ? unavailable() : Status::OK();
+    }
+
+    Status resetJetty(const JettyPtr& jetty) override {
+        return jetty ? unavailable() : Status::OK();
+    }
+
+    Status quiesceJetty(const JettyPtr& jetty, uint32_t,
+                        std::vector<Completion>& completions) override {
+        completions.clear();
+        return jetty ? unavailable() : Status::OK();
+    }
+
+    Status modifyJettyError(const JettyPtr& jetty, uint64_t) override {
+        return jetty ? unavailable() : Status::OK();
+    }
+
+    EntityMarkerKind classifyEntityMarker(const Completion&) const override {
+        return EntityMarkerKind::kNone;
+    }
+
+    Status flushJettyOnce(const JettyPtr& jetty,
+                          std::vector<Completion>& out) override {
+        out.clear();
+        return jetty ? unavailable() : Status::OK();
+    }
+
+    Status finishDrain(const JettyPtr& jetty) override {
+        return jetty ? unavailable() : Status::OK();
+    }
+
+    DeleteOutcome deleteJettyWithOutcome(JettyPtr& jetty) override {
+        DeleteOutcome outcome;
+        outcome.status = deleteJetty(jetty);
+        outcome.kind = outcome.status.ok() ? DeleteOutcome::Kind::kConsumed
+                                           : DeleteOutcome::Kind::kUnknown;
+        return outcome;
+    }
+
+    Status post(const JettyPtr&, const std::vector<WorkRequest>&,
+                size_t& posted_count) override {
+        posted_count = 0;
+        return unavailable();
+    }
+
+    Status poll(const JfcPtr&, size_t,
+                std::vector<Completion>& completions) override {
+        completions.clear();
+        return unavailable();
+    }
+
+   private:
+    static Status unavailable() {
+        return Status::NotImplemented(kUnavailableMessage);
+    }
+};
+
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+
+// URMA_API_VERSION is a 64-bit macro while the segment descriptor wire field
+// is 32 bits. Keep the single narrowing conversion next to the provider so the
+// publisher and the importer compare the same value.
+constexpr uint32_t kUrmaApiVersionWire =
+    static_cast<uint32_t>(URMA_API_VERSION);
+
+Status nativeError(const char* operation, int native_status) {
+    return Status::InternalError(std::string(operation) +
+                                 " failed with URMA status " +
+                                 std::to_string(native_status));
+}
+
+Status nativePointerError(const char* operation) {
+    const int native_status = errno == 0 ? URMA_FAIL : errno;
+    return nativeError(operation, native_status);
+}
+
+Status invalidHandle(const char* handle_name) {
+    return Status::InvalidArgument(std::string("invalid ") + handle_name +
+                                   " handle");
+}
+
+bool checkedRangeContains(uint64_t base, uint64_t range_length,
+                          uint64_t address, uint64_t requested_length) {
+    if (requested_length == 0 || address < base) return false;
+    const uint64_t offset = address - base;
+    return offset <= range_length && requested_length <= range_length - offset;
+}
+
+bool isAllZero(const urma_eid_t& eid) {
+    for (uint8_t byte : eid.raw) {
+        if (byte != 0) return false;
+    }
+    return true;
+}
+
+std::string formatEid(const urma_eid_t& eid) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(39);
+    for (size_t i = 0; i < URMA_EID_SIZE; ++i) {
+        if (i != 0 && i % 2 == 0) result.push_back(':');
+        result.push_back(kHex[(eid.raw[i] >> 4) & 0x0f]);
+        result.push_back(kHex[eid.raw[i] & 0x0f]);
+    }
+    return result;
+}
+
+int decodeHexDigit(char value) {
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+    return -1;
+}
+
+bool parseEid(std::string_view encoded, urma_eid_t& eid) {
+    // Canonical URMA EID form is eight groups of four hex digits.
+    if (encoded.size() != 39) return false;
+
+    urma_eid_t parsed{};
+    size_t cursor = 0;
+    for (size_t byte_index = 0; byte_index < URMA_EID_SIZE; ++byte_index) {
+        if (byte_index != 0 && byte_index % 2 == 0) {
+            if (cursor >= encoded.size() || encoded[cursor] != ':') {
+                return false;
+            }
+            ++cursor;
+        }
+        if (cursor + 2 > encoded.size()) return false;
+        const int high = decodeHexDigit(encoded[cursor]);
+        const int low = decodeHexDigit(encoded[cursor + 1]);
+        if (high < 0 || low < 0) return false;
+        parsed.raw[byte_index] = static_cast<uint8_t>((high << 4) | low);
+        cursor += 2;
+    }
+    if (cursor != encoded.size()) return false;
+    eid = parsed;
+    return true;
+}
+
+std::string encodeHex(const void* data, size_t length) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    std::string result;
+    result.resize(length * 2);
+    for (size_t i = 0; i < length; ++i) {
+        result[i * 2] = kHex[(bytes[i] >> 4) & 0x0f];
+        result[i * 2 + 1] = kHex[bytes[i] & 0x0f];
+    }
+    return result;
+}
+
+bool decodeHex(std::string_view encoded, void* output, size_t output_size) {
+    if (output == nullptr || encoded.size() != output_size * 2) return false;
+    auto* bytes = static_cast<uint8_t*>(output);
+    for (size_t i = 0; i < output_size; ++i) {
+        const int high = decodeHexDigit(encoded[i * 2]);
+        const int low = decodeHexDigit(encoded[i * 2 + 1]);
+        if (high < 0 || low < 0) return false;
+        bytes[i] = static_cast<uint8_t>((high << 4) | low);
+    }
+    return true;
+}
+
+std::string boundedString(const char* value, size_t capacity) {
+    return std::string(value, strnlen(value, capacity));
+}
+
+DeviceCapabilities convertCapabilities(const urma_device_attr_t& attr) {
+    DeviceCapabilities result;
+    result.max_jfc = attr.dev_cap.max_jfc;
+    result.max_jfc_depth = attr.dev_cap.max_jfc_depth;
+    result.max_jfr_depth = attr.dev_cap.max_jfr_depth;
+    result.max_jetty = attr.dev_cap.max_jetty;
+    result.max_jetty_depth = attr.dev_cap.max_jfs_depth;
+    result.max_send_sge = attr.dev_cap.max_jfs_sge;
+    result.max_remote_sge = attr.dev_cap.max_jfs_rsge;
+    result.max_message_size = attr.dev_cap.max_msg_size;
+    result.max_read_size = attr.dev_cap.max_read_size;
+    result.max_write_size = attr.dev_cap.max_write_size;
+    result.feature_flags = attr.dev_cap.feature.value;
+    result.transport_modes = attr.dev_cap.trans_mode;
+    result.rm_tp_cap = attr.dev_cap.rm_tp_cap.value;
+    for (size_t i = 0; i < kUrmaPriorityCount; ++i) {
+        result.priority_tp_type_masks[i] =
+            attr.dev_cap.priority_info[i].tp_type.value;
+    }
+    return result;
+}
+
+bondp_bonding_mode_t nativeBondingMode(BondingMode mode) {
+    switch (mode) {
+        case BondingMode::kBalance: return BONDP_BONDING_MODE_BALANCE;
+        case BondingMode::kStandalone:
+            return BONDP_BONDING_MODE_STANDALONE;
+        case BondingMode::kActiveBackup:
+            return BONDP_BONDING_MODE_ACTIVE_BACKUP;
+    }
+    return BONDP_BONDING_MODE_STANDALONE;
+}
+
+bondp_bonding_level_t nativeBondingLevel(BondingLevel level) {
+    return level == BondingLevel::kIodie ? BONDP_BONDING_LEVEL_IODIE
+                                         : BONDP_BONDING_LEVEL_PORT;
+}
+
+const char* bondingModeName(BondingMode mode) {
+    switch (mode) {
+        case BondingMode::kBalance: return "BALANCE";
+        case BondingMode::kStandalone: return "STANDALONE";
+        case BondingMode::kActiveBackup: return "ACTIVE-BACKUP";
+    }
+    return "UNKNOWN";
+}
+
+const char* bondingLevelName(BondingLevel level) {
+    switch (level) {
+        case BondingLevel::kIodie: return "IODIE";
+        case BondingLevel::kPort: return "PORT";
+    }
+    return "UNKNOWN";
+}
+
+bool deviceIsActive(const urma_device_attr_t& attr) {
+    if (attr.port_cnt == 0) return true;
+    const size_t port_count = std::min<size_t>(attr.port_cnt, MAX_PORT_CNT);
+    for (size_t i = 0; i < port_count; ++i) {
+        if (attr.port_attr[i].state == URMA_PORT_ACTIVE ||
+            attr.port_attr[i].state == URMA_PORT_ACTIVE_DEFER) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct DeviceListDeleter {
+    void operator()(urma_device_t** devices) const {
+        if (devices != nullptr) urma_free_device_list(devices);
+    }
+};
+using DeviceList = std::unique_ptr<urma_device_t*, DeviceListDeleter>;
+
+struct EidListDeleter {
+    void operator()(urma_eid_info_t* eids) const {
+        if (eids != nullptr) urma_free_eid_list(eids);
+    }
+};
+using EidList = std::unique_ptr<urma_eid_info_t, EidListDeleter>;
+
+std::mutex g_runtime_mutex;
+size_t g_runtime_reference_count = 0;
+bool g_runtime_owned = false;
+
+// One lease corresponds to one initialized adapter. Contexts retain their
+// adapter's lease, so shutdown cannot call urma_uninit before child handles
+// have released all native resources.
+class RuntimeLease {
+   public:
+    static Status Acquire(std::shared_ptr<RuntimeLease>& output) {
+        auto lease = std::shared_ptr<RuntimeLease>(new RuntimeLease());
+        std::lock_guard<std::mutex> lock(g_runtime_mutex);
+        if (g_runtime_reference_count == 0) {
+            urma_init_attr_t attributes{};
+            const int rc = urma_init(&attributes);
+            if (rc != URMA_SUCCESS && rc != URMA_EEXIST) {
+                return nativeError("urma_init", rc);
+            }
+            // EEXIST means another component owns the process-wide runtime.
+            // In that case this adapter must not uninitialize it.
+            g_runtime_owned = rc == URMA_SUCCESS;
+        }
+        ++g_runtime_reference_count;
+        lease->acquired_ = true;
+        output = std::move(lease);
+        return Status::OK();
+    }
+
+    ~RuntimeLease() { (void)release(); }
+
+    Status release() {
+        if (!acquired_) return Status::OK();
+        std::lock_guard<std::mutex> lock(g_runtime_mutex);
+        if (g_runtime_reference_count == 0) {
+            return Status::InternalError(
+                "URMA runtime reference count underflow");
+        }
+        if (g_runtime_reference_count == 1 && g_runtime_owned) {
+            const int rc = urma_uninit();
+            if (rc != URMA_SUCCESS) return nativeError("urma_uninit", rc);
+        }
+        --g_runtime_reference_count;
+        acquired_ = false;
+        if (g_runtime_reference_count == 0) {
+            g_runtime_owned = false;
+        }
+        return Status::OK();
+    }
+
+   private:
+    RuntimeLease() = default;
+    bool acquired_ = false;
+};
+
+class RealContext final : public Context {
+   public:
+    RealContext(std::shared_ptr<RuntimeLease> runtime, DeviceInfo info,
+                urma_context_t* native, uint32_t ctp_priority)
+        : runtime_(std::move(runtime)),
+          info_(std::move(info)),
+          native_(native),
+          ctp_priority_(ctp_priority) {}
+
+    ~RealContext() override { (void)close(); }
+
+    bool valid() const noexcept override { return native_ != nullptr; }
+    const DeviceInfo& deviceInfo() const noexcept override { return info_; }
+    int asyncFd() const noexcept override {
+        return native_ == nullptr ? -1 : native_->async_fd;
+    }
+
+    urma_context_t* native() const noexcept { return native_; }
+
+    bool isBondingDevice() const noexcept {
+        return ::mooncake::tent::ub::isBondingDevice(info_);
+    }
+
+    uint32_t ctpPriority() const noexcept { return ctp_priority_; }
+
+    Status close() {
+        if (native_ == nullptr) return Status::OK();
+        const int rc = urma_delete_context(native_);
+        if (rc != URMA_SUCCESS) return nativeError("urma_delete_context", rc);
+        native_ = nullptr;
+        return Status::OK();
+    }
+
+   private:
+    std::shared_ptr<RuntimeLease> runtime_;
+    DeviceInfo info_;
+    urma_context_t* native_ = nullptr;
+    uint32_t ctp_priority_ = 15;
+};
+
+class RealJfc final : public Jfc {
+   public:
+    explicit RealJfc(std::shared_ptr<RealContext> context)
+        : context_(std::move(context)) {}
+
+    ~RealJfc() override { (void)close(); }
+
+    Status initialize(const JfcOptions& options) {
+        send_only_ = options.send_only;
+        if (options.enable_completion_events) {
+            jfce_ = urma_create_jfce(context_->native());
+            if (jfce_ == nullptr) return nativePointerError("urma_create_jfce");
+        }
+
+        urma_jfc_cfg_t send_cfg{};
+        send_cfg.depth = options.depth;
+        send_cfg.jfce = jfce_;
+        send_jfc_ = urma_create_jfc(context_->native(), &send_cfg);
+        if (send_jfc_ == nullptr)
+            return nativePointerError("urma_create_jfc(send)");
+        if (send_only_) return Status::OK();
+
+        // One predicate decides the shared JFC, the JFR transport mode and the
+        // RM receive timer. Reading transport_mode for one decision and
+        // trans_mode for another is what made probe JFCs a shared JFC with an
+        // RC JFR.
+        const bool rm_transport = isReliableMessage(options);
+        if (rm_transport) {
+            // UMDK's RM health probe uses one JFC for both the JFS and the JFR.
+            shared_jfc_ = true;
+            receive_jfc_ = send_jfc_;
+        } else {
+            urma_jfc_cfg_t receive_cfg{};
+            receive_cfg.depth = options.receiver_depth;
+            receive_jfc_ = urma_create_jfc(context_->native(), &receive_cfg);
+            if (receive_jfc_ == nullptr) {
+                return nativePointerError("urma_create_jfc(receive)");
+            }
+        }
+
+        urma_jfr_cfg_t receiver_cfg{};
+        receiver_cfg.depth = options.receiver_depth;
+        receiver_cfg.flag.bs.tag_matching = 0;
+        // The receive-side JFR transport mode follows the same predicate, so a
+        // probe JFC (transport_mode=RM only) and an unpooled RM JFC
+        // (trans_mode=RM only) both create an RM receiver. The static_asserts
+        // above pin the TENT constants to the UMDK enum values.
+        receiver_cfg.trans_mode = static_cast<urma_transport_mode_t>(
+            nativeTransportMode(rm_transport));
+        receiver_cfg.max_sge = 1;
+        // UMDK's own RM health probe leaves min_rnr_timer at 0 and uses a
+        // depth-1 JFR; mirror it for every RM JFR.
+        receiver_cfg.min_rnr_timer =
+            rm_transport ? 0 : URMA_TYPICAL_MIN_RNR_TIMER;
+        receiver_cfg.jfc = receive_jfc_;
+        receiver_cfg.token_value.token = options.token;
+        receiver_jfr_ = urma_create_jfr(context_->native(), &receiver_cfg);
+        if (receiver_jfr_ == nullptr)
+            return nativePointerError("urma_create_jfr");
+        if (rm_transport) {
+            LOG(INFO) << "URMA RM JFC created: jfr_depth="
+                      << receiver_jfr_->jfr_cfg.depth << " jfr_trans_mode="
+                      << static_cast<int>(receiver_jfr_->jfr_cfg.trans_mode)
+                      << " jfr_min_rnr_timer="
+                      << static_cast<int>(receiver_jfr_->jfr_cfg.min_rnr_timer)
+                      << " jfr_token=" << options.token;
+        }
+        return Status::OK();
+    }
+
+    bool valid() const noexcept override {
+        if (send_jfc_ == nullptr) return false;
+        return send_only_ ||
+               (receive_jfc_ != nullptr && receiver_jfr_ != nullptr);
+    }
+
+    int eventFd() const noexcept override {
+        return jfce_ == nullptr ? -1 : jfce_->fd;
+    }
+
+    urma_jfc_t* nativeSendJfc() const noexcept { return send_jfc_; }
+    urma_jfc_t* nativeReceiveJfc() const noexcept { return receive_jfc_; }
+    urma_jfr_t* nativeReceiver() const noexcept { return receiver_jfr_; }
+    const std::shared_ptr<RealContext>& context() const noexcept {
+        return context_;
+    }
+    std::mutex& pollMutex() noexcept { return poll_mutex_; }
+    std::vector<urma_cr_t>& pollScratch() noexcept { return poll_scratch_; }
+
+    // Callers hold pollMutex(). Markers must survive a failed quiesce call:
+    // another normal poller may consume FLUSH_ERR_DONE before shutdown retries
+    // the same Jetty.
+    void rememberFlushDone(uint32_t jetty_id) {
+        flush_done_jetty_ids_.insert(jetty_id);
+    }
+    bool hasFlushDone(uint32_t jetty_id) const {
+        return flush_done_jetty_ids_.count(jetty_id) != 0;
+    }
+    void clearFlushDone(uint32_t jetty_id) {
+        flush_done_jetty_ids_.erase(jetty_id);
+    }
+
+    Status retainSegment(uint32_t jetty_id, const WorkRequest& request) {
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        const auto [_, inserted] = inflight_segments_.try_emplace(
+            request.token,
+            InflightSegments{request.local_segment, request.remote_segment,
+                             jetty_id});
+        if (!inserted) {
+            return Status::InvalidArgument(
+                "work request token is already in flight on this JFC");
+        }
+        return Status::OK();
+    }
+
+    Status retainSegments(uint32_t jetty_id,
+                          std::span<const WorkRequest> requests) {
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        std::unordered_set<uint64_t> new_tokens;
+        new_tokens.reserve(requests.size());
+        for (const WorkRequest& request : requests) {
+            if (!new_tokens.insert(request.token).second ||
+                inflight_segments_.find(request.token) !=
+                    inflight_segments_.end()) {
+                return Status::InvalidArgument(
+                    "work request token is already in flight on this JFC");
+            }
+        }
+        for (const WorkRequest& request : requests) {
+            inflight_segments_.emplace(
+                request.token,
+                InflightSegments{request.local_segment, request.remote_segment,
+                                 jetty_id});
+        }
+        return Status::OK();
+    }
+
+    void releaseSegment(uint64_t token) {
+        if (token == 0) return;
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        inflight_segments_.erase(token);
+    }
+
+    // A successful Jetty flush fence proves that no WR posted through that
+    // Jetty can touch its segments again. Providers are allowed to omit an
+    // individual completion after the fence, so drop any remaining retention
+    // entries by Jetty instead of waiting forever for a lost token.
+    void releaseSegmentsForJetty(uint32_t jetty_id) {
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        for (auto it = inflight_segments_.begin();
+             it != inflight_segments_.end();) {
+            if (it->second.jetty_id == jetty_id) {
+                it = inflight_segments_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    Status close() {
+        std::lock_guard<std::mutex> lock(poll_mutex_);
+        if (hasDeferredCompletions()) {
+            return Status::TooManyRequests("Jfc still has deferred completions");
+        }
+        {
+            std::lock_guard<std::mutex> inflight_lock(inflight_mutex_);
+            if (!inflight_segments_.empty()) {
+                return Status::TooManyRequests(
+                    "Jfc still retains in-flight segment handles");
+            }
+        }
+        if (receiver_jfr_ != nullptr) {
+            const int rc = urma_delete_jfr(receiver_jfr_);
+            if (rc != URMA_SUCCESS) return nativeError("urma_delete_jfr", rc);
+            receiver_jfr_ = nullptr;
+        }
+        if (receive_jfc_ != nullptr && !shared_jfc_) {
+            const int rc = urma_delete_jfc(receive_jfc_);
+            if (rc != URMA_SUCCESS) {
+                return nativeError("urma_delete_jfc(receive)", rc);
+            }
+            receive_jfc_ = nullptr;
+        } else if (shared_jfc_) {
+            receive_jfc_ = nullptr;
+        }
+        if (send_jfc_ != nullptr) {
+            const int rc = urma_delete_jfc(send_jfc_);
+            if (rc != URMA_SUCCESS) {
+                return nativeError("urma_delete_jfc(send)", rc);
+            }
+            send_jfc_ = nullptr;
+        }
+        if (jfce_ != nullptr) {
+            const int rc = urma_delete_jfce(jfce_);
+            if (rc != URMA_SUCCESS) return nativeError("urma_delete_jfce", rc);
+            jfce_ = nullptr;
+        }
+        return Status::OK();
+    }
+
+   private:
+    std::shared_ptr<RealContext> context_;
+    urma_jfce_t* jfce_ = nullptr;
+    bool send_only_{false};
+    bool shared_jfc_{false};
+    urma_jfc_t* send_jfc_ = nullptr;
+    urma_jfc_t* receive_jfc_ = nullptr;
+    urma_jfr_t* receiver_jfr_ = nullptr;
+    std::mutex poll_mutex_;
+    std::unordered_set<uint32_t> flush_done_jetty_ids_;
+    // Reused only while pollMutex() is held.
+    std::vector<urma_cr_t> poll_scratch_;
+
+    struct InflightSegments {
+        LocalSegmentPtr local;
+        RemoteSegmentPtr remote;
+        uint32_t jetty_id{0};
+    };
+    std::mutex inflight_mutex_;
+    std::unordered_map<uint64_t, InflightSegments> inflight_segments_;
+};
+
+class RealLocalSegment final : public LocalSegment {
+   public:
+    RealLocalSegment(std::shared_ptr<RealContext> context,
+                     urma_target_seg_t* native, uint64_t address,
+                     uint64_t length, SegmentDescriptor descriptor,
+                     urma_token_id_t* token_id)
+        : context_(std::move(context)),
+          native_(native),
+          address_(address),
+          length_(length),
+          descriptor_(std::move(descriptor)),
+          token_id_(token_id) {}
+
+    ~RealLocalSegment() override { (void)close(); }
+
+    bool valid() const noexcept override { return native_ != nullptr; }
+    uint64_t address() const noexcept override { return address_; }
+    uint64_t length() const noexcept override { return length_; }
+    const SegmentDescriptor& descriptor() const noexcept override {
+        return descriptor_;
+    }
+
+    urma_target_seg_t* native() const noexcept { return native_; }
+    const std::shared_ptr<RealContext>& context() const noexcept {
+        return context_;
+    }
+
+    Status close() {
+        Status status = Status::OK();
+        if (native_ != nullptr) {
+            const int rc = urma_unregister_seg(native_);
+            if (rc != URMA_SUCCESS) {
+                status = nativeError("urma_unregister_seg", rc);
+            } else {
+                native_ = nullptr;
+            }
+        }
+
+        if (token_id_ != nullptr) {
+            (void)urma_free_token_id(token_id_);
+            token_id_ = nullptr;
+        }
+
+        return status;
+    }
+
+   private:
+    std::shared_ptr<RealContext> context_;
+    urma_target_seg_t* native_ = nullptr;
+    uint64_t address_ = 0;
+    uint64_t length_ = 0;
+    SegmentDescriptor descriptor_;
+    urma_token_id_t* token_id_ = nullptr;
+};
+
+class RealRemoteSegment final : public RemoteSegment {
+   public:
+    RealRemoteSegment(std::shared_ptr<RealContext> context,
+                      urma_target_seg_t* native, uint64_t address,
+                      uint64_t length, SegmentDescriptor descriptor)
+        : context_(std::move(context)),
+          native_(native),
+          address_(address),
+          length_(length),
+          descriptor_(std::move(descriptor)) {}
+
+    ~RealRemoteSegment() override { (void)close(); }
+
+    bool valid() const noexcept override { return native_ != nullptr; }
+    uint64_t address() const noexcept override { return address_; }
+    uint64_t length() const noexcept override { return length_; }
+    const SegmentDescriptor& descriptor() const noexcept override {
+        return descriptor_;
+    }
+
+    urma_target_seg_t* native() const noexcept { return native_; }
+    const std::shared_ptr<RealContext>& context() const noexcept {
+        return context_;
+    }
+
+    Status close() {
+        if (native_ == nullptr) return Status::OK();
+        const int rc = urma_unimport_seg(native_);
+        if (rc != URMA_SUCCESS) return nativeError("urma_unimport_seg", rc);
+        native_ = nullptr;
+        return Status::OK();
+    }
+
+   private:
+    std::shared_ptr<RealContext> context_;
+    urma_target_seg_t* native_ = nullptr;
+    uint64_t address_ = 0;
+    uint64_t length_ = 0;
+    SegmentDescriptor descriptor_;
+};
+
+class RealJetty final : public Jetty {
+   public:
+    RealJetty(std::shared_ptr<RealContext> context,
+              std::shared_ptr<RealJfc> jfc)
+        : context_(std::move(context)), jfc_(std::move(jfc)) {}
+
+    ~RealJetty() override { cleanup(); }
+
+    Status initialize(const JettyOptions& options) {
+        if (options.priority > kUrmaMaxPriority) {
+            return Status::InvalidArgument(
+                "URMA JFS priority must be in [0, 15]");
+        }
+        if (options.trans_mode != kUrmaTransportModeRc &&
+            options.trans_mode != kUrmaTransportModeRm) {
+            return Status::InvalidArgument(
+                "URMA JFS transport mode must be RC or RM");
+        }
+        rm_mode_ = options.trans_mode == kUrmaTransportModeRm;
+        if (rm_mode_) {
+            // Precheck replicates the native WR gate: this JFS may only
+            // address imported targets whose tp_type is covered by the
+            // provider-derived bind mask carried in the LocalSendProfile.
+            // The native post remains the final fence.
+            if ((options.bind_tp_type_mask & kUrmaTpTypeCtpMask) == 0) {
+                return Status::InvalidArgument(
+                    "RM JFS bind mask does not cover URMA_CTP");
+            }
+        }
+        urma_jetty_cfg_t config{};
+        // RM is selected natively by trans_mode, which both RM runtime
+        // forms set; transport_mode is the adapter-level spelling and is
+        // set by the pooled RM runtime and by the probe path. Normalize both
+        // spellings so an unpooled RM JFS, a pooled RM JFS and a probe JFS all
+        // get the same
+        // native mode, the RM JFS profile (max_rsge/err_timeout), cached
+        // target release on unbind/close, and no bind requirement.
+        reliable_message_ = isReliableMessage(options);
+        // UMDK requires JFS.trans_mode == shared JFR.trans_mode; the probe JFC
+        // and every RM runtime profile create an RM JFR.
+        config.flag.bs.share_jfr = 1;
+        config.jfs_cfg.depth = options.depth;
+        // The JFS transport mode is the same normalized predicate that built
+        // the shared JFR. RM never falls back to RC here.
+        config.jfs_cfg.trans_mode = static_cast<urma_transport_mode_t>(
+            nativeTransportMode(reliable_message_));
+        config.jfs_cfg.priority = static_cast<uint8_t>(
+            context_->isBondingDevice() ? context_->ctpPriority()
+                                        : options.priority);
+        if (context_->isBondingDevice()) {
+            config.jfs_cfg.flag.bs.multi_path = 1;
+        }
+        config.jfs_cfg.max_sge = options.max_sge;
+        if (reliable_message_) {
+            // Mirror UMDK's own RM health-probe Jetty: leave max_rsge at the
+            // device default and disable the RC-style error timeout. Some RM
+            // devices reject the RC values with URMA_EINVAL.
+            config.jfs_cfg.max_rsge = 0;
+            config.jfs_cfg.rnr_retry = options.rnr_retry;
+            config.jfs_cfg.err_timeout = 0;
+        } else {
+            config.jfs_cfg.max_rsge = options.max_sge;
+            config.jfs_cfg.rnr_retry = options.rnr_retry;
+            config.jfs_cfg.err_timeout = options.error_timeout;
+        }
+        config.jfs_cfg.jfc = jfc_->nativeSendJfc();
+        config.shared.jfr = jfc_->nativeReceiver();
+        config.shared.jfc = nullptr;
+
+        native_ = urma_create_jetty(context_->native(), &config);
+        if (native_ == nullptr) {
+            auto* jfr = jfc_->nativeReceiver();
+            LOG(WARNING)
+                << "urma_create_jetty failed: trans_mode="
+                << (reliable_message_ ? "RM" : "RC")
+                << " share_jfr=" << config.flag.bs.share_jfr
+                << " jfr=" << config.shared.jfr << " jfr_trans_mode="
+                << (jfr ? static_cast<int>(jfr->jfr_cfg.trans_mode) : -1)
+                << " depth=" << config.jfs_cfg.depth
+                << " max_sge=" << config.jfs_cfg.max_sge
+                << " max_rsge=" << static_cast<int>(config.jfs_cfg.max_rsge)
+                << " rnr_retry=" << static_cast<int>(config.jfs_cfg.rnr_retry)
+                << " err_timeout="
+                << static_cast<int>(config.jfs_cfg.err_timeout)
+                << " device_transport_modes="
+                << context_->deviceInfo().capabilities.transport_modes;
+            return nativePointerError("urma_create_jetty");
+        }
+        depth_ = options.depth;
+        return Status::OK();
+    }
+
+    bool valid() const noexcept override { return native_ != nullptr; }
+    uint32_t id() const noexcept override {
+        return native_ == nullptr ? 0 : native_->jetty_id.id;
+    }
+    uint32_t uasid() const noexcept override {
+        return native_ == nullptr ? 0 : native_->jetty_id.uasid;
+    }
+
+    const std::shared_ptr<RealContext>& context() const noexcept {
+        return context_;
+    }
+    const std::shared_ptr<RealJfc>& jfc() const noexcept { return jfc_; }
+    JfcPtr completionJfc() const override { return jfc_; }
+    std::mutex& mutex() noexcept { return mutex_; }
+    urma_jetty_t* native() const noexcept { return native_; }
+    urma_target_jetty_t* remote() const noexcept { return remote_; }
+    bool reliableMessage() const noexcept { return reliable_message_; }
+    // No RM form ever binds a remote Jetty: each WR carries its own imported
+    // target, so an unbound RM JFS is still postable. RC keeps requiring a
+    // completed bind. Gate on the normalized native mode (reliable_message_),
+    // not on rm_mode_: the probe Jetty is natively RM without being RM
+    // business, and an unpooled RM JFS sets only trans_mode.
+    bool postable() const noexcept {
+        return isJettyPostable(reliable_message_, state_ == State::CREATED,
+                               state_ == State::BOUND);
+    }
+
+    bool rmMode() const noexcept { return rm_mode_; }
+    uint32_t depth() const noexcept { return depth_; }
+
+    Status beginError() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (native_ == nullptr) return invalidHandle("Jetty");
+        if (state_ == State::RESET) {
+            return Status::InvalidArgument("cannot quiesce a reset Jetty");
+        }
+        if (state_ == State::ERROR) return Status::OK();
+
+        urma_jetty_attr_t attributes{};
+        attributes.mask = JETTY_STATE;
+        attributes.state = URMA_JETTY_STATE_ERROR;
+        const int rc = urma_modify_jetty(native_, &attributes);
+        if (rc != URMA_SUCCESS) return nativeError("urma_modify_jetty", rc);
+        state_ = State::ERROR;
+        flush_fenced_ = false;
+        return Status::OK();
+    }
+
+    void markSoftwareSqEmpty() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        software_sq_empty_ = true;
+    }
+
+    Status markFlushFenced(bool marker_seen) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != State::ERROR || !marker_seen || !software_sq_empty_) {
+            return Status::InvalidArgument(
+                "Jetty fence requires ERROR, flush-done and an empty SQ");
+        }
+        flush_fenced_ = true;
+        return Status::OK();
+    }
+
+    bool flushFenced() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return flush_fenced_;
+    }
+
+    bool errorStarted() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_ == State::ERROR;
+    }
+
+    Status bind(const RemoteJettyInfo& remote_info,
+                const urma_eid_t& remote_eid) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (native_ == nullptr) return invalidHandle("Jetty");
+        if (reliable_message_) {
+            return Status::InvalidArgument(
+                "RM Jetty imports a target per WR and cannot be bound");
+        }
+        if (rm_mode_) {
+            return Status::InvalidArgument(
+                "RM Jetties never bind a remote Jetty; every RM work "
+                "request carries an explicit imported target");
+        }
+        if (state_ == State::ERROR || state_ == State::RESET) {
+            return Status::InvalidArgument("cannot bind a retiring Jetty");
+        }
+        if (remote_ != nullptr) {
+            if (!needs_native_unbind_ || state_ != State::BOUND) {
+                return Status::TooManyRequests(
+                    "Jetty has an imported peer pending cleanup");
+            }
+            const bool same = remote_info.id == remote_id_ &&
+                              remote_info.uasid == remote_uasid_ &&
+                              std::memcmp(remote_eid.raw, remote_eid_.raw,
+                                          URMA_EID_SIZE) == 0;
+            return same ? Status::OK()
+                        : Status::InvalidArgument(
+                              "Jetty is already bound to another peer");
+        }
+
+        urma_rjetty_t descriptor{};
+        descriptor.jetty_id.eid = remote_eid;
+        descriptor.jetty_id.uasid = remote_info.uasid;
+        descriptor.jetty_id.id = remote_info.id;
+        descriptor.trans_mode = URMA_TM_RC;
+        descriptor.type = URMA_JETTY;
+        descriptor.tp_type = URMA_CTP;
+
+        urma_token_t token{.token = remote_info.token};
+        urma_target_jetty_t* imported =
+            urma_import_jetty(context_->native(), &descriptor, &token);
+        if (imported == nullptr) {
+            return nativePointerError("urma_import_jetty");
+        }
+
+        const int rc = urma_bind_jetty(native_, imported);
+        if (rc != URMA_SUCCESS && rc != URMA_EEXIST) {
+            const int rollback_rc = urma_unimport_jetty(imported);
+            if (rollback_rc != URMA_SUCCESS) {
+                // The target Jetty was imported but never bound. Preserve the
+                // raw handle as an explicit cleanup-only phase so endpoint
+                // failure teardown can retry unimport without issuing an
+                // invalid native unbind.
+                remote_ = imported;
+                remote_eid_ = remote_eid;
+                remote_id_ = remote_info.id;
+                remote_uasid_ = remote_info.uasid;
+                needs_native_unbind_ = false;
+                return Status::InternalError(
+                    "urma_bind_jetty failed with URMA status " +
+                    std::to_string(rc) +
+                    "; rollback urma_unimport_jetty failed with URMA status " +
+                    std::to_string(rollback_rc) +
+                    "; imported target retained for retry");
+            }
+            return nativeError("urma_bind_jetty", rc);
+        }
+
+        remote_ = imported;
+        remote_eid_ = remote_eid;
+        remote_id_ = remote_info.id;
+        remote_uasid_ = remote_info.uasid;
+        needs_native_unbind_ = true;
+        state_ = State::BOUND;
+        MC_LOG_SAMPLED(INFO) << "TENT UB rjetty ready local_jetty=" << id()
+                             << " remote_jetty=" << remote_info.id
+                             << " mode=" << (reliable_message_ ? "rm" : "rc")
+                             << " native_bind=" << needs_native_unbind_;
+        return Status::OK();
+    }
+
+    // Imports (or reuses) the RM target for one WR. The caller must hold
+    // mutex_. Targets stay cached until unbind/close/cleanup.
+    Status importTargetLocked(const RemoteJettyInfo& remote,
+                              urma_target_jetty_t*& target) {
+        if (remote.id == 0) {
+            return Status::InvalidArgument("remote Jetty ID must be non-zero");
+        }
+        urma_eid_t remote_eid{};
+        if (!parseEid(remote.eid, remote_eid) || isAllZero(remote_eid)) {
+            return Status::InvalidArgument("invalid or null remote EID");
+        }
+        TargetKey key{};
+        std::memcpy(key.eid.data(), remote_eid.raw, URMA_EID_SIZE);
+        key.id = remote.id;
+        key.uasid = remote.uasid;
+        key.token = remote.token;
+        auto found = targets_.find(key);
+        if (found != targets_.end()) {
+            target = found->second;
+            return Status::OK();
+        }
+
+        urma_rjetty_t descriptor{};
+        descriptor.jetty_id.eid = remote_eid;
+        descriptor.jetty_id.uasid = remote.uasid;
+        descriptor.jetty_id.id = remote.id;
+        descriptor.trans_mode = URMA_TM_RM;
+        descriptor.type = URMA_JETTY;
+        descriptor.tp_type = URMA_CTP;
+        urma_token_t token{.token = remote.token};
+        urma_target_jetty_t* imported =
+            urma_import_jetty(context_->native(), &descriptor, &token);
+        if (imported == nullptr) {
+            return nativePointerError("urma_import_jetty");
+        }
+        targets_.emplace(key, imported);
+        target = imported;
+        return Status::OK();
+    }
+
+    void releaseTargetsLocked() noexcept {
+        for (auto& [key, target] : targets_) {
+            (void)urma_unimport_jetty(target);
+        }
+        targets_.clear();
+        for (auto* target : detached_targets_) {
+            (void)urma_unimport_jetty(target);
+        }
+        detached_targets_.clear();
+    }
+
+    // Detaches the cached remote-target imports without unimporting them.
+    //
+    // The cache key is {eid, id, uasid, token} and carries no peer
+    // incarnation, so a peer that re-creates its Jetty under a reused id makes
+    // this Jetty keep posting through an import of a destroyed incarnation:
+    // every WR then completes with URMA_CR_LOC_ACCESS_ERR while the area
+    // import, the descriptor and the edge all look correct. Forgetting the
+    // mapping forces the next post to import the target afresh.
+    //
+    // The detached imports are NOT unimported here: WRs already posted through
+    // them may still be in flight, and unimporting a referenced target is a
+    // use-after-free. They are released with the Jetty (close/cleanup).
+    void forgetTargets() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& [key, target] : targets_) {
+            detached_targets_.push_back(target);
+        }
+        targets_.clear();
+    }
+
+    // Unified retirement state machine (READY -> ERROR -> flush -> RESET).
+    //
+    // The field provider rejects READY -> RESET and logs a kernel error for
+    // every attempt, so this is the single gate every caller must pass: a
+    // Jetty may only be reset after beginError() moved it to ERROR and the
+    // flush fence (flush-done marker + software SQ drain) was proven. A Jetty
+    // that never posted a WR still takes this path - the driver requires the
+    // transition, not the traffic.
+    Status reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (native_ == nullptr) return invalidHandle("Jetty");
+        if (state_ == State::RESET) return Status::OK();
+        if (state_ != State::ERROR) {
+            resetStateViolations().fetch_add(1, std::memory_order_relaxed);
+            return Status::InvalidArgument(
+                std::string("refusing to reset a Jetty in state ") +
+                stateName(state_) +
+                "; retirement must begin with beginError() and a proven flush "
+                "fence (READY -> RESET is rejected by the provider)");
+        }
+        if (!flush_fenced_) {
+            resetStateViolations().fetch_add(1, std::memory_order_relaxed);
+            return Status::InvalidArgument(
+                "cannot reset an ERROR Jetty before its flush fence is proven");
+        }
+
+        urma_jetty_attr_t attributes{};
+        attributes.mask = JETTY_STATE;
+        attributes.state = URMA_JETTY_STATE_RESET;
+        const int rc = urma_modify_jetty(native_, &attributes);
+        if (rc != URMA_SUCCESS) {
+            // The transition was legal (ERROR + proven flush), so a provider
+            // rejection may be transient: the handle stays owned and a later
+            // retry may legitimately reissue it. Nothing illegal is resubmitted
+            // by a destructor, which never submits provider transitions.
+            return nativeError("urma_modify_jetty", rc);
+        }
+        state_ = State::RESET;
+        // RESET is terminal, never rearmed. Preserve the proven fence so a
+        // delete retry can pass quiesce without trying RESET -> ERROR.
+        return Status::OK();
+    }
+
+    Status unbind() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (native_ == nullptr) return invalidHandle("Jetty");
+        if (reliable_message_) {
+            releaseTargetsLocked();
+            return Status::OK();
+        }
+        if (remote_ == nullptr) return Status::OK();
+
+        if (needs_native_unbind_) {
+            const int unbind_rc = urma_unbind_jetty(native_);
+            if (unbind_rc != URMA_SUCCESS) {
+                return nativeError("urma_unbind_jetty", unbind_rc);
+            }
+            // UMDK clears native_->remote_jetty on success. Preserve this
+            // phase across an unimport failure so a retry does not issue an
+            // invalid second unbind and can proceed directly to unimport.
+            needs_native_unbind_ = false;
+        }
+        const int unimport_rc = urma_unimport_jetty(remote_);
+        if (unimport_rc != URMA_SUCCESS) {
+            return nativeError("urma_unimport_jetty", unimport_rc);
+        }
+        remote_ = nullptr;
+        needs_native_unbind_ = false;
+        // Only a still-serving binding returns to READY. ERROR/RESET are
+        // retirement states and must never be downgraded here, or a later
+        // reset() would be refused for the wrong reason.
+        if (state_ == State::BOUND) state_ = State::CREATED;
+        return Status::OK();
+    }
+
+    Status close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (native_ == nullptr) return Status::OK();
+        if (remote_ != nullptr || state_ != State::RESET) {
+            return Status::InvalidArgument(
+                "Jetty must be reset and unbound before deletion");
+        }
+        const int rc = urma_delete_jetty(native_);
+        if (rc != URMA_SUCCESS) return nativeError("urma_delete_jetty", rc);
+        native_ = nullptr;
+        if (reliable_message_) releaseTargetsLocked();
+        return Status::OK();
+    }
+
+   private:
+    enum class State : uint8_t { CREATED, BOUND, ERROR, RESET };
+
+    static const char* stateName(State state) noexcept {
+        switch (state) {
+            case State::CREATED:
+                return "READY(created)";
+            case State::BOUND:
+                return "READY(bound)";
+            case State::ERROR:
+                return "ERROR";
+            case State::RESET:
+                return "RESET";
+        }
+        return "unknown";
+    }
+
+    void cleanup() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (native_ == nullptr) return;
+
+        // Destruction cannot wait for a marker or dispatch CQEs. Preserve the
+        // entire native ownership graph instead of inventing a flush fence.
+        struct RetainedJetty {
+            urma_jetty_t* native;
+            urma_target_jetty_t* remote;
+            std::shared_ptr<RealContext> context;
+            std::shared_ptr<RealJfc> jfc;
+            decltype(targets_) targets;
+            std::vector<urma_target_jetty_t*> detached;
+        };
+        static auto* retained = new std::vector<RetainedJetty>();
+        static auto* retained_mutex = new std::mutex();
+        {
+            std::lock_guard<std::mutex> retained_lock(*retained_mutex);
+            retained->push_back(RetainedJetty{
+                native_, remote_, std::move(context_), std::move(jfc_),
+                std::move(targets_), std::move(detached_targets_)});
+        }
+        native_ = nullptr;
+        remote_ = nullptr;
+        LOG_EVERY_N(ERROR, 10)
+            << "RealJetty cleanup retained native resources (state="
+            << stateName(state_) << "); explicit retirement did not complete";
+    }
+
+    std::shared_ptr<RealContext> context_;
+    std::shared_ptr<RealJfc> jfc_;
+    urma_jetty_t* native_ = nullptr;
+    urma_target_jetty_t* remote_ = nullptr;
+    urma_eid_t remote_eid_{};
+    uint32_t remote_id_ = 0;
+    uint32_t remote_uasid_ = 0;
+    struct TargetKey {
+        std::array<uint8_t, URMA_EID_SIZE> eid{};
+        uint32_t id{0};
+        uint32_t uasid{0};
+        uint32_t token{0};
+
+        bool operator<(const TargetKey& other) const {
+            return std::tie(eid, id, uasid, token) <
+                   std::tie(other.eid, other.id, other.uasid, other.token);
+        }
+    };
+
+    // True only while remote_ is natively bound. A non-null remote_ with this
+    // flag clear is an imported-only cleanup phase retained after rollback or
+    // after a successful unbind followed by a failed unimport.
+    bool needs_native_unbind_{false};
+    bool reliable_message_{false};
+    std::map<TargetKey, urma_target_jetty_t*> targets_;
+    // Imports detached by forgetTargets(): still referenced by in-flight WRs,
+    // so they are only unimported when the Jetty itself goes away.
+    std::vector<urma_target_jetty_t*> detached_targets_;
+    uint32_t depth_ = 0;
+    State state_ = State::CREATED;
+    bool rm_mode_{false};
+    bool flush_fenced_{false};
+    bool software_sq_empty_{false};
+    mutable std::mutex mutex_;
+};
+
+// One imported RM remote target, owned by exactly one endpoint incarnation.
+// The handle is created from a validated bootstrap v2 descriptor (RM/JETTY/
+// RTP) and released only after every WR referencing it has completed or been
+// fenced by the provider.
+class RealRemoteTarget final : public RemoteTarget {
+   public:
+    // The Jetty ID/UASID/EID are cached from the validated bootstrap v2
+    // descriptor at import time; accessors must not dereference provider
+    // structs whose layout is not pinned by the static_asserts above.
+    RealRemoteTarget(std::shared_ptr<RealContext> context,
+                     urma_target_jetty_t* native, uint32_t id, uint32_t uasid,
+                     std::string eid)
+        : context_(std::move(context)),
+          native_(native),
+          cached_id_(id),
+          cached_uasid_(uasid),
+          eid_(std::move(eid)) {}
+
+    ~RealRemoteTarget() override { (void)close(); }
+
+    bool valid() const noexcept override { return native_ != nullptr; }
+    uint32_t id() const noexcept override {
+        return native_ == nullptr ? 0 : cached_id_;
+    }
+    uint32_t uasid() const noexcept override {
+        return native_ == nullptr ? 0 : cached_uasid_;
+    }
+    const std::string& eid() const noexcept override { return eid_; }
+
+    urma_target_jetty_t* native() const noexcept { return native_; }
+    const std::shared_ptr<RealContext>& context() const noexcept {
+        return context_;
+    }
+
+    Status close() {
+        if (native_ == nullptr) return Status::OK();
+        const int rc = urma_unimport_jetty(native_);
+        if (rc != URMA_SUCCESS) return nativeError("urma_unimport_jetty", rc);
+        native_ = nullptr;
+        return Status::OK();
+    }
+
+   private:
+    std::shared_ptr<RealContext> context_;
+    urma_target_jetty_t* native_ = nullptr;
+    uint32_t cached_id_ = 0;
+    uint32_t cached_uasid_ = 0;
+    std::string eid_;
+};
+
+uint32_t nativeAccess(uint32_t access) {
+    uint32_t result = 0;
+    if ((access & SEGMENT_ACCESS_LOCAL_ONLY) != 0) {
+        result |= URMA_ACCESS_LOCAL_ONLY;
+    }
+    if ((access & SEGMENT_ACCESS_READ) != 0) result |= URMA_ACCESS_READ;
+    if ((access & SEGMENT_ACCESS_WRITE) != 0) result |= URMA_ACCESS_WRITE;
+    if ((access & SEGMENT_ACCESS_ATOMIC) != 0) result |= URMA_ACCESS_ATOMIC;
+    return result;
+}
+
+Status validateSegmentOptions(const SegmentOptions& options) {
+    constexpr uint32_t kAllAccess = SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE |
+                                    SEGMENT_ACCESS_ATOMIC |
+                                    SEGMENT_ACCESS_LOCAL_ONLY;
+    if (options.access == 0 || (options.access & ~kAllAccess) != 0) {
+        return Status::InvalidArgument("invalid segment access mask");
+    }
+    if ((options.access & SEGMENT_ACCESS_LOCAL_ONLY) != 0 &&
+        options.access != SEGMENT_ACCESS_LOCAL_ONLY) {
+        return Status::InvalidArgument(
+            "local-only segment access cannot include remote permissions");
+    }
+    // Mirror urma_check_seg_cfg(): write requires read, atomic requires both.
+    // A write-only mask is accepted by urma_import_seg() but then fails every
+    // WRITE on the data path with URMA_CR_LOC_ACCESS_ERR.
+    if ((options.access & SEGMENT_ACCESS_WRITE) != 0 &&
+        (options.access & SEGMENT_ACCESS_READ) == 0) {
+        return Status::InvalidArgument(
+            "write segment access requires read access");
+    }
+    if ((options.access & SEGMENT_ACCESS_ATOMIC) != 0 &&
+        (options.access & (SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE)) !=
+            (SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE)) {
+        return Status::InvalidArgument(
+            "atomic segment access requires read and write access");
+    }
+    return Status::OK();
+}
+
+CompletionCategory classifyCompletion(int status) {
+    switch (status) {
+        case URMA_CR_SUCCESS:
+            return CompletionCategory::SUCCESS;
+        case URMA_CR_LOC_OPERATION_ERR:
+            return CompletionCategory::LOCAL_DEVICE_ERROR;
+        case URMA_CR_LOC_LEN_ERR:
+        case URMA_CR_LOC_DATA_POISON:
+            return CompletionCategory::MEMORY_ERROR;
+        case URMA_CR_LOC_ACCESS_ERR:
+            // A link-down can surface as a local access error. Classifying it
+            // as a path fault keeps the slice retryable on another path and
+            // lets the probe isolate the broken one; a genuine token/permission
+            // error still fails after the bounded retry budget.
+            return CompletionCategory::LOCAL_ACCESS_ERROR;
+        case URMA_CR_REM_RESP_LEN_ERR:
+        case URMA_CR_REM_UNSUPPORTED_REQ_ERR:
+        case URMA_CR_REM_OPERATION_ERR:
+        case URMA_CR_REM_ACCESS_ABORT_ERR:
+        case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
+        case URMA_CR_REM_DATA_POISON:
+            return CompletionCategory::REMOTE_PATH_ERROR;
+        case URMA_CR_ACK_TIMEOUT_ERR:
+            return CompletionCategory::TIMEOUT;
+        case URMA_CR_UNSUPPORTED_OPCODE_ERR:
+        case URMA_CR_WR_FLUSH_ERR:
+        case URMA_CR_WR_SUSPEND_DONE:
+        case URMA_CR_WR_FLUSH_ERR_DONE:
+        case URMA_CR_WR_UNHANDLED:
+            return CompletionCategory::ENDPOINT_ERROR;
+        default:
+            return CompletionCategory::UNKNOWN_ERROR;
+    }
+}
+
+bool isEntityMarker(const urma_cr_t& completion) {
+    return completion.status == URMA_CR_WR_SUSPEND_DONE ||
+           completion.status == URMA_CR_WR_FLUSH_ERR_DONE;
+}
+
+Completion convertCompletion(const urma_cr_t& native) {
+    Completion completion;
+    completion.category = classifyCompletion(native.status);
+    completion.native_status = native.status;
+    completion.completed_bytes = native.completion_len;
+    completion.local_jetty_id = native.local_id;
+    // UMDK v25.12 identifies entity markers by status. Their user_ctx is
+    // invalid; every other CR (including WR_UNHANDLED returned by flush) is a
+    // real WR completion and carries the original token.
+    completion.token = isEntityMarker(native) ? 0 : native.user_ctx;
+    return completion;
+}
+
+template <typename Native, typename Base>
+Status releaseTypedHandle(std::shared_ptr<Base>& handle, const char* name) {
+    if (!handle) return Status::OK();
+    if (handle.use_count() != 1) {
+        return Status::TooManyRequests(std::string(name) +
+                                       " handle is still retained");
+    }
+    auto native = std::dynamic_pointer_cast<Native>(handle);
+    if (!native) return invalidHandle(name);
+    CHECK_STATUS(native->close());
+    handle.reset();
+    return Status::OK();
+}
+
+class RealUrmaAdapter final : public UrmaAdapter {
+   public:
+    bool available() const noexcept override { return true; }
+    uint32_t nativeApiVersion() const noexcept override {
+        return kUrmaApiVersionWire;
+    }
+    size_t nativeJettyDescriptorSize() const noexcept override {
+        return sizeof(urma_rjetty_t);
+    }
+    size_t nativeSegmentDescriptorSize() const noexcept override {
+        return sizeof(urma_seg_t);
+    }
+
+    Status initialize() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (runtime_) return Status::OK();
+        return RuntimeLease::Acquire(runtime_);
+    }
+
+    Status shutdown() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!runtime_) return Status::OK();
+        if (runtime_.use_count() != 1) {
+            return Status::TooManyRequests(
+                "URMA runtime is still retained by native handles");
+        }
+        CHECK_STATUS(runtime_->release());
+        runtime_.reset();
+        return Status::OK();
+    }
+
+    Status discoverDevices(std::vector<DeviceInfo>& devices) override {
+        devices.clear();
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+
+        int device_count = 0;
+        DeviceList native_devices(urma_get_device_list(&device_count));
+        if (!native_devices || device_count < 0) {
+            return nativePointerError("urma_get_device_list");
+        }
+
+        for (int i = 0; i < device_count; ++i) {
+            urma_device_t* native_device = native_devices.get()[i];
+            if (native_device == nullptr) continue;
+
+            urma_device_attr_t attributes{};
+            const int query_rc = urma_query_device(native_device, &attributes);
+            if (query_rc != URMA_SUCCESS) {
+                return nativeError("urma_query_device", query_rc);
+            }
+
+            uint32_t eid_count = 0;
+            EidList eids(urma_get_eid_list(native_device, &eid_count));
+            if (!eids && eid_count != 0) {
+                return nativePointerError("urma_get_eid_list");
+            }
+
+            const std::string native_name =
+                boundedString(native_device->name, URMA_MAX_NAME);
+            const std::string native_path =
+                boundedString(native_device->path, URMA_MAX_PATH);
+            for (uint32_t eid_position = 0; eid_position < eid_count;
+                 ++eid_position) {
+                const urma_eid_info_t& eid = eids.get()[eid_position];
+                DeviceInfo info;
+                info.native_device_name = native_name;
+                info.native_device_path = native_path;
+                info.eid_index = eid.eid_index;
+                info.eid = formatEid(eid.eid);
+                info.topology_name = "ub:" + native_name + ":eid" +
+                                     std::to_string(eid.eid_index);
+                info.active = deviceIsActive(attributes) && !isAllZero(eid.eid);
+                info.capabilities = convertCapabilities(attributes);
+                devices.push_back(std::move(info));
+            }
+        }
+        return Status::OK();
+    }
+
+    void setBondingOptions(const BondingOptions& options) override {
+        std::lock_guard<std::mutex> lock(bonding_mutex_);
+        bonding_ = options;
+    }
+
+    Status openContext(const DeviceInfo& requested,
+                       ContextPtr& output) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        if (requested.native_device_name.empty()) {
+            return Status::InvalidArgument("URMA native device name is empty");
+        }
+        urma_eid_t requested_eid{};
+        if (!parseEid(requested.eid, requested_eid) ||
+            isAllZero(requested_eid)) {
+            return Status::InvalidArgument("invalid or null URMA EID");
+        }
+        if (requested.kind_source != DeviceKindSource::NONE &&
+            requested.kind == DeviceKind::UNKNOWN) {
+            return Status::InvalidArgument(
+                "trusted URMA device identity has an unknown kind");
+        }
+
+        int device_count = 0;
+        DeviceList devices(urma_get_device_list(&device_count));
+        if (!devices || device_count < 0) {
+            return nativePointerError("urma_get_device_list");
+        }
+
+        for (int i = 0; i < device_count; ++i) {
+            urma_device_t* native_device = devices.get()[i];
+            if (native_device == nullptr ||
+                boundedString(native_device->name, URMA_MAX_NAME) !=
+                    requested.native_device_name) {
+                continue;
+            }
+            const std::string current_path =
+                boundedString(native_device->path, URMA_MAX_PATH);
+            if (requested.kind_source != DeviceKindSource::NONE &&
+                current_path != requested.native_device_path) {
+                continue;
+            }
+
+            uint32_t eid_count = 0;
+            EidList eids(urma_get_eid_list(native_device, &eid_count));
+            if (!eids && eid_count != 0) {
+                return nativePointerError("urma_get_eid_list");
+            }
+            bool eid_found = false;
+            for (uint32_t j = 0; j < eid_count; ++j) {
+                if (eids.get()[j].eid_index == requested.eid_index &&
+                    std::memcmp(eids.get()[j].eid.raw, requested_eid.raw,
+                                URMA_EID_SIZE) == 0) {
+                    eid_found = true;
+                    break;
+                }
+            }
+            if (!eid_found) {
+                return Status::DeviceNotFound(
+                    "requested EID is no longer present on URMA device " +
+                    requested.native_device_name);
+            }
+
+            urma_device_attr_t attributes{};
+            const int query_rc = urma_query_device(native_device, &attributes);
+            if (query_rc != URMA_SUCCESS) {
+                return nativeError("urma_query_device", query_rc);
+            }
+            const auto current_capabilities = convertCapabilities(attributes);
+            if (requested.kind_source != DeviceKindSource::NONE) {
+                if (!deviceIsActive(attributes)) {
+                    return Status::DeviceNotFound(
+                        "trusted URMA device identity is inactive");
+                }
+                if (current_capabilities.transport_modes !=
+                    requested.capabilities.transport_modes) {
+                    return Status::InvalidArgument(
+                        "URMA transport_modes changed after trusted device "
+                        "discovery");
+                }
+            }
+            urma_context_t* native_context =
+                urma_create_context(native_device, requested.eid_index);
+            if (native_context == nullptr) {
+                return nativePointerError("urma_create_context");
+            }
+
+            if (isBondingDevice(requested)) {
+                const BondingOptions bonding = bondingOptions();
+                bondp_set_bonding_mode_in_t bonding_mode{};
+                bonding_mode.bonding_mode = nativeBondingMode(bonding.mode);
+                bonding_mode.bonding_level = nativeBondingLevel(bonding.level);
+
+                urma_user_ctl_in_t ctl_in{};
+                ctl_in.addr = reinterpret_cast<uint64_t>(&bonding_mode);
+                ctl_in.len = sizeof(bonding_mode);
+                ctl_in.opcode = BONDP_USER_CTL_SET_BONDING_MODE;
+
+                urma_user_ctl_out_t ctl_out{};
+                const int ctl_rc =
+                    urma_user_ctl(native_context, &ctl_in, &ctl_out);
+                if (ctl_rc != URMA_SUCCESS) {
+                    (void)urma_delete_context(native_context);
+                    return nativeError("urma_user_ctl(SET_BONDING_MODE)",
+                                       ctl_rc);
+                }
+                LOG(INFO) << "Configured UB bonding device "
+                          << requested.native_device_name
+                          << " bonding_mode=" << bondingModeName(bonding.mode)
+                          << " bonding_level="
+                          << bondingLevelName(bonding.level);
+            }
+
+            uint32_t ctp_priority = 15;
+            bool ctp_priority_found = false;
+            for (uint32_t priority_index = 0;
+                 priority_index < URMA_MAX_PRIORITY_CNT; ++priority_index) {
+                const auto& priority_info =
+                    attributes.dev_cap.priority_info[priority_index];
+                if (priority_info.tp_type.bs.ctp != 0) {
+                    ctp_priority = priority_index;
+                    LOG(INFO) << "UB_PRIO_SELECTED priority=" << ctp_priority
+                              << " SL=" << static_cast<int>(priority_info.SL);
+                    ctp_priority_found = true;
+                    break;
+                }
+            }
+
+            if (isBondingDevice(requested) && !ctp_priority_found) {
+                (void)urma_delete_context(native_context);
+                return Status::InvalidArgument(
+                    "bonding URMA device has no CTP priority");
+            }
+
+            DeviceInfo current = requested;
+            current.native_device_path = current_path;
+            current.active = deviceIsActive(attributes);
+            current.capabilities = current_capabilities;
+            if (current.topology_name.empty()) {
+                current.topology_name = "ub:" + current.native_device_name +
+                                        ":eid" +
+                                        std::to_string(current.eid_index);
+            }
+            output = std::make_shared<RealContext>(
+                std::move(runtime), std::move(current), native_context,
+                ctp_priority);
+            return Status::OK();
+        }
+        return Status::DeviceNotFound("URMA device not found: " +
+                                      requested.native_device_name);
+    }
+
+    Status closeContext(ContextPtr& context) override {
+        return releaseTypedHandle<RealContext>(context, "Context");
+    }
+
+    Status createJfc(const ContextPtr& context, const JfcOptions& options,
+                     JfcPtr& output) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_context = std::dynamic_pointer_cast<RealContext>(context);
+        if (!real_context || !real_context->valid()) {
+            return invalidHandle("Context");
+        }
+        if (options.depth == 0 || options.receiver_depth == 0) {
+            return Status::InvalidArgument("JFC depths must be positive");
+        }
+        const auto& caps = real_context->deviceInfo().capabilities;
+        if (caps.max_jfc != 0 && caps.max_jfc < 2) {
+            return Status::InvalidArgument(
+                "URMA device cannot provide send and receive JFCs");
+        }
+        if (caps.max_jfc_depth != 0 &&
+            (options.depth > caps.max_jfc_depth ||
+             options.receiver_depth > caps.max_jfc_depth)) {
+            return Status::InvalidArgument(
+                "requested JFC depth exceeds device capability");
+        }
+        if (caps.max_jfr_depth != 0 &&
+            options.receiver_depth > caps.max_jfr_depth) {
+            return Status::InvalidArgument(
+                "requested JFR depth exceeds device capability");
+        }
+
+        auto jfc = std::make_shared<RealJfc>(std::move(real_context));
+        auto status = jfc->initialize(options);
+        if (!status.ok()) {
+            // initialize may already own a JFCE/JFC/JFR prefix. Return the
+            // wrapper alongside the error so the caller can retain it and
+            // drive retryable delete instead of relying on its destructor.
+            output = std::move(jfc);
+            return status;
+        }
+        output = std::move(jfc);
+        return Status::OK();
+    }
+
+    Status deleteJfc(JfcPtr& jfc) override {
+        return releaseTypedHandle<RealJfc>(jfc, "Jfc");
+    }
+
+    Status registerLocalSegment(const ContextPtr& context, uint64_t address,
+                                size_t length, const SegmentOptions& options,
+                                LocalSegmentPtr& output) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_context = std::dynamic_pointer_cast<RealContext>(context);
+        if (!real_context || !real_context->valid()) {
+            return invalidHandle("Context");
+        }
+        CHECK_STATUS(validateSegmentOptions(options));
+        if (address == 0 || length == 0 ||
+            length > std::numeric_limits<uint64_t>::max() - address) {
+            return Status::InvalidArgument("invalid local segment range");
+        }
+
+        urma_token_id_t* token_id = urma_alloc_token_id(real_context->native());
+        if (token_id == nullptr) {
+            return nativePointerError("urma_alloc_token_id");
+        }
+
+        urma_reg_seg_flag_t flags{};
+        flags.bs.token_policy = URMA_TOKEN_NONE;
+        flags.bs.cacheable =
+            options.cacheable ? URMA_CACHEABLE : URMA_NON_CACHEABLE;
+        flags.bs.access = nativeAccess(options.access);
+        flags.bs.token_id_valid = 1;
+
+        urma_seg_cfg_t config{};
+        config.va = address;
+        config.len = length;
+        config.token_id = token_id;
+        config.token_value.token = options.token;
+        config.flag = flags;
+        urma_target_seg_t* native_segment =
+            urma_register_seg(real_context->native(), &config);
+        if (native_segment == nullptr) {
+            (void)urma_free_token_id(token_id);
+            return nativePointerError("urma_register_seg");
+        }
+
+        urma_seg_t* segment_context = nullptr;
+        uint32_t segment_context_size = 0;
+        const int export_rc = urma_get_seg_ctx(native_segment, &segment_context,
+                                               &segment_context_size);
+        if (export_rc != URMA_SUCCESS || segment_context == nullptr ||
+            segment_context_size < sizeof(urma_seg_t)) {
+            if (segment_context != nullptr) urma_put_seg_ctx(segment_context);
+            output = std::make_shared<RealLocalSegment>(
+                std::move(real_context), native_segment, address, length,
+                SegmentDescriptor{}, token_id);
+            return Status::InternalError(
+                "urma_get_seg_ctx failed or returned an incomplete context");
+        }
+        constexpr uint32_t kMaxSegmentContextSize = 1U << 20;
+        if (segment_context_size > kMaxSegmentContextSize) {
+            urma_put_seg_ctx(segment_context);
+            output = std::make_shared<RealLocalSegment>(
+                std::move(real_context), native_segment, address, length,
+                SegmentDescriptor{}, token_id);
+            return Status::InvalidArgument(
+                "URMA segment context exceeds the wire size limit");
+        }
+
+        MC_LOG_SAMPLED(INFO) << "UB_SEG_TOKEN_ID token_id_valid=1"
+                             << " va=0x" << std::hex << address << " len=0x"
+                             << length << std::dec;
+        SegmentDescriptor descriptor;
+
+        descriptor.urma_api_version = kUrmaApiVersionWire;
+        descriptor.urma_abi_size = sizeof(urma_seg_t);
+        descriptor.hex = encodeHex(segment_context, segment_context_size);
+        urma_put_seg_ctx(segment_context);
+        output = std::make_shared<RealLocalSegment>(
+            std::move(real_context), native_segment, address, length,
+            std::move(descriptor), token_id);
+        return Status::OK();
+    }
+
+    Status unregisterLocalSegment(LocalSegmentPtr& segment) override {
+        return releaseTypedHandle<RealLocalSegment>(segment, "LocalSegment");
+    }
+
+    Status importRemoteSegment(const ContextPtr& context,
+                               const SegmentDescriptor& descriptor,
+                               const SegmentOptions& options,
+                               RemoteSegmentPtr& output) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_context = std::dynamic_pointer_cast<RealContext>(context);
+        if (!real_context || !real_context->valid()) {
+            return invalidHandle("Context");
+        }
+        CHECK_STATUS(validateSegmentOptions(options));
+        if (descriptor.schema_version != SegmentDescriptor::kSchemaVersion) {
+            return Status::InvalidArgument(
+                "unsupported URMA segment descriptor schema");
+        }
+        if (descriptor.urma_api_version != kUrmaApiVersionWire) {
+            return Status::InvalidArgument(
+                "URMA segment descriptor API version mismatch");
+        }
+        if (descriptor.urma_abi_size != sizeof(urma_seg_t)) {
+            return Status::InvalidArgument(
+                "URMA segment descriptor ABI size mismatch");
+        }
+
+        constexpr size_t kMaxSegmentContextSize = 1U << 20;
+        if (descriptor.hex.size() % 2 != 0 ||
+            descriptor.hex.size() / 2 < sizeof(urma_seg_t) ||
+            descriptor.hex.size() / 2 > kMaxSegmentContextSize) {
+            return Status::InvalidArgument("invalid URMA segment context size");
+        }
+        const size_t context_size = descriptor.hex.size() / 2;
+        std::vector<uint64_t> context_storage(
+            (context_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+        if (!decodeHex(descriptor.hex, context_storage.data(), context_size)) {
+            return Status::InvalidArgument(
+                "malformed URMA segment descriptor hex");
+        }
+        auto* native_context =
+            reinterpret_cast<urma_seg_t*>(context_storage.data());
+        const urma_seg_t& native_descriptor = *native_context;
+        if (native_descriptor.len == 0 ||
+            native_descriptor.len > std::numeric_limits<uint64_t>::max() -
+                                        native_descriptor.ubva.va ||
+            native_descriptor.attr.bs.reserved != 0) {
+            return Status::InvalidArgument(
+                "invalid URMA segment descriptor contents");
+        }
+
+        urma_import_seg_flag_t flags{};
+        flags.bs.cacheable =
+            options.cacheable ? URMA_CACHEABLE : URMA_NON_CACHEABLE;
+        flags.bs.access = nativeAccess(options.access);
+        flags.bs.mapping = URMA_SEG_NOMAP;
+        urma_token_t token{.token = options.token};
+        urma_target_seg_t* imported = urma_import_seg(
+            real_context->native(), native_context, &token, 0, flags);
+        if (imported == nullptr) return nativePointerError("urma_import_seg");
+
+        // urma_ubva_t is packed; copy its fields before passing them through
+        // forwarding references used by make_shared.
+        const uint64_t remote_address = native_descriptor.ubva.va;
+        const uint64_t remote_length = native_descriptor.len;
+        output = std::make_shared<RealRemoteSegment>(std::move(real_context),
+                                                     imported, remote_address,
+                                                     remote_length, descriptor);
+        return Status::OK();
+    }
+
+    Status unimportRemoteSegment(RemoteSegmentPtr& segment) override {
+        return releaseTypedHandle<RealRemoteSegment>(segment, "RemoteSegment");
+    }
+
+    Status createJetty(const ContextPtr& context, const JfcPtr& jfc,
+                       const JettyOptions& options, JettyPtr& output) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_context = std::dynamic_pointer_cast<RealContext>(context);
+        auto real_jfc = std::dynamic_pointer_cast<RealJfc>(jfc);
+        if (!real_context || !real_context->valid()) {
+            return invalidHandle("Context");
+        }
+        if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
+        if (real_jfc->context().get() != real_context.get()) {
+            return Status::InvalidArgument(
+                "Jfc belongs to a different Context");
+        }
+        if (options.depth == 0 || options.max_sge == 0 ||
+            options.priority > URMA_MAX_PRIORITY || options.rnr_retry > 7 ||
+            options.error_timeout > 31) {
+            return Status::InvalidArgument("invalid Jetty options");
+        }
+        const auto& caps = real_context->deviceInfo().capabilities;
+        if (caps.max_jetty_depth != 0 && options.depth > caps.max_jetty_depth) {
+            return Status::InvalidArgument(
+                "requested Jetty depth exceeds device capability");
+        }
+        if ((caps.max_send_sge != 0 && options.max_sge > caps.max_send_sge) ||
+            (caps.max_remote_sge != 0 &&
+             options.max_sge > caps.max_remote_sge)) {
+            return Status::InvalidArgument(
+                "requested Jetty SGE count exceeds device capability");
+        }
+
+        auto jetty = std::make_shared<RealJetty>(std::move(real_context),
+                                                 std::move(real_jfc));
+        auto status = jetty->initialize(options);
+        if (!status.ok()) {
+            output = std::move(jetty);
+            return status;
+        }
+        output = std::move(jetty);
+        return Status::OK();
+    }
+
+    Status deleteJetty(JettyPtr& jetty) override {
+        // Compatibility wrapper (design §4.1): the classification is the single
+        // source of truth, and the legacy contract ("error leaves the handle in
+        // place") is preserved for every existing call site.
+        const DeleteOutcome outcome = deleteJettyWithOutcome(jetty);
+        return outcome.kind == DeleteOutcome::Kind::kConsumed ? Status::OK()
+                                                              : outcome.status;
+    }
+
+    DeleteOutcome deleteJettyWithOutcome(JettyPtr& jetty) override {
+        DeleteOutcome outcome;
+        outcome.status = releaseTypedHandle<RealJetty>(jetty, "Jetty");
+        if (outcome.status.ok()) {
+            outcome.kind = DeleteOutcome::Kind::kConsumed;
+        } else if (outcome.status.IsTooManyRequests()) {
+            // The handle is still held by another owner: the provider has not
+            // been asked yet, so this is a retryable "retained", never unknown.
+            outcome.kind = DeleteOutcome::Kind::kRetained;
+        } else {
+            outcome.kind = DeleteOutcome::Kind::kUnknown;
+        }
+        return outcome;
+    }
+
+    Status exportJettyContext(const JettyPtr& jetty,
+                              std::string& descriptor_hex) override {
+        descriptor_hex.clear();
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+
+        std::lock_guard<std::mutex> lock(real_jetty->mutex());
+        urma_rjetty_t* descriptor = nullptr;
+        uint32_t descriptor_size = 0;
+        const int rc = urma_get_rjetty(real_jetty->native(), &descriptor,
+                                       &descriptor_size);
+        if (rc != URMA_SUCCESS || descriptor == nullptr ||
+            descriptor_size < sizeof(urma_rjetty_t)) {
+            if (descriptor != nullptr) urma_put_rjetty(descriptor);
+            return nativeError("urma_get_rjetty",
+                               rc == URMA_SUCCESS ? URMA_FAIL : rc);
+        }
+        constexpr uint32_t kMaxRjettyContextSize = 1U << 20;
+        if (descriptor_size > kMaxRjettyContextSize) {
+            urma_put_rjetty(descriptor);
+            return Status::InvalidArgument(
+                "URMA rjetty descriptor exceeds the wire size limit");
+        }
+        descriptor_hex = encodeHex(descriptor, descriptor_size);
+        urma_put_rjetty(descriptor);
+        return Status::OK();
+    }
+
+    Status bindJetty(const JettyPtr& jetty,
+                     const RemoteJettyInfo& remote) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+        if (remote.id == 0) {
+            return Status::InvalidArgument("remote Jetty ID must be non-zero");
+        }
+        urma_eid_t remote_eid{};
+        if (!parseEid(remote.eid, remote_eid) || isAllZero(remote_eid)) {
+            return Status::InvalidArgument("invalid or null remote EID");
+        }
+        return real_jetty->bind(remote, remote_eid);
+    }
+
+    Status unbindJetty(const JettyPtr& jetty) override {
+        if (!jetty) return Status::OK();
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+        return real_jetty->unbind();
+    }
+
+    Status importRemoteTarget(const ContextPtr& context, const std::string& eid,
+                              uint32_t uasid, uint32_t id, uint16_t trans_mode,
+                              uint8_t target_type, uint8_t tp_type,
+                              const std::string& descriptor_hex,
+                              RemoteTargetPtr& target) override {
+        target.reset();
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_context = std::dynamic_pointer_cast<RealContext>(context);
+        if (!real_context || !real_context->valid()) {
+            return invalidHandle("Context");
+        }
+        if (id == 0) {
+            return Status::InvalidArgument(
+                "RM target Jetty ID must be non-zero");
+        }
+        // Fail closed on any profile outside the verified RM/CTP contract.
+        if (trans_mode != URMA_TM_RM || target_type != URMA_JETTY ||
+            tp_type != URMA_CTP) {
+            return Status::InvalidArgument(
+                "RM target profile must be URMA_TM_RM/URMA_JETTY/URMA_CTP");
+        }
+        urma_eid_t remote_eid{};
+        if (!parseEid(eid, remote_eid) || isAllZero(remote_eid)) {
+            return Status::InvalidArgument("invalid or null RM target EID");
+        }
+
+        constexpr size_t kMaxRjettyContextSize = 1U << 20;
+        if (descriptor_hex.size() % 2 != 0 ||
+            descriptor_hex.size() / 2 < sizeof(urma_rjetty_t) ||
+            descriptor_hex.size() / 2 > kMaxRjettyContextSize) {
+            return Status::InvalidArgument("invalid RM rjetty descriptor size");
+        }
+        const size_t descriptor_size = descriptor_hex.size() / 2;
+        std::vector<uint64_t> descriptor_storage(
+            (descriptor_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+        if (!decodeHex(descriptor_hex, descriptor_storage.data(),
+                       descriptor_size)) {
+            return Status::InvalidArgument("malformed RM rjetty descriptor");
+        }
+        auto* descriptor =
+            reinterpret_cast<urma_rjetty_t*>(descriptor_storage.data());
+        if (descriptor->jetty_id.id != id ||
+            descriptor->jetty_id.uasid != uasid ||
+            std::memcmp(descriptor->jetty_id.eid.raw, remote_eid.raw,
+                        URMA_EID_SIZE) != 0 ||
+            descriptor->trans_mode != URMA_TM_RM ||
+            descriptor->type != URMA_JETTY ||
+            descriptor->flag.bs.has_drv_ext != 0) {
+            return Status::InvalidArgument(
+                "RM rjetty descriptor does not match bootstrap metadata");
+        }
+        if (descriptor->flag.bs.has_user_info != 0) {
+            constexpr size_t kExtensionHeaderSize = sizeof(uint32_t);
+            if (descriptor_size < sizeof(urma_rjetty_t) +
+                                      kExtensionHeaderSize) {
+                return Status::InvalidArgument(
+                    "RM rjetty provider extension is truncated");
+            }
+            uint32_t extension_size = 0;
+            std::memcpy(&extension_size,
+                        reinterpret_cast<const uint8_t*>(descriptor) +
+                            sizeof(urma_rjetty_t),
+                        sizeof(extension_size));
+            if (extension_size != descriptor_size - sizeof(urma_rjetty_t) -
+                                      kExtensionHeaderSize) {
+                return Status::InvalidArgument(
+                    "RM rjetty provider extension size is invalid");
+            }
+        } else if (descriptor_size != sizeof(urma_rjetty_t)) {
+            return Status::InvalidArgument(
+                "RM rjetty descriptor has unexpected trailing bytes");
+        } else if (real_context->isBondingDevice()) {
+            return Status::InvalidArgument(
+                "bonding RM rjetty descriptor lacks provider user info");
+        }
+        // CTP is the local path selection for a bonding import. Preserve all
+        // provider-supplied flags and extension bytes from urma_get_rjetty.
+        descriptor->tp_type = URMA_CTP;
+
+        // The import token mirrors the receive-side JFR default; the UASID
+        // contract itself is decided by the selected provider and validated
+        // by native post.
+        urma_token_t token{.token = kUrmaJfrDefaultToken};
+        urma_target_jetty_t* imported =
+            urma_import_jetty(real_context->native(), descriptor, &token);
+        if (imported == nullptr) {
+            return nativePointerError("urma_import_jetty(RM)");
+        }
+        target = std::make_shared<RealRemoteTarget>(std::move(real_context),
+                                                    imported, id, uasid, eid);
+        return Status::OK();
+    }
+
+    Status unimportRemoteTarget(RemoteTargetPtr& target) override {
+        return releaseTypedHandle<RealRemoteTarget, RemoteTarget>(
+            target, "RemoteTarget");
+    }
+
+    Status resetJetty(const JettyPtr& jetty) override {
+        if (!jetty) return Status::OK();
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+        return real_jetty->reset();
+    }
+
+    Status invalidateTargetImports(const JettyPtr& jetty) override {
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty) return invalidHandle("Jetty");
+        real_jetty->forgetTargets();
+        LOG_EVERY_N(INFO, 100)
+            << "UB adapter: detached cached remote-target imports of jetty "
+            << real_jetty->id();
+        return Status::OK();
+    }
+
+    Status quiesceJetty(const JettyPtr& jetty, uint32_t timeout_ms,
+                        std::vector<Completion>& completions) override {
+        completions.clear();
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+        if (timeout_ms == 0 || real_jetty->depth() == 0) {
+            return Status::InvalidArgument(
+                "Jetty quiesce requires a non-zero timeout and depth");
+        }
+        if (real_jetty->flushFenced()) return Status::OK();
+
+        auto real_jfc = real_jetty->jfc();
+        if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
+
+        // Holding the JFC poll lock before entering ERROR makes consumption
+        // of the provider's fake FLUSH_ERR_DONE marker atomic with respect to
+        // normal pollers. Holding the Jetty's own lock inside beginError also
+        // fences a post already crossing the native boundary.
+        std::unique_lock<std::mutex> poll_lock(real_jfc->pollMutex());
+        if (real_jetty->flushFenced()) return Status::OK();
+        if (!real_jetty->errorStarted()) {
+            // Native Jetty IDs may be reused after deletion. Only discard a
+            // stale marker when starting a genuinely new ERROR epoch.
+            real_jfc->clearFlushDone(real_jetty->id());
+        }
+        CHECK_STATUS(real_jetty->beginError());
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        bool flush_done = real_jfc->hasFlushDone(real_jetty->id());
+        std::array<urma_cr_t, 64> polled{};
+        while (!flush_done) {
+            const int count =
+                urma_poll_jfc(real_jfc->nativeSendJfc(),
+                              static_cast<int>(polled.size()), polled.data());
+            if (count < 0) return nativeError("urma_poll_jfc", count);
+            for (int i = 0; i < count; ++i) {
+                const auto& native = polled[static_cast<size_t>(i)];
+                if (native.status == URMA_CR_WR_FLUSH_ERR_DONE) {
+                    real_jfc->rememberFlushDone(native.local_id);
+                }
+                auto completion = convertCompletion(native);
+                if (completion.token != 0) {
+                    real_jfc->releaseSegment(completion.token);
+                }
+                // A lifecycle fence owns only this Jetty. Keep foreign WRs
+                // and entity events on their JFC's normal dispatch path;
+                // caching FLUSH_ERR_DONE alone does not notify its controller.
+                if (native.local_id != real_jetty->id()) {
+                    std::vector<Completion> deferred{completion};
+                    real_jfc->deferCompletions(deferred);
+                } else if (completion.token != 0) {
+                    completions.push_back(completion);
+                }
+            }
+            flush_done = flush_done || real_jfc->hasFlushDone(real_jetty->id());
+            if (flush_done) break;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return Status::RdmaError(
+                    "timed out waiting for URMA Jetty flush-done fence");
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+
+        const size_t flush_batch =
+            std::min<size_t>(real_jetty->depth(), polled.size());
+        size_t total_flushed = 0;
+        while (true) {
+            const int count =
+                urma_flush_jetty(real_jetty->native(),
+                                 static_cast<int>(flush_batch), polled.data());
+            if (count < 0) return nativeError("urma_flush_jetty", count);
+            if (count == 0) break;
+            total_flushed += static_cast<size_t>(count);
+            if (total_flushed > real_jetty->depth()) {
+                return Status::InternalError(
+                    "URMA Jetty flush exceeded its queue depth");
+            }
+            for (int i = 0; i < count; ++i) {
+                auto completion =
+                    convertCompletion(polled[static_cast<size_t>(i)]);
+                if (completion.token == 0) {
+                    return Status::InternalError(
+                        "URMA Jetty flush returned an entity marker");
+                }
+                real_jfc->releaseSegment(completion.token);
+                completions.push_back(completion);
+            }
+        }
+        real_jetty->markSoftwareSqEmpty();
+        CHECK_STATUS(real_jetty->markFlushFenced(flush_done));
+        real_jfc->clearFlushDone(real_jetty->id());
+        real_jfc->releaseSegmentsForJetty(real_jetty->id());
+        return Status::OK();
+    }
+
+    // --- Asynchronous drain primitives (design §4.1) -----------------------
+
+    Status modifyJettyError(const JettyPtr& jetty,
+                            uint64_t error_epoch) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+        auto real_jfc = real_jetty->jfc();
+        if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
+        (void)error_epoch;
+        // Native Jetty IDs may be reused after deletion, so a flush-done record
+        // left by a previous epoch of the same id must not satisfy this one.
+        // The poll lock makes the clear atomic with respect to a concurrent
+        // poller's rememberFlushDone; it is taken for the bookkeeping only and
+        // never held across a provider wait (unlike quiesceJetty).
+        {
+            std::lock_guard<std::mutex> poll_lock(real_jfc->pollMutex());
+            if (!real_jetty->errorStarted()) {
+                real_jfc->clearFlushDone(real_jetty->id());
+            }
+        }
+        // beginError() takes the Jetty's own mutex, which post() also holds, so
+        // a successful return proves no post is in flight any more.
+        return real_jetty->beginError();
+    }
+
+    EntityMarkerKind classifyEntityMarker(
+        const Completion& completion) const override {
+        switch (completion.native_status) {
+            case URMA_CR_WR_FLUSH_ERR_DONE:
+                return EntityMarkerKind::kFlushDone;
+            case URMA_CR_WR_SUSPEND_DONE:
+                return EntityMarkerKind::kSuspendDone;
+            default:
+                return EntityMarkerKind::kNone;
+        }
+    }
+
+    // T-13 / C02: the versioned capability statement of the real provider
+    // stack. Every flag below is backed by an implemented and exercised
+    // primitive on this adapter; reset re-arm stays unproven (B-03/G-01: a
+    // reset object is retired, never recycled) and the completion-length
+    // semantics stay kZeroIsUnreported until a versioned provider statement
+    // freezes the zero convention (E-03).
+    [[nodiscard]] ProviderContract providerContract() const override {
+        ProviderContract contract;
+        contract.provider_id = "urma-native";
+        contract.native_api_version = nativeApiVersion();
+        contract.abi_size = nativeSegmentDescriptorSize();
+        contract.software_flush = true;
+        contract.marker_flush = true;
+        contract.delete_tristate = true;
+        contract.async_drain = true;
+        contract.event_barrier = true;
+        contract.reset_rearm_proven = false;
+        contract.length_semantics = LengthSemantics::kZeroIsUnreported;
+        return contract;
+    }
+
+    Status flushJettyOnce(const JettyPtr& jetty,
+                          std::vector<Completion>& out) override {
+        out.clear();
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+        if (real_jetty->depth() == 0) {
+            return Status::InvalidArgument(
+                "Jetty flush requires a non-zero queue depth");
+        }
+        auto real_jfc = real_jetty->jfc();
+        if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
+        // A software flush is only meaningful once the Jetty is in ERROR.
+        if (!real_jetty->errorStarted()) {
+            return Status::InvalidArgument(
+                "cannot flush a Jetty that never entered ERROR");
+        }
+        if (real_jetty->flushFenced()) return Status::OK();
+
+        std::array<urma_cr_t, 64> polled{};
+        const size_t batch =
+            std::min<size_t>(real_jetty->depth(), polled.size());
+        const int count = urma_flush_jetty(
+            real_jetty->native(), static_cast<int>(batch), polled.data());
+        if (count < 0) return nativeError("urma_flush_jetty", count);
+        if (count == 0) real_jetty->markSoftwareSqEmpty();
+        for (int i = 0; i < count; ++i) {
+            auto completion = convertCompletion(polled[static_cast<size_t>(i)]);
+            if (completion.token == 0) {
+                // The software SQ cannot yield entity markers; a provider that
+                // reports one has changed behavior and the drain must stop.
+                return Status::InternalError(
+                    "URMA Jetty flush returned an entity marker");
+            }
+            real_jfc->releaseSegment(completion.token);
+            out.push_back(completion);
+        }
+        return Status::OK();
+    }
+
+    Status finishDrain(const JettyPtr& jetty) override {
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
+        auto real_jfc = real_jetty->jfc();
+        if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
+        {
+            std::lock_guard<std::mutex> poll_lock(real_jfc->pollMutex());
+            if (real_jetty->flushFenced()) return Status::OK();
+            CHECK_STATUS(real_jetty->markFlushFenced(
+                real_jfc->hasFlushDone(real_jetty->id())));
+            real_jfc->clearFlushDone(real_jetty->id());
+        }
+        real_jfc->releaseSegmentsForJetty(real_jetty->id());
+        return Status::OK();
+    }
+
+   private:
+    struct NativeWorkRequest {
+        bondp_jfs_wr_t extended{};
+        urma_jfs_wr_t& base() { return extended.base; }
+        urma_sge_t local_sge{};
+        urma_sge_t remote_sge{};
+    };
+
+    PostOutcome postNative(const JettyPtr& jetty,
+                           std::span<const WorkRequest> requests,
+                           NativeWorkRequest* single) {
+        PostOutcome outcome;
+        outcome.request_count = requests.size();
+        // F5: a failure before the native call (validation, retention) proves
+        // zero acceptance because the provider was never reached.
+        auto fail = [&outcome](const Status& status) {
+            outcome.status = status;
+            outcome.posted_count = 0;
+            outcome.evidence = PostEvidence::kProviderReported;
+            return outcome;
+        };
+        std::shared_ptr<RuntimeLease> runtime;
+        const Status runtime_status = getRuntime(runtime);
+        if (!runtime_status.ok()) return fail(runtime_status);
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid())
+            return fail(invalidHandle("Jetty"));
+        // RM requests are accepted here with their explicit per-WR target
+        // (WorkRequest::target); the loop below rejects an RM request without
+        // one and an RC request with one. The provider overload that takes a
+        // RemoteJettyInfo stays available for callers that only have the
+        // descriptor, but the merged data path uses the target-carrying form.
+        if (requests.empty()) {
+            outcome.status = Status::OK();
+            return outcome;
+        }
+
+        std::vector<NativeWorkRequest> batch;
+        if (!single) batch.resize(requests.size());
+        auto native_requests = single ? std::span(single, 1) : std::span(batch);
+
+        std::lock_guard<std::mutex> jetty_lock(real_jetty->mutex());
+        const bool rm_mode = real_jetty->rmMode();
+        // RM posts carry an explicit imported target per WR and never rely on
+        // a bound remote Jetty; RC posts must not set a target and require a
+        // completed bind.
+        if (rm_mode) {
+            if (!real_jetty->postable()) {
+                return fail(
+                    Status::InvalidArgument("RM Jetty is not postable"));
+            }
+        } else if (!real_jetty->postable() || real_jetty->remote() == nullptr) {
+            return fail(
+                Status::InvalidArgument("Jetty is not bound and postable"));
+        }
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const WorkRequest& request = requests[i];
+            if (rm_mode != (request.target != nullptr)) {
+                return fail(Status::InvalidArgument(
+                    rm_mode ? "RM work requests must set an explicit target"
+                            : "RC work requests must not set a target"));
+            }
+            urma_target_jetty_t* request_target = nullptr;
+            if (rm_mode) {
+                auto real_target =
+                    std::dynamic_pointer_cast<RealRemoteTarget>(request.target);
+                if (!real_target || !real_target->valid()) {
+                    return fail(invalidHandle("RemoteTarget"));
+                }
+                if (real_target->context().get() !=
+                    real_jetty->context().get()) {
+                    return fail(Status::InvalidArgument(
+                        "RM target belongs to another Context"));
+                }
+                request_target = real_target->native();
+            }
+            if (request.token == 0) {
+                return fail(Status::InvalidArgument(
+                    "work request token zero is reserved"));
+            }
+            if (request.length == 0 ||
+                request.length > std::numeric_limits<uint32_t>::max()) {
+                return fail(
+                    Status::InvalidArgument("invalid work request length"));
+            }
+
+            auto local = std::dynamic_pointer_cast<RealLocalSegment>(
+                request.local_segment);
+            auto remote = std::dynamic_pointer_cast<RealRemoteSegment>(
+                request.remote_segment);
+            if (!local || !local->valid())
+                return fail(invalidHandle("LocalSegment"));
+            if (!remote || !remote->valid()) {
+                return fail(invalidHandle("RemoteSegment"));
+            }
+            if (local->context().get() != real_jetty->context().get() ||
+                remote->context().get() != real_jetty->context().get()) {
+                return fail(Status::InvalidArgument(
+                    "work request segments belong to another Context"));
+            }
+            if (!checkedRangeContains(local->address(), local->length(),
+                                      request.local_address, request.length) ||
+                !checkedRangeContains(remote->address(), remote->length(),
+                                      request.remote_address, request.length)) {
+                return fail(Status::InvalidArgument(
+                    "work request lies outside a registered segment"));
+            }
+
+            NativeWorkRequest& native = native_requests[i];
+            auto& wr = native.base();
+            if (request.chip_affinity) {
+                if (!isBondingDevice(real_jetty->context()->deviceInfo()) ||
+                    request.src_chip_id == 0 || request.src_chip_id == 0xff ||
+                    request.dst_chip_id == 0 || request.dst_chip_id == 0xff) {
+                    return fail(
+                        Status::InvalidArgument("Invalid UB chip affinity"));
+                }
+                wr.flag.bs.has_drv_ext = 1;
+                native.extended.src_chip_id = request.src_chip_id;
+                native.extended.dst_chip_id = request.dst_chip_id;
+            }
+            native.local_sge.addr = request.local_address;
+            native.local_sge.len = static_cast<uint32_t>(request.length);
+            native.local_sge.tseg = local->native();
+            native.remote_sge.addr = request.remote_address;
+            native.remote_sge.len = static_cast<uint32_t>(request.length);
+            native.remote_sge.tseg = remote->native();
+
+            wr.opcode = request.operation == Operation::READ ? URMA_OPC_READ
+                                                             : URMA_OPC_WRITE;
+            wr.flag.bs.complete_enable = 1;
+            // Unpooled RM uses this WR's explicit imported target; RC keeps
+            // the bound remote Jetty.
+            wr.tjetty = rm_mode ? request_target : real_jetty->remote();
+            wr.user_ctx = request.token;
+            if (request.operation == Operation::READ) {
+                wr.rw.src.sge = &native.remote_sge;
+                wr.rw.dst.sge = &native.local_sge;
+            } else {
+                wr.rw.src.sge = &native.local_sge;
+                wr.rw.dst.sge = &native.remote_sge;
+            }
+            wr.rw.src.num_sge = 1;
+            wr.rw.dst.num_sge = 1;
+            wr.next = i + 1 == requests.size() ? nullptr
+                                               : &native_requests[i + 1].base();
+        }
+
+        // Retain both segment handles before crossing the native post
+        // boundary. This prevents buffer removal from unregistering memory
+        // while a WR is still in flight. poll() releases the references by
+        // completion token.
+        const auto& jfc = real_jetty->jfc();
+        const Status retained = single
+            ? jfc->retainSegment(real_jetty->id(), requests.front())
+            : jfc->retainSegments(real_jetty->id(), requests);
+        if (!retained.ok()) return fail(retained);
+
+        urma_jfs_wr_t* bad_wr = nullptr;
+        const int rc = urma_post_jetty_send_wr(
+            real_jetty->native(), &native_requests.front().base(), &bad_wr);
+        if (rc == URMA_SUCCESS) {
+            outcome.posted_count = requests.size();
+            outcome.evidence = PostEvidence::kProviderReported;
+            return outcome;
+        }
+        outcome.status = nativeError("urma_post_jetty_send_wr", rc);
+        // INV-POST-2: posted_count stays the true prefix that crossed the
+        // boundary. If the provider named a failing WR inside our chain, that
+        // index is the exact prefix; otherwise the prefix is unknown and the
+        // evidence channel (not a fabricated count) carries that fact.
+        bool position_reported = false;
+        if (bad_wr != nullptr) {
+            for (size_t i = 0; i < native_requests.size(); ++i) {
+                if (bad_wr == &native_requests[i].base()) {
+                    outcome.posted_count = i;
+                    position_reported = true;
+                    break;
+                }
+            }
+        }
+        outcome.evidence = position_reported ? PostEvidence::kProviderReported
+                                             : PostEvidence::kNoFailingWr;
+        if (!position_reported && single) {
+            // The provider did not prove rejection. Keep the segment pins
+            // until the completion or flush fence resolves this WR.
+            return outcome;
+        }
+        for (size_t i = outcome.posted_count; i < requests.size(); ++i) {
+            jfc->releaseSegment(requests[i].token);
+        }
+        return outcome;
+    }
+
+   public:
+    PostOutcome postDetailed(
+        const JettyPtr& jetty,
+        const std::vector<WorkRequest>& requests) override {
+        return postNative(jetty, requests, nullptr);
+    }
+
+    PostResult postOne(const JettyPtr& jetty,
+                       const WorkRequest& request) override {
+        NativeWorkRequest wr;
+        const auto outcome = postNative(jetty, std::span(&request, 1), &wr);
+        return PostResult{outcome.status, classifyPostAcceptance(outcome),
+                          outcome.posted_count};
+    }
+
+    Status post(const JettyPtr& jetty, const std::vector<WorkRequest>& requests,
+                size_t& posted_count) override {
+        const PostOutcome outcome = postDetailed(jetty, requests);
+        posted_count = outcome.posted_count;
+        return outcome.status;
+    }
+
+    PostOutcome postDetailed(const JettyPtr& jetty,
+                             const RemoteJettyInfo& target,
+                             const WorkRequest& request) override {
+        PostOutcome outcome;
+        outcome.request_count = 1;
+        auto fail = [&outcome](const Status& status) {
+            outcome.status = status;
+            outcome.posted_count = 0;
+            outcome.evidence = PostEvidence::kProviderReported;
+            return outcome;
+        };
+        std::shared_ptr<RuntimeLease> runtime;
+        const Status runtime_status = getRuntime(runtime);
+        if (!runtime_status.ok()) return fail(runtime_status);
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty || !real_jetty->valid())
+            return fail(invalidHandle("Jetty"));
+        if (!real_jetty->reliableMessage()) {
+            return fail(Status::InvalidArgument(
+                "per-WR remote target requires an RM Jetty"));
+        }
+        if (request.token == 0) {
+            return fail(
+                Status::InvalidArgument("work request token zero is reserved"));
+        }
+        if (request.length == 0 ||
+            request.length > std::numeric_limits<uint32_t>::max()) {
+            return fail(Status::InvalidArgument("invalid work request length"));
+        }
+        auto local =
+            std::dynamic_pointer_cast<RealLocalSegment>(request.local_segment);
+        auto remote = std::dynamic_pointer_cast<RealRemoteSegment>(
+            request.remote_segment);
+        if (!local || !local->valid())
+            return fail(invalidHandle("LocalSegment"));
+        if (!remote || !remote->valid())
+            return fail(invalidHandle("RemoteSegment"));
+        if (local->context().get() != real_jetty->context().get() ||
+            remote->context().get() != real_jetty->context().get()) {
+            return fail(Status::InvalidArgument(
+                "work request segments belong to another Context"));
+        }
+        if (!checkedRangeContains(local->address(), local->length(),
+                                  request.local_address, request.length) ||
+            !checkedRangeContains(remote->address(), remote->length(),
+                                  request.remote_address, request.length)) {
+            return fail(Status::InvalidArgument(
+                "work request lies outside a registered segment"));
+        }
+
+        std::lock_guard<std::mutex> jetty_lock(real_jetty->mutex());
+        if (!real_jetty->postable()) {
+            return fail(Status::InvalidArgument("Jetty is not postable"));
+        }
+        urma_target_jetty_t* native_target = nullptr;
+        const Status imported =
+            real_jetty->importTargetLocked(target, native_target);
+        if (!imported.ok()) return fail(imported);
+
+        urma_sge_t local_sge{};
+        local_sge.addr = request.local_address;
+        local_sge.len = static_cast<uint32_t>(request.length);
+        local_sge.tseg = local->native();
+        urma_sge_t remote_sge{};
+        remote_sge.addr = request.remote_address;
+        remote_sge.len = static_cast<uint32_t>(request.length);
+        remote_sge.tseg = remote->native();
+
+        urma_jfs_wr_t wr{};
+        wr.opcode = request.operation == Operation::READ ? URMA_OPC_READ
+                                                         : URMA_OPC_WRITE;
+        wr.flag.bs.complete_enable = 1;
+        wr.tjetty = native_target;
+        wr.user_ctx = request.token;
+        if (request.operation == Operation::READ) {
+            wr.rw.src.sge = &remote_sge;
+            wr.rw.dst.sge = &local_sge;
+        } else {
+            wr.rw.src.sge = &local_sge;
+            wr.rw.dst.sge = &remote_sge;
+        }
+        wr.rw.src.num_sge = 1;
+        wr.rw.dst.num_sge = 1;
+        wr.next = nullptr;
+
+        std::vector<WorkRequest> retained{request};
+        const Status retained_status =
+            real_jetty->jfc()->retainSegments(real_jetty->id(), retained);
+        if (!retained_status.ok()) return fail(retained_status);
+        urma_jfs_wr_t* bad_wr = nullptr;
+        const int rc =
+            urma_post_jetty_send_wr(real_jetty->native(), &wr, &bad_wr);
+        if (rc == URMA_SUCCESS) {
+            outcome.posted_count = 1;
+            outcome.evidence = PostEvidence::kProviderReported;
+            return outcome;
+        }
+        outcome.status = nativeError("urma_post_jetty_send_wr", rc);
+        // A single WR: bad_wr == &wr proves it did not cross the boundary;
+        // a missing position proves nothing, so it stays Unknown (never a
+        // rollback) and the caller must wait for a fence.
+        if (bad_wr == &wr) {
+            outcome.evidence = PostEvidence::kProviderReported;
+        } else {
+            outcome.evidence = PostEvidence::kNoFailingWr;
+        }
+        real_jetty->jfc()->releaseSegment(request.token);
+        return outcome;
+    }
+
+    Status post(const JettyPtr& jetty, const RemoteJettyInfo& target,
+                const WorkRequest& request, size_t& posted_count) override {
+        const PostOutcome outcome = postDetailed(jetty, target, request);
+        posted_count = outcome.posted_count;
+        return outcome.status;
+    }
+
+    Status poll(const JfcPtr& jfc, size_t max_completions,
+                std::vector<Completion>& completions) override {
+        mooncake::transfer_diag::Scope perf_scope_SD_TENT_POLL(
+            PerfKey::SD_TENT_POLL);
+        completions.clear();
+        std::shared_ptr<RuntimeLease> runtime;
+        CHECK_STATUS(getRuntime(runtime));
+        auto real_jfc = std::dynamic_pointer_cast<RealJfc>(jfc);
+        if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
+        if (max_completions == 0 ||
+            max_completions > static_cast<size_t>(INT_MAX)) {
+            return Status::InvalidArgument("invalid maximum completion count");
+        }
+
+        std::lock_guard<std::mutex> lock(real_jfc->pollMutex());
+        auto& native_completions = real_jfc->pollScratch();
+        if (native_completions.size() < max_completions) {
+            native_completions.resize(max_completions);
+        }
+        const int count = urma_poll_jfc(real_jfc->nativeSendJfc(),
+                                        static_cast<int>(max_completions),
+                                        native_completions.data());
+        if (count < 0) return nativeError("urma_poll_jfc", count);
+
+        completions.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const urma_cr_t& native = native_completions[i];
+            Completion completion = convertCompletion(native);
+            if (native.status == URMA_CR_WR_FLUSH_ERR_DONE) {
+                real_jfc->rememberFlushDone(native.local_id);
+            }
+            completions.push_back(completion);
+            real_jfc->releaseSegment(completion.token);
+        }
+        return Status::OK();
+    }
+
+   private:
+    Status getRuntime(std::shared_ptr<RuntimeLease>& output) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!runtime_) {
+            return Status::InvalidArgument(
+                "URMA adapter is not initialized or has been shut down");
+        }
+        output = runtime_;
+        return Status::OK();
+    }
+
+    BondingOptions bondingOptions() const {
+        std::lock_guard<std::mutex> lock(bonding_mutex_);
+        return bonding_;
+    }
+
+    mutable std::mutex mutex_;
+    mutable std::mutex bonding_mutex_;
+    std::shared_ptr<RuntimeLease> runtime_;
+    // Applied to every bonding device opened after setBondingOptions(); the
+    // default keeps STANDALONE/IODIE for adapters used without a transport
+    // (probe self-test, real-device test).
+    BondingOptions bonding_;
+};
+
+#endif  // defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+
+}  // namespace
+
+std::shared_ptr<UrmaAdapter> createDefaultUrmaAdapter() {
+#ifdef TENT_UB_MOCK_ADAPTER
+    if (mock::loopbackRequested()) return mock::createLoopbackUrmaAdapter();
+#endif
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+    return std::make_shared<RealUrmaAdapter>();
+#else
+    return std::make_shared<UnavailableUrmaAdapter>();
+#endif
+}
+
+}  // namespace ub
+}  // namespace tent
+}  // namespace mooncake

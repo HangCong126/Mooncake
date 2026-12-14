@@ -19,12 +19,12 @@
 
 #include "tent/runtime/segment_manager.h"
 #include "tent/runtime/segment_registry.h"
-#include "tent/transport/ub/buffers.h"
-#include "tent/transport/ub/context.h"
-#include "tent/transport/ub/identity_import.h"
-#include "tent/transport/ub/topology_attrs.h"
+#include "ub_reliability/buffers.h"
+#include "ub_reliability/context.h"
+#include "ub_reliability/identity_import.h"
+#include "ub_reliability/topology_attrs.h"
 #include "tent/transport/ub/ub_transport.h"
-#include "tent/transport/ub/workers.h"
+#include "ub_reliability/workers.h"
 
 namespace mooncake::tent::ub {
 namespace {

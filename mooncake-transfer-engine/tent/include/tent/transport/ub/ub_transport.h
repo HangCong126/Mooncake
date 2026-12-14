@@ -11,11 +11,11 @@
 
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/transport.h"
-#include "tent/transport/ub/cold_resolve_scheduler.h"
-#include "tent/transport/ub/path_registry.h"
+#include "ub_reliability/cold_resolve_scheduler.h"
+#include "ub_reliability/path_registry.h"
 #include "ub_reliability/reliable_device.h"
-#include "tent/transport/ub/probe_resources.h"
-#include "tent/transport/ub/probe_stats.h"
+#include "ub_reliability/probe_resources.h"
+#include "ub_reliability/probe_stats.h"
 
 namespace mooncake::ub_reliability {
 class Device;

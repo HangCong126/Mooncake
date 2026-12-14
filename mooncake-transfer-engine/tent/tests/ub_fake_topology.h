@@ -12,7 +12,7 @@
 
 #include "tent/runtime/segment_registry.h"
 #include "tent/runtime/topology.h"
-#include "tent/transport/ub/topology_attrs.h"
+#include "ub_reliability/topology_attrs.h"
 #include "ub_fake_urma.h"
 
 namespace mooncake {

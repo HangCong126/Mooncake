@@ -29,7 +29,7 @@
 #include "tent/common/config.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/transfer_engine.h"
-#include "tent/transport/ub/params.h"
+#include "ub_reliability/params.h"
 
 #ifndef _WIN32
 #include <asio.hpp>

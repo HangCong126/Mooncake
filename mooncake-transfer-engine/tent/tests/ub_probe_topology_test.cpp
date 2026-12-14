@@ -11,9 +11,9 @@
 #include <vector>
 
 #include "tent/runtime/segment.h"
-#include "tent/transport/ub/params.h"
-#include "tent/transport/ub/probe_topology.h"
-#include "tent/transport/ub/topology_attrs.h"
+#include "ub_reliability/params.h"
+#include "ub_reliability/probe_topology.h"
+#include "ub_reliability/topology_attrs.h"
 
 namespace mooncake::tent::ub {
 namespace {

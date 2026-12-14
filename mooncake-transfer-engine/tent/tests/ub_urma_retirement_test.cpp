@@ -4,7 +4,7 @@
 // Exercise the real native owners with a tiny SDK shim, without UB hardware.
 // Including the implementation keeps private provider types out of the API.
 #define TENT_HAS_REAL_URMA 1
-#include "../src/transport/ub/urma_adapter.cpp"
+#include "urma_adapter.cpp"
 
 #include <gtest/gtest.h>
 

@@ -24,7 +24,7 @@
 #include <memory>
 #include <vector>
 
-#include "tent/transport/ub/probe_link_manager.h"
+#include "ub_reliability/probe_link_manager.h"
 #include "ub_probe_test_support.h"
 
 namespace mooncake {

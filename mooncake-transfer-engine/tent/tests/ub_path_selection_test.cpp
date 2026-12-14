@@ -12,9 +12,9 @@
 #include <thread>
 #include <vector>
 
-#include "tent/transport/ub/path_load_ledger.h"
-#include "tent/transport/ub/probe_link_manager.h"
-#include "tent/transport/ub/workers.h"
+#include "ub_reliability/path_load_ledger.h"
+#include "ub_reliability/probe_link_manager.h"
+#include "ub_reliability/workers.h"
 #include "ub_probe_test_support.h"
 
 namespace mooncake::tent::ub {

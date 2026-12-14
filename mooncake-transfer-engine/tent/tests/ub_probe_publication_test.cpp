@@ -7,7 +7,7 @@
 
 #include <string>
 
-#include "tent/transport/ub/probe_bootstrap.h"
+#include "ub_reliability/probe_bootstrap.h"
 #include "tent/thirdparty/nlohmann/json.h"
 
 namespace mooncake::tent::ub {

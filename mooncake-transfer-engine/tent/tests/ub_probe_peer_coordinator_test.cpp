@@ -17,13 +17,13 @@
 
 #include "tent/runtime/segment_manager.h"
 #include "tent/runtime/segment_registry.h"
-#include "tent/transport/ub/params.h"
-#include "tent/transport/ub/probe_peer_coordinator.h"
-#include "tent/transport/ub/probe_peer_registry.h"
-#include "tent/transport/ub/probe_peer_source.h"
-#include "tent/transport/ub/probe_provider_standalone.h"
-#include "tent/transport/ub/probe_topology.h"
-#include "tent/transport/ub/topology_attrs.h"
+#include "ub_reliability/params.h"
+#include "ub_reliability/probe_peer_coordinator.h"
+#include "ub_reliability/probe_peer_registry.h"
+#include "ub_reliability/probe_peer_source.h"
+#include "ub_reliability/probe_provider_standalone.h"
+#include "ub_reliability/probe_topology.h"
+#include "ub_reliability/topology_attrs.h"
 #include "ub_fake_urma.h"
 
 namespace mooncake::tent::ub {

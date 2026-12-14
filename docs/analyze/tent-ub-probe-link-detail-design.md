@@ -214,9 +214,9 @@ A 侧的表记录 A→B 的 8 条，B 侧的表记录 B→A 的 8 条；两侧�
 
 | 既有机制 | W1 的处理 |
 | --- | --- |
-| RailMonitor 的 pause/错误窗口（[rail_monitor.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/rail_monitor.h#L76) 的 `RailStats::paused`、[workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L681) 与 `#L731` 的 `paused` 跳过候选） | **保持原样**，W1 不移除、不改语义；健康状态机只旁路观测 |
-| 首次错误即 `endpoint_retirer_` 退役整条 endpoint（[workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L1010-L1025)；`MEMORY_ERROR`/`UNKNOWN_ERROR` 分支不退役） | **保持原样**；W1 只额外把这次错误喂给健康状态机 |
-| 业务超时同步 quiesce（[workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L1035) `scanTimeouts`） | **保持原样**；probe 超时不走这里（决策 D-3） |
+| RailMonitor 的 pause/错误窗口（[rail_monitor.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/rail_monitor.h#L76) 的 `RailStats::paused`、[workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L681) 与 `#L731` 的 `paused` 跳过候选） | **保持原样**，W1 不移除、不改语义；健康状态机只旁路观测 |
+| 首次错误即 `endpoint_retirer_` 退役整条 endpoint（[workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L1010-L1025)；`MEMORY_ERROR`/`UNKNOWN_ERROR` 分支不退役） | **保持原样**；W1 只额外把这次错误喂给健康状态机 |
+| 业务超时同步 quiesce（[workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L1035) `scanTimeouts`） | **保持原样**；probe 超时不走这里（决策 D-3） |
 | K / quota / lease | 探测完全不占（不经 post 池） |
 | 池化侧"探测 Jetty 资源角色"（旧口径） | **移除**：探测 Jetty 由本侧自建自管，不占业务池、不做租借/预算/tombstone |
 
@@ -302,8 +302,8 @@ flowchart TB
 
 | 文件 | 改动 |
 | --- | --- |
-| [workers.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/workers.h) / [workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp) | poll 槽位带 role + 两遍轮询；`dispatchCompletion`；业务证据喂给；两个启停钩子 |
-| [params.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/params.h) | §13.1 的配置键与校验（需新增字符串枚举、固定值拒绝、跨键约束三类 helper，**不是纯加法**） |
+| [workers.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/workers.h) / [workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp) | poll 槽位带 role + 两遍轮询；`dispatchCompletion`；业务证据喂给；两个启停钩子 |
+| [params.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/params.h) | §13.1 的配置键与校验（需新增字符串枚举、固定值拒绝、跨键约束三类 helper，**不是纯加法**） |
 | [ub_transport.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/ub_transport.cpp) | provider / PLM / scheduler 装配与启停顺序 |
 | [tests/CMakeLists.txt](../../mooncake-transfer-engine/tent/tests/CMakeLists.txt) | 4 个测试目标（`USE_UB` 分支内） |
 
@@ -326,7 +326,7 @@ struct PathVersion {                  // 健康表主键（对应总设计的"Pa
 };
 ```
 
-- `ProbePathKey` 与现有 `UbRailKey`（[rail_monitor.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/rail_monitor.h#L32)）同粒度，但**不参与业务 post 的 `endpoint_generation`**；后者的代次语义分别由 `topology_epoch`/`target_epoch`/`jetty_generation` 承担。
+- `ProbePathKey` 与现有 `UbRailKey`（[rail_monitor.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/rail_monitor.h#L32)）同粒度，但**不参与业务 post 的 `endpoint_generation`**；后者的代次语义分别由 `topology_epoch`/`target_epoch`/`jetty_generation` 承担。
 - `PathVersion` 变化（拓扑/target 换代）= 新条目、旧的作废，**不原地改写**（总设计 §9.2）。
 
 ```cpp
@@ -417,7 +417,7 @@ inline bool     isProbeToken(uint64_t t)     { return (t >> kTokenKindShift) == 
 ```
 
 - `token == 0` 仍保留给 marker（不参与探测）。
-- 业务 token 继续用现有单调计数（[workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L1162) 的 `nextCompletionToken`），实际不可能触及 2^48，无需改动。
+- 业务 token 继续用现有单调计数（[workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L1162) 的 `nextCompletionToken`），实际不可能触及 2^48，无需改动。
 - poll 线程的判定顺序：**先 namespace，再看 status/flag**（为 W4 的 flag/status 陷阱留好位置，见 §11.2）。
 
 ### 5.4 主键与生命周期
@@ -648,7 +648,7 @@ dispatchCompletion(c):                 # UbWorkers 内
 
 `onProbeCompletion` 在 poll 线程里只做 O(1) 的"查表 → 认领 → 结算健康 → 放槽"，不调用池化侧、不等锁外的长操作；所有 sink 在解锁后调用（§14.1-6）。
 
-顺带一条给 P0-B 的注释：shared JFC 模式下 `quiesceJetty` 会对**整个发送 CQ** 的 CR 逐条 `releaseSegment(token)`（[urma_adapter.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/urma_adapter.cpp#L1488-L1502)），对未知 token 是 no-op（`inflight_segments_.erase`），所以探测 WR 即使被业务 quiesce 回吐也不会破坏业务记账；但**不要把探测 WR 注册进业务的 `inflight_segments_`**。
+顺带一条给 P0-B 的注释：shared JFC 模式下 `quiesceJetty` 会对**整个发送 CQ** 的 CR 逐条 `releaseSegment(token)`（[urma_adapter.cpp](../../mooncake-transfer-engine/ub-reliability/src/urma_adapter.cpp#L1488-L1502)），对未知 token 是 no-op（`inflight_segments_.erase`），所以探测 WR 即使被业务 quiesce 回吐也不会破坏业务记账；但**不要把探测 WR 注册进业务的 `inflight_segments_`**。
 
 ### 9.2 结算算法
 
@@ -864,7 +864,7 @@ dispatchCompletion(c):
 
 **顺序必须是 namespace 先行**：探测 Jetty 退役排空时，其 in-flight 探测 WR 的完成可能带 flush 标记；若先走业务分支会漏进业务结算。W4 补齐 flag/status 分类时只改第 2 步之后。
 
-W1 的可验证范围要说清楚：当前 `Completion`（[urma_adapter.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/urma_adapter.h#L194)）**没有 flag 字段**，且 `convertCompletion` 会按 status 把 `SUSPEND_DONE/FLUSH_ERR_DONE` 的 token 清 0。因此 W1 只能验证"探测 token + lane 类错误"走命名空间；"带 flush 标记的真实探测 CQE 不被误判"要等 W4 的 typed flag 才有完整判据（§14.2 #12 已拆成两段）。
+W1 的可验证范围要说清楚：当前 `Completion`（[urma_adapter.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/urma_adapter.h#L194)）**没有 flag 字段**，且 `convertCompletion` 会按 status 把 `SUSPEND_DONE/FLUSH_ERR_DONE` 的 token 清 0。因此 W1 只能验证"探测 token + lane 类错误"走命名空间；"带 flush 标记的真实探测 CQE 不被误判"要等 W4 的 typed flag 才有完整判据（§14.2 #12 已拆成两段）。
 
 ### 11.3 业务证据喂给
 

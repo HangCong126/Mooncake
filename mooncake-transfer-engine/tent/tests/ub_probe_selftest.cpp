@@ -47,13 +47,13 @@
 #include <vector>
 
 #include "tent/thirdparty/nlohmann/json.h"
-#include "tent/transport/ub/device_selection.h"
-#include "tent/transport/ub/probe_link_manager.h"
-#include "tent/transport/ub/probe_peer_handshake.h"
-#include "tent/transport/ub/probe_poster_urma.h"
-#include "tent/transport/ub/probe_provider_standalone.h"
-#include "tent/transport/ub/probe_scheduler.h"
-#include "tent/transport/ub/urma_adapter.h"
+#include "ub_reliability/device_selection.h"
+#include "ub_reliability/probe_link_manager.h"
+#include "ub_reliability/probe_peer_handshake.h"
+#include "ub_reliability/probe_poster_urma.h"
+#include "ub_reliability/probe_provider_standalone.h"
+#include "ub_reliability/probe_scheduler.h"
+#include "ub_reliability/urma_adapter.h"
 
 namespace mooncake {
 namespace tent {
