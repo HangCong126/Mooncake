@@ -9,6 +9,8 @@
 #include <thread>
 
 #include "loopback_urma_adapter.h"
+#include "tent/common/config.h"
+#include "tent/transport/ub/ub_probe_views.h"
 #include "ub_reliability/device.h"
 
 namespace mooncake::ub_reliability {
@@ -20,14 +22,14 @@ using namespace mooncake::tent;
 // device library directly, without TENT's runtime, RPC or platform library.
 class LocalHost final : public DeviceHost, public SegmentLookup {
    public:
-    LocalHost() {
+    LocalHost() : lookup_(*this) {
         segment_->name = "local-host";
         segment_->rpc_server_addr = segment_->name;
         segment_->type = SegmentType::Memory;
         segment_->detail = MemorySegmentDesc{};
     }
 
-    SegmentLookup& segments() override { return *this; }
+    ub::UbSegmentLookup& segments() override { return lookup_; }
 
     SegmentDescRef getLocal() override {
         std::lock_guard lock(segment_mutex_);
@@ -47,9 +49,18 @@ class LocalHost final : public DeviceHost, public SegmentLookup {
     Status publish(const Publish& update) override {
         std::lock_guard lock(segment_mutex_);
         auto next = std::make_shared<SegmentDesc>(*segment_);
-        CHECK_STATUS(update(*next));
+        ub::TentSegmentEditor editor(*next);
+        CHECK_STATUS(update(editor));
         segment_ = std::move(next);
         return Status::OK();
+    }
+
+    void setBuffers(std::vector<BufferDesc> buffers) {
+        std::lock_guard lock(segment_mutex_);
+        auto next = std::make_shared<SegmentDesc>(*segment_);
+        std::get<MemorySegmentDesc>(next->detail).buffers =
+            std::move(buffers);
+        segment_ = std::move(next);
     }
 
     void setBootstrapHandler(const BootstrapHandler& handler) override {
@@ -79,6 +90,7 @@ class LocalHost final : public DeviceHost, public SegmentLookup {
    private:
     std::mutex segment_mutex_;
     SegmentDescRef segment_ = std::make_shared<SegmentDesc>();
+    ub::TentSegmentLookup lookup_;
     std::mutex handler_mutex_;
     BootstrapHandler bootstrap_;
 };
@@ -106,10 +118,7 @@ TEST(UbDeviceHostTest, InstallsAndTransfersWithoutTentRuntime) {
     const MemoryOptions options{};
     ASSERT_TRUE(device.addMemoryBuffer(local, options).ok());
     ASSERT_TRUE(device.addMemoryBuffer(remote, options).ok());
-    ASSERT_TRUE(host->publish([&](SegmentDesc& segment) {
-        std::get<MemorySegmentDesc>(segment.detail).buffers = {local, remote};
-        return Status::OK();
-    }).ok());
+    host->setBuffers({local, remote});
 
     Device::Batch* batch = nullptr;
     ASSERT_TRUE(device.allocateSubBatch(batch, 1).ok());

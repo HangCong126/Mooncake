@@ -71,6 +71,7 @@ add_library(ub_reliability STATIC
   src/node_target_quota.cpp
   src/path_load_ledger.cpp
   src/path_registry.cpp
+  src/pooled_plane.cpp
   src/probe_bootstrap.cpp
   src/probe_link_manager.cpp
   src/probe_peer_coordinator.cpp
@@ -86,16 +87,9 @@ add_library(ub_reliability STATIC
   src/sha256.cpp
   src/target_registry.cpp
   src/workers.cpp
-  # TENT host adapter for the portable pooled reliability core. It is built
-  # into this library because UbWorkers owns and drives it, while the source
-  # lives next to the TENT UB transport it adapts.
-  ${CMAKE_CURRENT_SOURCE_DIR}/../tent/src/transport/ub/pooled/tent_pooled_plane.cpp
 )
-target_include_directories(ub_reliability PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../tent/src/transport/ub/pooled)
 target_link_libraries(ub_reliability
-                      PUBLIC ub_reliability_portable ub_reliability_pool
-                             tent_common)
+                      PUBLIC ub_reliability_portable ub_reliability_pool)
 set_target_properties(ub_reliability PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(TARGET mooncake_common)
   target_link_libraries(ub_reliability PRIVATE mooncake_common)

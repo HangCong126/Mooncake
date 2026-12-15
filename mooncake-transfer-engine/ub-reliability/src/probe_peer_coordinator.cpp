@@ -10,9 +10,8 @@
 
 #include <glog/logging.h>
 
-#include "tent/common/utils/string_builder.h"
+#include "ub_reliability/nic_path.h"
 #include "ub_reliability/topology_attrs.h"
-#include "tent/transport/ub/ub_probe_views.h"
 
 #include "ub_reliability/types.h"
 
@@ -417,7 +416,7 @@ Status ProbePeerCoordinator::startAsyncAttempt(const std::string& peer,
         schedule_backoff_wake();
         return Status::InvalidArgument("probe not ready");
     }
-    SegmentDescRef segment;
+    UbSegmentRef segment;
     auto resolve = deps_.segment_manager->getRemote(segment, peer);
     if (!resolve.ok() || !segment) {
         deps_.registry->markStale(peer, now_ns);
@@ -449,7 +448,7 @@ Status ProbePeerCoordinator::startAsyncAttempt(const std::string& peer,
     auto lifetime = lifetime_;
     lifetime->inflight.fetch_add(1, std::memory_order_acq_rel);
     deps_.async_rpc(
-        segment->rpc_server_addr, request,
+        std::string(segment->rpcServerAddr()), request,
         [this, attempt, lifetime, segment = std::move(segment)](
             Status rpc_status, ProbeBootstrapResponse response) mutable {
             bool expected = false;
@@ -478,7 +477,7 @@ Status ProbePeerCoordinator::startAsyncAttempt(const std::string& peer,
                 bool success = false;
                 if (rpc_status.ok()) {
                     auto applied = applyResponse(
-                        attempt->peer, TentSegmentView(*segment), response,
+                        attempt->peer, *segment, response,
                         nowNs());
                     success = applied.ok();
                     if (!success) {
@@ -567,7 +566,7 @@ Status ProbePeerCoordinator::runAttempt(const std::string& peer,
         ++stats_.not_ready;
         return Status::InvalidArgument("probe not ready");
     }
-    SegmentDescRef segment;
+    UbSegmentRef segment;
     auto resolve = deps_.segment_manager->getRemote(segment, peer);
     if (!resolve.ok() || !segment) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -588,7 +587,7 @@ Status ProbePeerCoordinator::runAttempt(const std::string& peer,
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.attempts;
     }
-    status = deps_.rpc(segment->rpc_server_addr, request, response);
+    status = deps_.rpc(std::string(segment->rpcServerAddr()), request, response);
     if (!status.ok()) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -599,7 +598,7 @@ Status ProbePeerCoordinator::runAttempt(const std::string& peer,
                                   << " status=" << status.ToString();
         return status;
     }
-    status = applyResponse(peer, TentSegmentView(*segment), response, now_ns);
+    status = applyResponse(peer, *segment, response, now_ns);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (status.ok()) {
@@ -794,7 +793,7 @@ bool ProbePeerCoordinator::acceptsPeer(const std::string& peer) const {
 }
 
 Status ProbePeerCoordinator::ingestPeerPublication(
-    const std::string& peer, SegmentDescRef segment,
+    const std::string& peer, UbSegmentRef segment,
     ProbeBootstrapResponse publication) {
     if (!acceptsPeer(peer)) return Status::OK();
     if (!running_.load(std::memory_order_acquire) || !segment) {
@@ -809,7 +808,7 @@ Status ProbePeerCoordinator::ingestPeerPublication(
     submitControlTask([this, peer = std::string(peer), segment,
                        publication = std::move(publication)]() mutable {
         if (stopping_.load(std::memory_order_acquire)) return;
-        (void)applyResponse(peer, TentSegmentView(*segment), publication,
+        (void)applyResponse(peer, *segment, publication,
                             nowNs());
     });
     return Status::OK();

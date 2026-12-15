@@ -7,7 +7,7 @@
 #include <optional>
 #include <unordered_set>
 
-#include "tent/thirdparty/nlohmann/json.h"
+#include "ub_reliability/thirdparty/nlohmann/json.h"
 
 namespace mooncake::tent::ub {
 namespace {

@@ -30,8 +30,6 @@
 #include <utility>
 #include <vector>
 
-#include "tent/common/types.h"
-#include "tent/runtime/topology.h"
 
 #include "ub_reliability/types.h"
 

@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "tent/runtime/topology.h"
 #include "ub_reliability/jfc.h"
 #include "ub_reliability/send_jetty_pool.h"
 #include "ub_reliability/target_registry.h"

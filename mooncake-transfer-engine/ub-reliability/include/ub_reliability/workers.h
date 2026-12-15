@@ -21,8 +21,6 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "tent/runtime/segment.h"
-#include "tent/runtime/topology.h"
 #include "ub_reliability/buffers.h"
 #include "ub_reliability/completion_record.h"
 #include "ub_reliability/context.h"
@@ -40,6 +38,7 @@
 #include "ub_reliability/rail_monitor.h"
 #include "ub_reliability/send_jetty_pool.h"
 #include "ub_reliability/slice.h"
+#include "ub_reliability/segment_lookup.h"
 #include "ub_reliability/tombstone.h"
 #include "ub_reliability/urma_adapter.h"
 
@@ -49,13 +48,13 @@ namespace mooncake::tent::ub {
 
 class UbEndpoint;
 class AsyncColdResolveScheduler;
-class TentPooledPlane;
+class PooledPlane;
 
 struct EndpointResolveRequest {
     UbContextPtr local_context;
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
     // A queued bootstrap can outlive the route and its cache entry.
-    std::shared_ptr<const SegmentDesc> remote_segment;
+    UbSegmentRef remote_segment;
     NicId remote_topology_id{-1};
     uint64_t segment_generation{0};
 };
@@ -185,8 +184,8 @@ class UbWorkers final : public gate::Sink {
    public:
     UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
               std::vector<UbContextPtr> contexts,
-              std::shared_ptr<Topology> local_topology,
-              SegmentLookup* segment_manager, UbBufferManager* buffers,
+              std::shared_ptr<const UbTopologyView> local_topology,
+              UbSegmentLookup* segment_manager, UbBufferManager* buffers,
               RailMonitor* rail_monitor, QuotaManager* quota, UbParams params,
               EndpointResolver endpoint_resolver,
               EndpointRetirer endpoint_retirer = {},
@@ -300,7 +299,7 @@ class UbWorkers final : public gate::Sink {
    private:
     friend class UbWorkersTestPeer;
     friend class UbProbeWorkersTestPeer;
-    friend class TentPooledPlane;
+    friend class PooledPlane;
     // Scoped to the submitting thread so transport tests can exercise the
     // real workers without changing their lifecycle or racing posting lanes.
     static thread_local bool fail_second_enqueue_for_test_;
@@ -345,7 +344,7 @@ class UbWorkers final : public gate::Sink {
     };
     struct LocalDeviceCandidate {
         NicId id{-1};
-        size_t topology_rank{Topology::DevicePriorityRanks};
+        size_t topology_rank{kUbDevicePriorityRanks};
     };
 
     // popPending distinguishes "took an item", "the deferred set has wake-ups
@@ -458,8 +457,8 @@ class UbWorkers final : public gate::Sink {
                         size_t posted_count, const Status& status) const;
     Status buildRoute(const PendingSlice& pending, Route& route);
     [[nodiscard]] std::shared_ptr<const RouteMetadata> cachedRouteMetadata(
-        const SegmentDescRef& pin, const BufferDesc& buffer) const;
-    void storeRouteMetadata(const SegmentDescRef& pin, const BufferDesc& buffer,
+        const UbSegmentRef& pin, const BufferDesc& buffer) const;
+    void storeRouteMetadata(const UbSegmentRef& pin, const BufferDesc& buffer,
                             SegmentID peer,
                             const std::shared_ptr<RouteMetadata>& metadata);
     Status chooseAndResolveEndpoint(const PendingSlice& pending, Route& route,
@@ -575,14 +574,14 @@ class UbWorkers final : public gate::Sink {
         const PendingSlice& pending, const std::string& location) const;
     std::string localLocationOf(const PendingSlice& pending) const;
     static std::vector<NicId> orderedRemoteDevices(
-        const SegmentDesc& segment, const BufferDesc& buffer,
+        const UbSegmentView& segment, const BufferDesc& buffer,
         const UbBufferMetadata& metadata);
 
     std::shared_ptr<UrmaAdapter> adapter_;
     std::vector<UbContextPtr> contexts_;
     std::unordered_map<NicId, UbContextPtr> context_by_topology_id_;
-    std::shared_ptr<Topology> local_topology_;
-    SegmentLookup* segment_manager_;
+    std::shared_ptr<const UbTopologyView> local_topology_;
+    UbSegmentLookup* segment_manager_;
     std::function<std::string(void*)> locate_memory_;
     UbBufferManager* buffers_;
     RailMonitor* rail_monitor_;
@@ -599,20 +598,20 @@ class UbWorkers final : public gate::Sink {
     // The pin owns an immutable snapshot. Weak validation prevents a cache
     // hit on a recycled snapshot/buffer address after invalidation.
     struct RouteMetadataKey {
-        const SegmentDesc* segment{nullptr};
+        const void* segment{nullptr};
         const BufferDesc* buffer{nullptr};
         bool operator==(const RouteMetadataKey&) const = default;
     };
     struct RouteMetadataKeyHash {
         size_t operator()(const RouteMetadataKey& key) const noexcept {
-            const auto segment = std::hash<const SegmentDesc*>{}(key.segment);
+            const auto segment = std::hash<const void*>{}(key.segment);
             const auto buffer = std::hash<const BufferDesc*>{}(key.buffer);
             return segment ^ (buffer + 0x9e3779b97f4a7c15ULL + (segment << 6) +
                               (segment >> 2));
         }
     };
     struct RouteMetadataEntry {
-        std::weak_ptr<SegmentDesc> snapshot;
+        std::weak_ptr<const void> snapshot;
         std::shared_ptr<const RouteMetadata> metadata;
     };
     mutable std::shared_mutex route_metadata_mutex_;
@@ -787,10 +786,10 @@ class UbWorkers final : public gate::Sink {
     std::atomic<bool> timeout_scans_enabled_{false};
     std::atomic<uint64_t> next_token_{1};
 
-    // TENT host adapter for ub_reliability::PooledReliability. Declared last
+    // Module-owned pooled data plane for ub_reliability::PooledReliability. Declared last
     // so every worker member it reads (contexts, pools, registries, stats)
     // is already constructed.
-    std::unique_ptr<TentPooledPlane> pooled_plane_;
+    std::unique_ptr<PooledPlane> pooled_plane_;
 
     // Completion gate plumbing. Declared last so every member it touches during
     // construction is already initialized.

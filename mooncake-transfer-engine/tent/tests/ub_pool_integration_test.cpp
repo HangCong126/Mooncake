@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "tent/runtime/segment_manager.h"
+#include "tent/transport/ub/ub_probe_views.h"
 #include "tent/runtime/segment_registry.h"
 #include "ub_reliability/admission.h"
 #include "ub_reliability/buffers.h"
@@ -218,6 +219,7 @@ class PooledDataPath {
                  .ok()) {
             return false;
         }
+        lookup_ = std::make_unique<TentSegmentLookup>(*manager_);
 
         // ---- the pooled send resources -----------------------------------
         credits_ = std::make_shared<JfcCreditLedger>();
@@ -348,8 +350,10 @@ class PooledDataPath {
                 adapter_->injectEntityMarker(jfc->handle(), id);
         });
         workers_ = std::make_unique<UbWorkers>(
-            adapter_, contexts_, topology_, manager_.get(), buffers_.get(),
-            rails_.get(), quota_.get(), params, std::move(resolver),
+            adapter_, contexts_,
+            std::make_shared<TentLocalTopology>(topology_), lookup_.get(),
+            buffers_.get(), rails_.get(), quota_.get(), params,
+            std::move(resolver),
             [this](const std::shared_ptr<UbEndpoint>& endpoint) {
                 (void)endpoints_->retire(endpoint);
             },
@@ -383,6 +387,7 @@ class PooledDataPath {
         endpoints_.reset();
         if (buffers_) ok = buffers_->clear().ok() && ok;
         buffers_.reset();
+        lookup_.reset();
         manager_.reset();
         if (context_) ok = context_->shutdown().ok() && ok;
         pool_.reset();
@@ -447,6 +452,7 @@ class PooledDataPath {
     std::shared_ptr<Topology> topology_;
     std::unique_ptr<UbBufferManager> buffers_;
     std::unique_ptr<SegmentManager> manager_;
+    std::unique_ptr<TentSegmentLookup> lookup_;
     std::unique_ptr<EndpointStore> endpoints_;
     std::unique_ptr<RailMonitor> rails_;
     std::unique_ptr<QuotaManager> quota_;

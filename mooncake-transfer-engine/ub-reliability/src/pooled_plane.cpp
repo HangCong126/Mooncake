@@ -1,18 +1,18 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 //
-// TENT host adapter for ub_reliability::PooledReliability.
+// Module-owned pooled data plane for ub_reliability::PooledReliability.
 //
 // Every pooled attempt enters the portable core through PooledReliability::
 // submit(). The core owns path eligibility/ranking, attempt registration,
 // post ordering, completion evidence aggregation, fence decisions and the
 // final lease disposition. Module-owned lane capabilities (Jetty pool lease,
 // shared-JFC credit, post-right claim and async drain) live in
-// ub_reliability::JettyLaneService; this file binds each TENT attempt to that
+// ub_reliability::JettyLaneService; this file binds each pooled attempt to that
 // service, performs the real URMA post and applies the returned Settlement to
 // the native pool/slice/rail state.
 
-#include "tent_pooled_plane.h"
+#include "ub_reliability/pooled_plane.h"
 
 #include <algorithm>
 #include <array>
@@ -97,11 +97,11 @@ class CoreHandlerScope {
 
 }  // namespace
 
-TentPooledPlane::TentPooledPlane(UbWorkers& workers) : workers_(workers) {}
+PooledPlane::PooledPlane(UbWorkers& workers) : workers_(workers) {}
 
-TentPooledPlane::~TentPooledPlane() = default;
+PooledPlane::~PooledPlane() = default;
 
-bool TentPooledPlane::pathIdFor(const UbPostPath& path,
+bool PooledPlane::pathIdFor(const UbPostPath& path,
                                 ub_reliability::PathId& out) {
     if (path.local_topology_id < 0 || path.remote_device_id < 0 ||
         path.endpoint_generation == 0) {
@@ -121,7 +121,7 @@ bool TentPooledPlane::pathIdFor(const UbPostPath& path,
     return true;
 }
 
-void TentPooledPlane::publishEligible(const UbPostPath& path) {
+void PooledPlane::publishEligible(const UbPostPath& path) {
     ub_reliability::PathId id = 0;
     if (!pathIdFor(path, id)) return;
     std::lock_guard<std::mutex> lock(publish_mutex_);
@@ -134,7 +134,7 @@ void TentPooledPlane::publishEligible(const UbPostPath& path) {
     (void)core_.publishPath(publication);
 }
 
-void TentPooledPlane::publishFaulted(const UbPostPath& path) {
+void PooledPlane::publishFaulted(const UbPostPath& path) {
     ub_reliability::PathId id = 0;
     if (!pathIdFor(path, id)) return;
     std::lock_guard<std::mutex> lock(publish_mutex_);
@@ -147,13 +147,13 @@ void TentPooledPlane::publishFaulted(const UbPostPath& path) {
     (void)core_.publishPath(publication);
 }
 
-TentPooledPlane::Attempt* TentPooledPlane::attemptOf(
+PooledPlane::Attempt* PooledPlane::attemptOf(
     const ub_reliability::Lease& lease) const {
     if (!lease.pin) return nullptr;
     return static_cast<Attempt*>(lease.pin.get());
 }
 
-void TentPooledPlane::submitPooled(
+void PooledPlane::submitPooled(
     const UbWorkers::PendingSlice& pending, size_t worker_index,
     const UbWorkers::Route& route, const std::shared_ptr<UbEndpoint>& endpoint,
     const UbPostPath& path, const ProbePathKey& probe_key,
@@ -386,7 +386,7 @@ void TentPooledPlane::submitPooled(
         deadlineAfter(steadyNowNs(), kTimedDeferNs));
 }
 
-ub_reliability::PooledLanePool* TentPooledPlane::lanePoolFor(
+ub_reliability::PooledLanePool* PooledPlane::lanePoolFor(
     const ub_reliability::Candidate& path,
     const ub_reliability::Request& request) {
     (void)path;
@@ -395,7 +395,7 @@ ub_reliability::PooledLanePool* TentPooledPlane::lanePoolFor(
     return &lane_service_;
 }
 
-void TentPooledPlane::abandonAttempt(
+void PooledPlane::abandonAttempt(
     const ub_reliability::Request& request) {
     auto* a = static_cast<Attempt*>(request.host_cookie);
     if (a == nullptr || a->rolled_back) return;
@@ -421,7 +421,7 @@ void TentPooledPlane::abandonAttempt(
         deadlineAfter(steadyNowNs(), kTimedDeferNs));
 }
 
-ub_reliability::PostAcceptance TentPooledPlane::post(
+ub_reliability::PostAcceptance PooledPlane::post(
     ub_reliability::AttemptToken token, const ub_reliability::Candidate& path,
     const ub_reliability::Request& request,
     const ub_reliability::Lease& lease) {
@@ -588,7 +588,7 @@ ub_reliability::PostAcceptance TentPooledPlane::post(
     }
 }
 
-bool TentPooledPlane::handleCompletion(
+bool PooledPlane::handleCompletion(
     const std::shared_ptr<UbWorkers::BusinessRecord>& record,
     const Completion& completion, uint64_t cqe_seen_ns) {
     (void)cqe_seen_ns;
@@ -674,7 +674,7 @@ bool TentPooledPlane::handleCompletion(
     return true;
 }
 
-void TentPooledPlane::markTimeout(
+void PooledPlane::markTimeout(
     const std::shared_ptr<UbWorkers::BusinessRecord>& record,
     bool retry_fence) {
     (void)retry_fence;
@@ -691,7 +691,7 @@ void TentPooledPlane::markTimeout(
     (void)core_.requestFence(token, *this);
 }
 
-void TentPooledPlane::onFenceProven(
+void PooledPlane::onFenceProven(
     const std::shared_ptr<UbWorkers::BusinessRecord>& record) {
     if (!record || record->pooled_core_token == 0) return;
     if (record->pooled_settled.load(std::memory_order_acquire)) return;
@@ -700,7 +700,7 @@ void TentPooledPlane::onFenceProven(
     finalizeRecord(record, SettleCause::kFenceProof);
 }
 
-void TentPooledPlane::settleShutdown(
+void PooledPlane::settleShutdown(
     const std::shared_ptr<UbWorkers::BusinessRecord>& record) {
     if (!record || record->pooled_core_token == 0) return;
     if (record->pooled_settled.load(std::memory_order_acquire)) return;
@@ -711,17 +711,17 @@ void TentPooledPlane::settleShutdown(
     finalizeRecord(record, SettleCause::kShutdown);
 }
 
-void TentPooledPlane::beginStop() { core_.beginStop(); }
+void PooledPlane::beginStop() { core_.beginStop(); }
 
-uint64_t TentPooledPlane::openAttempts() const {
+uint64_t PooledPlane::openAttempts() const {
     return core_.openAttempts().size();
 }
 
-uint64_t TentPooledPlane::lateCompletions() const {
+uint64_t PooledPlane::lateCompletions() const {
     return core_.lateCompletions();
 }
 
-void TentPooledPlane::finalizeRecord(
+void PooledPlane::finalizeRecord(
     const std::shared_ptr<UbWorkers::BusinessRecord>& record,
     SettleCause cause) {
     if (!record || record->pooled_core_token == 0) return;
@@ -767,7 +767,7 @@ void TentPooledPlane::finalizeRecord(
     }
 }
 
-void TentPooledPlane::reportFaultOnce(UbWorkers::BusinessRecord& record,
+void PooledPlane::reportFaultOnce(UbWorkers::BusinessRecord& record,
                                       FaultKind kind) {
     if (record.pooled_fault_reported.exchange(true,
                                               std::memory_order_acq_rel)) {
@@ -778,7 +778,7 @@ void TentPooledPlane::reportFaultOnce(UbWorkers::BusinessRecord& record,
     workers_.onFault(record.core, kind);
 }
 
-void TentPooledPlane::applySettlement(
+void PooledPlane::applySettlement(
     const std::shared_ptr<UbWorkers::BusinessRecord>& record,
     ub_reliability::Settlement&& settlement, SettleCause cause) {
     if (!record) return;

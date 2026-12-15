@@ -18,6 +18,8 @@
 #include <limits>
 #include <utility>
 
+#include <glog/logging.h>
+
 namespace mooncake::tent::ub {
 namespace {
 

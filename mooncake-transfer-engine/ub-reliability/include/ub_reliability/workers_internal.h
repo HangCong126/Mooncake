@@ -1,10 +1,10 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 //
-// Internal data-path state shared by UbWorkers and its TENT pooled adapter
-// (tent/src/transport/ub/pooled/). These are the owner-side records the
-// TENT adapter reads and releases; the host-neutral reliability contract lives
-// in pooled_host_api.h and must never include this header.
+// Internal data-path state shared by UbWorkers and its module-owned pooled
+// plane (pooled_plane.h). These are the owner-side records the pooled plane
+// reads and releases; the host-neutral reliability contract lives in
+// pooled_host_api.h and must never include this header.
 
 #ifndef TENT_TRANSPORT_UB_WORKERS_INTERNAL_H_
 #define TENT_TRANSPORT_UB_WORKERS_INTERNAL_H_
@@ -54,8 +54,8 @@ struct UbWorkers::RouteMetadata {
 };
 
 struct UbWorkers::Route {
-    SegmentDescRef pin;
-    BufferDesc* remote_buffer{nullptr};
+    UbSegmentRef pin;
+    const BufferDesc* remote_buffer{nullptr};
     // Shared only while the immutable segment snapshot is pinned.
     std::shared_ptr<const RouteMetadata> metadata;
     // Match the declared port inventory once per remote snapshot and peer
@@ -132,10 +132,10 @@ struct UbWorkers::BusinessRecord {
     // ---- Pooled reliability core integration --------------------------------
     // Non-zero only for attempts owned by ub_reliability::PooledReliability.
     // The core token is distinct from the native completion token above; the
-    // TENT adapter keeps the two namespaces separate so a core token can never
-    // alias a legacy or probe token.
+    // The pooled plane keeps the two namespaces separate so a core token can
+    // never alias a legacy or probe token.
     uint64_t pooled_core_token{0};
-    // Keeps the TentPooledPlane attempt context alive while the record owns
+    // Keeps the PooledPlane attempt context alive while the record owns
     // the lease.
     std::shared_ptr<void> pooled_host_attempt;
     // Evidence bookkeeping the host keeps next to the core's attempt table:

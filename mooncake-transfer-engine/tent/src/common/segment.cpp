@@ -17,9 +17,15 @@
 namespace mooncake {
 namespace tent {
 BufferDesc *SegmentDesc::findBuffer(uint64_t base, uint64_t length) {
+    return const_cast<BufferDesc*>(
+        static_cast<const SegmentDesc*>(this)->findBuffer(base, length));
+}
+
+const BufferDesc *SegmentDesc::findBuffer(uint64_t base,
+                                          uint64_t length) const {
     if (type != SegmentType::Memory) return nullptr;
-    auto &cast = std::get<MemorySegmentDesc>(detail);
-    for (auto &entry : cast.buffers) {
+    const auto &cast = std::get<MemorySegmentDesc>(detail);
+    for (const auto &entry : cast.buffers) {
         // Check for integer overflow in base + length
         if (base + length < base) return nullptr;
         if (entry.addr + entry.length < entry.addr) continue;

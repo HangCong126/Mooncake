@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "tent/runtime/segment.h"
 #include "ub_reliability/context.h"
 #include "ub_reliability/chip_affinity.h"
 #include "ub_reliability/urma_adapter.h"

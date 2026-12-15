@@ -11,11 +11,14 @@
 #include <string>
 #include <vector>
 
-#include "tent/runtime/segment.h"
 #include "ub_reliability/bootstrap_types.h"
+#include "ub_reliability/config_view.h"
+#include "ub_reliability/local_topology.h"
 #include "ub_reliability/probe_bootstrap.h"
 #include "ub_reliability/probe_stats.h"
 #include "ub_reliability/reliable_device.h"
+#include "ub_reliability/segment_lookup.h"
+#include "ub_reliability/types.h"
 
 namespace mooncake::tent::ub {
 class UrmaAdapter;
@@ -29,29 +32,30 @@ struct UbPathRegistrySnapshot;
 namespace mooncake::ub_reliability {
 
 namespace ub = tent::ub;
+using tent::UbBootstrapDesc;
 
 // The host supplies metadata storage, message delivery and memory locality.
 // Handler replacement must wait for running handlers before returning.
 // Bootstrap calls may run concurrently and must have a bounded wait.
 class DeviceHost {
    public:
-    using Publish = std::function<tent::Status(tent::SegmentDesc&)>;
+    using Publish = std::function<Status(ub::UbSegmentEditor&)>;
     using BootstrapHandler =
-        std::function<int(const tent::UbBootstrapDesc&, tent::UbBootstrapDesc&)>;
+        std::function<int(const UbBootstrapDesc&, UbBootstrapDesc&)>;
     using ProbeHandler = std::function<int(const ub::ProbeBootstrapRequest&,
                                            ub::ProbeBootstrapResponse&)>;
 
     virtual ~DeviceHost() = default;
-    virtual tent::SegmentLookup& segments() = 0;
-    virtual tent::Status publish(const Publish& update) = 0;
+    virtual ub::UbSegmentLookup& segments() = 0;
+    virtual Status publish(const Publish& update) = 0;
     virtual void setBootstrapHandler(const BootstrapHandler& handler) = 0;
     virtual void setProbeHandler(const ProbeHandler& handler) = 0;
-    virtual tent::Status bootstrap(const std::string& address,
-                                   const tent::UbBootstrapDesc& request,
-                                   tent::UbBootstrapDesc& response) = 0;
-    virtual tent::Status probeBootstrap(
-        const std::string& address, const ub::ProbeBootstrapRequest& request,
-        ub::ProbeBootstrapResponse& response) = 0;
+    virtual Status bootstrap(const std::string& address,
+                             const UbBootstrapDesc& request,
+                             UbBootstrapDesc& response) = 0;
+    virtual Status probeBootstrap(const std::string& address,
+                                  const ub::ProbeBootstrapRequest& request,
+                                  ub::ProbeBootstrapResponse& response) = 0;
     virtual std::string locateMemory(void* addr) = 0;
 };
 
@@ -75,35 +79,35 @@ class Device final {
 
     // Hosts can supply locality hints. With no topology the device discovers
     // its inventory from URMA.
-    tent::Status install(const std::string& local_segment_name,
-                         std::shared_ptr<DeviceHost> host,
-                         std::shared_ptr<tent::Config> config,
-                         std::shared_ptr<tent::Topology> local_topology = nullptr);
-    tent::Status uninstall();
+    Status install(const std::string& local_segment_name,
+                   std::shared_ptr<DeviceHost> host,
+                   std::shared_ptr<ub::UbConfigView> config,
+                   std::shared_ptr<ub::UbLocalTopology> local_topology = nullptr);
+    Status uninstall();
 
     // Pooled RM presents one device. It assigns physical paths internally.
     const char* virtualDeviceName() const;
-    tent::Status allocateSubBatch(Batch*& batch, size_t max_size);
-    tent::Status freeSubBatch(Batch*& batch, tent::BatchID progress_batch_id = 0);
+    Status allocateSubBatch(Batch*& batch, size_t max_size);
+    Status freeSubBatch(Batch*& batch, ub::BatchID progress_batch_id = 0);
     size_t batchSize(const Batch& batch) const;
-    tent::Status submitTransferTasks(
-        Batch& batch, const std::vector<tent::Request>& requests,
-        tent::BatchID progress_batch_id = 0,
-        const std::function<void(tent::BatchID)>& notify_progress = {},
+    Status submitTransferTasks(
+        Batch& batch, const std::vector<ub::Request>& requests,
+        ub::BatchID progress_batch_id = 0,
+        const std::function<void(ub::BatchID)>& notify_progress = {},
         uint64_t legacy_device_mask = ~0ULL);
-    tent::Status getTransferStatus(const Batch& batch, int task_id,
-                                   tent::TransferStatus& status) const;
-    tent::Status cancelTransferTask(Batch& batch, int task_id);
+    Status getTransferStatus(const Batch& batch, int task_id,
+                             ub::TransferStatus& status) const;
+    Status cancelTransferTask(Batch& batch, int task_id);
 
-    tent::Status addMemoryBuffer(tent::BufferDesc& desc,
-                                 const tent::MemoryOptions& options);
-    tent::Status addMemoryBuffer(std::vector<tent::BufferDesc>& desc_list,
-                                 const tent::MemoryOptions& options);
-    tent::Status removeMemoryBuffer(tent::BufferDesc& desc);
+    Status addMemoryBuffer(ub::BufferDesc& desc,
+                           const ub::MemoryOptions& options);
+    Status addMemoryBuffer(std::vector<ub::BufferDesc>& desc_list,
+                           const ub::MemoryOptions& options);
+    Status removeMemoryBuffer(ub::BufferDesc& desc);
     bool warmupMemory(void* addr, size_t length);
 
     double getEstimatedBandwidth() const;
-    tent::Status getNicLoadStats(std::vector<tent::NicLoadStats>& stats) const;
+    Status getNicLoadStats(std::vector<ub::NicLoadStats>& stats) const;
     size_t probeLinkCount() const;
     size_t probeCampaignCount() const;
     bool probeStopped() const;

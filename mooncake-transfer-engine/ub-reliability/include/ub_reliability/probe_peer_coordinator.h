@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "tent/runtime/segment.h"
+#include "ub_reliability/segment_lookup.h"
 #include "ub_reliability/control_executor.h"
 #include "ub_reliability/probe_bootstrap.h"
 #include "ub_reliability/probe_peer_registry.h"
@@ -49,7 +49,7 @@ class ProbePeerCoordinator {
         std::function<void(Status, ProbeBootstrapResponse)> callback)>;
 
     struct Dependencies {
-        SegmentLookup* segment_manager{nullptr};
+        UbSegmentLookup* segment_manager{nullptr};
         ProbePeerRegistry* registry{nullptr};
         StandaloneProbeResourceProvider* provider{nullptr};
         const ProbeTopology* topology{nullptr};
@@ -78,7 +78,7 @@ class ProbePeerCoordinator {
     // provider refresh runs on a control executor, never on the RPC thread.
     bool acceptsPeer(const std::string& peer) const;
     Status ingestPeerPublication(const std::string& peer,
-                                 SegmentDescRef segment,
+                                 UbSegmentRef segment,
                                  ProbeBootstrapResponse publication);
 
     [[nodiscard]] uint64_t localPublicationEpoch() const;

@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <utility>
 
-#include "tent/common/utils/string_builder.h"
+#include "ub_reliability/nic_path.h"
 #include "ub_reliability/endpoint.h"
 #include "ub_reliability/identity_import.h"
 #include "ub_reliability/probe_link_manager.h"
@@ -39,7 +39,7 @@ void ConnectedProbePeerSource::stop() {
 }
 
 void ConnectedProbePeerSource::observe(
-    const std::shared_ptr<UbEndpoint>& endpoint, const SegmentDesc& segment,
+    const std::shared_ptr<UbEndpoint>& endpoint, const UbSegmentView& segment,
     uint64_t peer_incarnation) {
     if (!running_.load(std::memory_order_acquire) || !endpoint->ready()) return;
     const auto& endpoint_key = endpoint->key();
@@ -48,7 +48,7 @@ void ConnectedProbePeerSource::observe(
                            endpoint_key.remote_topology_id};
     const uint64_t topology_epoch = endpoint->peerTopologyEpoch();
     if (!key.valid() || peer_incarnation == 0 || topology_epoch == 0 ||
-        segment.rpc_server_addr.empty()) {
+        segment.rpcServerAddr().empty()) {
         return;
     }
     UbExpectedPeerIdentity identity;
@@ -56,8 +56,8 @@ void ConnectedProbePeerSource::observe(
              .ok()) {
         return;
     }
-    const auto* nic = segment.getMemory().topology.getNicEntry(key.remote_nic);
-    if (nic == nullptr) return;
+    const auto nic = segment.topology().nic(key.remote_nic);
+    if (!nic.has_value()) return;
     std::lock_guard<std::mutex> lock(mutex_);
     auto found = paths_.find(key);
     if (found != paths_.end() &&
@@ -77,9 +77,9 @@ void ConnectedProbePeerSource::observe(
     Path path;
     path.endpoint = endpoint;
     path.endpoint_generation = endpoint->generation();
-    path.peer = segment.name;
-    path.rpc_addr = segment.rpc_server_addr;
-    path.remote_nic_name = nic->name;
+    path.peer = std::string(segment.name());
+    path.rpc_addr = std::string(segment.rpcServerAddr());
+    path.remote_nic_name = std::string(nic->name);
     path.remote_eid = identity.eid;
     path.peer_incarnation = peer_incarnation;
     path.topology_epoch = topology_epoch;

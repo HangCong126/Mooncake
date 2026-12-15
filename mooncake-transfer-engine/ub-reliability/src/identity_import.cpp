@@ -7,8 +7,7 @@
 #include <climits>
 #include <string>
 
-#include "tent/common/types.h"
-#include "tent/common/utils/string_builder.h"
+#include "ub_reliability/nic_path.h"
 
 #include "ub_reliability/types.h"
 
@@ -263,40 +262,35 @@ nlohmann::json deviceIdentitiesToJson(
     return array;
 }
 
-Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
+Status anchorPeerIdentityFromSegment(const UbSegmentView& segment,
                                      NicId remote_topology_id,
                                      UbExpectedPeerIdentity& out,
                                      bool require_physical) {
-    const auto& memory = segment.getMemory();
-    const auto* nic = memory.topology.getNicEntry(remote_topology_id);
-    if (!nic) {
+    const std::string segment_name(segment.name());
+    const auto nic = segment.topology().nic(remote_topology_id);
+    if (!nic.has_value()) {
         return Status::InvalidArgument(
-            "Remote segment '" + segment.name +
+            "Remote segment '" + segment_name +
             "' publishes no UB NIC for topology id " +
             std::to_string(static_cast<int>(remote_topology_id)) + LOC_MARK);
     }
-    const DeviceDesc* device = nullptr;
-    for (const auto& entry : memory.devices) {
-        if (entry.name == nic->name) {
-            device = &entry;
-            break;
-        }
-    }
-    if (!device) {
+    const std::string nic_name(nic->name);
+    const auto device = segment.findDevice(nic_name);
+    if (!device.has_value()) {
         return Status::InvalidArgument(
-            "Remote segment '" + segment.name +
-            "' publishes no device entry for NIC '" + nic->name +
+            "Remote segment '" + segment_name +
+            "' publishes no device entry for NIC '" + nic_name +
             "'; the peer must install the UB transport and publish its "
             "device metadata before RM import" LOC_MARK);
     }
-    auto attrs = device->transport_attrs.find(TransportType::UB);
-    if (attrs == device->transport_attrs.end() || attrs->second.empty()) {
+    const auto attrs = device->transportAttr(TransportType::UB);
+    if (!attrs.has_value() || attrs->empty()) {
         return Status::InvalidArgument(
-            "Remote segment '" + segment.name + "' device '" + nic->name +
+            "Remote segment '" + segment_name + "' device '" + nic_name +
             "' carries no UB transport metadata" LOC_MARK);
     }
     DeviceInfo meta{};
-    CHECK_STATUS(decodeUbDeviceMetadata(attrs->second, meta));
+    CHECK_STATUS(decodeUbDeviceMetadata(std::string(*attrs), meta));
 
     // Completeness and format validation: every field the manual flow used
     // to provide must be present and plausible before it may anchor an RM
@@ -304,12 +298,12 @@ Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
     if (meta.native_device_name.empty() || meta.native_device_path.empty() ||
         meta.eid.empty()) {
         return Status::InvalidArgument(
-            "Remote segment '" + segment.name + "' device '" + nic->name +
+            "Remote segment '" + segment_name + "' device '" + nic_name +
             "' metadata has incomplete identity fields" LOC_MARK);
     }
     if (!meta.active) {
         return Status::InvalidArgument(
-            "Remote segment '" + segment.name + "' device '" + nic->name +
+            "Remote segment '" + segment_name + "' device '" + nic_name +
             "' is marked inactive in its published metadata" LOC_MARK);
     }
     if (require_physical ? meta.kind != DeviceKind::PHYSICAL
@@ -320,28 +314,28 @@ Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
                               "device; remote segment '"
                             : "RM import requires a trusted PHYSICAL or "
                               "BONDING peer device; remote segment '") +
-            segment.name + "' device '" + nic->name + "' is published as " +
+            segment_name + "' device '" + nic_name + "' is published as " +
             std::string(deviceKindName(meta.kind)) + LOC_MARK);
     }
     if (meta.kind_source == DeviceKindSource::NONE) {
         return Status::NotImplemented(
-            "Remote segment '" + segment.name + "' device '" + nic->name +
+            "Remote segment '" + segment_name + "' device '" + nic_name +
             "' metadata carries no device kind classification" LOC_MARK);
     }
     if ((meta.capabilities.transport_modes & kUrmaTransportModeRm) == 0) {
         return Status::NotImplemented(
-            "Remote segment '" + segment.name + "' device '" + nic->name +
+            "Remote segment '" + segment_name + "' device '" + nic_name +
             "' metadata does not advertise the RM transport mode" LOC_MARK);
     }
     if (meta.eid_index > static_cast<uint32_t>(INT_MAX)) {
         return Status::InvalidArgument(
-            "Remote segment '" + segment.name + "' device '" + nic->name +
+            "Remote segment '" + segment_name + "' device '" + nic_name +
             "' metadata eid_index is out of range" LOC_MARK);
     }
 
     UbExpectedPeerIdentity expected;
-    expected.segment_name = segment.name;
-    expected.local_nic_path = MakeNicPath(segment.name, nic->name);
+    expected.segment_name = segment_name;
+    expected.local_nic_path = MakeNicPath(segment_name, nic_name);
     expected.native_device_name = meta.native_device_name;
     expected.device_kind = rmBootstrapDeviceKindName(meta.kind);
     expected.device_id = remote_topology_id;

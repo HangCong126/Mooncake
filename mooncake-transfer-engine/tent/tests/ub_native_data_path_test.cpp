@@ -30,6 +30,7 @@
 #include "ub_reliability/rail_monitor.h"
 #include "ub_reliability/topology_attrs.h"
 #include "ub_reliability/task_trace.h"
+#include "tent/transport/ub/ub_probe_views.h"
 #include "tent/transport/ub/ub_transport.h"
 #include "ub_reliability/workers.h"
 #include "ub_fake_topology.h"
@@ -1107,6 +1108,7 @@ class SingleSliceHarness {
             return false;
         }
 
+        lookup = std::make_unique<TentSegmentLookup>(*manager);
         endpoints = std::make_unique<EndpointStore>(adapter, 16, 1);
         params.worker_count = 1;
         params.poller_count = 1;
@@ -1132,8 +1134,9 @@ class SingleSliceHarness {
             return resolved->bind(peer);
         };
         workers = std::make_unique<UbWorkers>(
-            adapter, contexts, topology, manager.get(), buffers.get(), &rails,
-            &quota, params, std::move(resolver),
+            adapter, contexts, std::make_shared<TentLocalTopology>(topology),
+            lookup.get(), buffers.get(), &rails, &quota, params,
+            std::move(resolver),
             [this](const std::shared_ptr<UbEndpoint>& retired) {
                 (void)endpoints->retire(retired);
             });
@@ -1215,6 +1218,7 @@ class SingleSliceHarness {
     std::shared_ptr<Topology> topology;
     std::unique_ptr<UbBufferManager> buffers;
     std::unique_ptr<SegmentManager> manager;
+    std::unique_ptr<TentSegmentLookup> lookup;
     std::unique_ptr<EndpointStore> endpoints;
     RailMonitor rails;
     QuotaManager quota;
@@ -1364,8 +1368,11 @@ TEST(UbNativeDataPathTest,
         peer.jetty_ids = {777};
         return endpoint->bind(peer);
     };
-    UbWorkers workers(adapter, contexts, topology, &manager, &buffers, &rails,
-                      &quota, params, std::move(resolver),
+    TentSegmentLookup lookup(manager);
+    UbWorkers workers(adapter, contexts,
+                      std::make_shared<TentLocalTopology>(topology),
+                      &lookup, &buffers, &rails, &quota, params,
+                      std::move(resolver),
                       [&](const std::shared_ptr<UbEndpoint>& endpoint) {
                           (void)endpoints.retire(endpoint);
                       });
@@ -1488,8 +1495,11 @@ TEST(UbNativeDataPathTest,
         peer.jetty_ids = {777};
         return endpoint->bind(peer);
     };
-    UbWorkers workers(adapter, contexts, topology, &manager, &buffers, &rails,
-                      &quota, params, std::move(resolver),
+    TentSegmentLookup lookup(manager);
+    UbWorkers workers(adapter, contexts,
+                      std::make_shared<TentLocalTopology>(topology),
+                      &lookup, &buffers, &rails, &quota, params,
+                      std::move(resolver),
                       [&](const std::shared_ptr<UbEndpoint>& endpoint) {
                           (void)endpoints.retire(endpoint);
                       });

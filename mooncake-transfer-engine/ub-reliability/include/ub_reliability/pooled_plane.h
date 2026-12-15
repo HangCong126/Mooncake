@@ -1,8 +1,8 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 //
-// TENT host adapter for the host-neutral pooled reliability core
-// (ub_reliability::PooledReliability).
+// Module-owned pooled data plane for the host-neutral pooled reliability
+// core (ub_reliability::PooledReliability).
 //
 // Layering contract:
 //   * the portable core (pooled_host_api.h) owns path eligibility/ranking,
@@ -11,7 +11,7 @@
 //   * the module-owned JettyLaneService (ub-reliability) owns the pooled send
 //     lane itself: SendJettyPool lease, shared-JFC credit, post-right claim
 //     and provider-verifiable async drain;
-//   * this adapter owns the TENT business concepts: ready-path publication,
+//   * this plane owns the business data-path concepts: ready-path publication,
 //     quota/outstanding/K-slot admission hooks, PLM fault-epoch input, native
 //     WR post, completion dispatch into the core, and applying the returned
 //     Settlement to the native pool, slice and event diagnostics;
@@ -21,8 +21,8 @@
 // One instance is owned by UbWorkers and lives for the whole workers lifetime:
 // the core must stay alive until every open attempt has settled.
 
-#ifndef TENT_TRANSPORT_UB_POOLED_TENT_POOLED_PLANE_H_
-#define TENT_TRANSPORT_UB_POOLED_TENT_POOLED_PLANE_H_
+#ifndef MOONCAKE_UB_RELIABILITY_POOLED_PLANE_H_
+#define MOONCAKE_UB_RELIABILITY_POOLED_PLANE_H_
 
 #include <atomic>
 #include <cstdint>
@@ -39,13 +39,13 @@ namespace mooncake::tent::ub {
 
 class UbWorkers;
 
-class TentPooledPlane final : public ub_reliability::PooledHost {
+class PooledPlane final : public ub_reliability::PooledHost {
    public:
-    explicit TentPooledPlane(UbWorkers& workers);
-    ~TentPooledPlane() override;
+    explicit PooledPlane(UbWorkers& workers);
+    ~PooledPlane() override;
 
-    TentPooledPlane(const TentPooledPlane&) = delete;
-    TentPooledPlane& operator=(const TentPooledPlane&) = delete;
+    PooledPlane(const PooledPlane&) = delete;
+    PooledPlane& operator=(const PooledPlane&) = delete;
 
     // One pooled attempt as seen by the host adapter. Allocated per submit;
     // referenced by Lease::pin (core attempt copy) and, once the record is
@@ -182,4 +182,4 @@ class TentPooledPlane final : public ub_reliability::PooledHost {
 
 }  // namespace mooncake::tent::ub
 
-#endif  // TENT_TRANSPORT_UB_POOLED_TENT_POOLED_PLANE_H_
+#endif  // MOONCAKE_UB_RELIABILITY_POOLED_PLANE_H_

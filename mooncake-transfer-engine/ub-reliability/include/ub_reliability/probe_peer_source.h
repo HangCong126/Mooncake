@@ -18,7 +18,6 @@
 #include <optional>
 #include <vector>
 
-#include "tent/runtime/segment.h"
 #include "ub_reliability/control_executor.h"
 #include "ub_reliability/probe_bootstrap.h"
 #include "ub_reliability/probe_peer_handshake.h"
@@ -49,7 +48,7 @@ class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
     // Set before start(). The manager outlives the source's worker thread.
     void setLinkManager(ProbeLinkManager* manager) { link_manager_ = manager; }
     void observe(const std::shared_ptr<UbEndpoint>& endpoint,
-                 const SegmentDesc& segment, uint64_t peer_incarnation);
+                 const UbSegmentView& segment, uint64_t peer_incarnation);
     void noteBusinessPathError(const ProbePathKey& key);
     Status snapshot(std::vector<ProbePeerDescriptor>& descriptors) override;
 

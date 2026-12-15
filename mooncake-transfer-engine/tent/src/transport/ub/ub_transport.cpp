@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "ub_reliability/device.h"
+#include "tent/transport/ub/ub_probe_views.h"
 
 namespace mooncake::tent {
 namespace {
@@ -14,13 +15,17 @@ namespace {
 class TentUbHost final : public ub_reliability::DeviceHost {
    public:
     explicit TentUbHost(std::shared_ptr<ControlService> control)
-        : control_(std::move(control)) {}
+        : control_(std::move(control)),
+          lookup_(control_->segmentManager()) {}
 
-    SegmentLookup& segments() override { return control_->segmentManager(); }
+    ub::UbSegmentLookup& segments() override { return lookup_; }
 
     Status publish(const Publish& update) override {
         auto& manager = control_->segmentManager();
-        CHECK_STATUS(manager.updateLocal(update));
+        CHECK_STATUS(manager.updateLocal([&](SegmentDesc& segment) -> Status {
+            ub::TentSegmentEditor editor(segment);
+            return update(editor);
+        }));
         return manager.synchronizeLocal();
     }
 
@@ -51,6 +56,7 @@ class TentUbHost final : public ub_reliability::DeviceHost {
 
    private:
     std::shared_ptr<ControlService> control_;
+    ub::TentSegmentLookup lookup_;
 };
 
 struct UbSubBatch final : public Transport::SubBatch {
@@ -82,9 +88,14 @@ Status UbTransport::install(std::string& local_segment_name,
     if (!metadata) {
         return Status::InvalidArgument("UB requires a control service" LOC_MARK);
     }
+    std::shared_ptr<ub::UbLocalTopology> neutral_topology;
+    if (local_topology) {
+        neutral_topology =
+            std::make_shared<ub::TentLocalTopology>(std::move(local_topology));
+    }
     CHECK_STATUS(device_->install(
         local_segment_name, std::make_shared<TentUbHost>(std::move(metadata)),
-        std::move(conf), std::move(local_topology)));
+        std::move(conf), std::move(neutral_topology)));
     caps.dram_to_dram = true;
     return Status::OK();
 }

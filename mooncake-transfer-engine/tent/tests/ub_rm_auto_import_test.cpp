@@ -23,6 +23,7 @@
 #include "ub_reliability/context.h"
 #include "ub_reliability/identity_import.h"
 #include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/ub_probe_views.h"
 #include "tent/transport/ub/ub_transport.h"
 #include "ub_reliability/workers.h"
 
@@ -709,7 +710,7 @@ TEST(UbAutoImportTest, AnchorPeerIdentityFromPublishedMetadata) {
     const auto device = rmCapableDevice();
     const auto segment = makeSegmentWithUbDevice("peer-node", device);
     UbExpectedPeerIdentity expected;
-    ASSERT_TRUE(anchorPeerIdentityFromSegment(segment, 0, expected).ok());
+    ASSERT_TRUE(anchorPeerIdentityFromSegment(TentSegmentView(segment), 0, expected).ok());
     EXPECT_EQ(expected.segment_name, "peer-node");
     EXPECT_EQ(expected.local_nic_path, "peer-node@ub:fake0:eid0");
     EXPECT_EQ(expected.native_device_name, device.native_device_name);
@@ -733,12 +734,12 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
     MemorySegmentDesc empty_memory;
     empty_memory.topology = *fakeTopology();
     empty_segment.detail = empty_memory;
-    EXPECT_TRUE(anchorPeerIdentityFromSegment(empty_segment, 0, expected)
+    EXPECT_TRUE(anchorPeerIdentityFromSegment(TentSegmentView(empty_segment), 0, expected)
                     .IsInvalidArgument());
 
     // Unknown topology id.
     const auto segment = makeSegmentWithUbDevice("peer-node", device);
-    EXPECT_TRUE(anchorPeerIdentityFromSegment(segment, 9, expected)
+    EXPECT_TRUE(anchorPeerIdentityFromSegment(TentSegmentView(segment), 9, expected)
                     .IsInvalidArgument());
 
     // Device entry without UB transport attributes.
@@ -746,7 +747,7 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
     std::get<MemorySegmentDesc>(no_attrs.detail)
         .devices.front()
         .transport_attrs.clear();
-    EXPECT_TRUE(anchorPeerIdentityFromSegment(no_attrs, 0, expected)
+    EXPECT_TRUE(anchorPeerIdentityFromSegment(TentSegmentView(no_attrs), 0, expected)
                     .IsInvalidArgument());
 
     // Empty eid in the published metadata.
@@ -754,7 +755,7 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
     no_eid_device.eid.clear();
     EXPECT_TRUE(
         anchorPeerIdentityFromSegment(
-            makeSegmentWithUbDevice("peer-node", no_eid_device), 0, expected)
+            TentSegmentView(makeSegmentWithUbDevice("peer-node", no_eid_device)), 0, expected)
             .IsInvalidArgument());
 
     // Non-physical peer device.
@@ -763,12 +764,13 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
     bonding_device.kind_source = DeviceKindSource::EXPLICIT_CONFIG;
     EXPECT_TRUE(
         anchorPeerIdentityFromSegment(
-            makeSegmentWithUbDevice("peer-node", bonding_device), 0, expected)
+            TentSegmentView(makeSegmentWithUbDevice("peer-node", bonding_device)),
+            0, expected)
             .IsNotImplemented());
     // The unpooled RM runtime accepts a bonding peer and anchors its kind.
     ASSERT_TRUE(anchorPeerIdentityFromSegment(
-                    makeSegmentWithUbDevice("peer-node", bonding_device), 0,
-                    expected, /*require_physical=*/false)
+                    TentSegmentView(makeSegmentWithUbDevice("peer-node", bonding_device)),
+                    0, expected, /*require_physical=*/false)
                     .ok());
     EXPECT_EQ(expected.device_kind, "BONDING");
     // A virtual peer stays rejected even for the unpooled RM runtime.
@@ -776,8 +778,8 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
     virtual_device.kind = DeviceKind::VIRTUAL;
     virtual_device.kind_source = DeviceKindSource::EXPLICIT_CONFIG;
     EXPECT_TRUE(anchorPeerIdentityFromSegment(
-                    makeSegmentWithUbDevice("peer-node", virtual_device), 0,
-                    expected, /*require_physical=*/false)
+                    TentSegmentView(makeSegmentWithUbDevice("peer-node", virtual_device)),
+                    0, expected, /*require_physical=*/false)
                     .IsNotImplemented());
 
     // Peer metadata without the RM transport mode.
@@ -785,7 +787,7 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
     rc_only_device.capabilities.transport_modes = kUrmaTransportModeRc;
     EXPECT_TRUE(
         anchorPeerIdentityFromSegment(
-            makeSegmentWithUbDevice("peer-node", rc_only_device), 0, expected)
+            TentSegmentView(makeSegmentWithUbDevice("peer-node", rc_only_device)), 0, expected)
             .IsNotImplemented());
 
     // Inactive peer device.
@@ -793,7 +795,8 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
     inactive_device.active = false;
     EXPECT_TRUE(
         anchorPeerIdentityFromSegment(
-            makeSegmentWithUbDevice("peer-node", inactive_device), 0, expected)
+            TentSegmentView(makeSegmentWithUbDevice("peer-node", inactive_device)),
+            0, expected)
             .IsInvalidArgument());
 }
 

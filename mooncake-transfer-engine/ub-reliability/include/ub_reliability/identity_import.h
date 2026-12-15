@@ -20,9 +20,7 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "tent/runtime/segment.h"
-#include "tent/runtime/topology.h"
-#include "tent/thirdparty/nlohmann/json.h"
+#include "ub_reliability/thirdparty/nlohmann/json.h"
 #include "ub_reliability/bootstrap.h"
 #include "ub_reliability/device_selection.h"
 #include "ub_reliability/urma_adapter.h"
@@ -79,7 +77,7 @@ nlohmann::json deviceIdentitiesToJson(
 // malformed. `remote_topology_id` indexes the peer's own topology (the
 // peer's local NIC ID). require_physical=true is the pooled RM contract; the
 // unpooled RM runtime passes false and also accepts a BONDING peer device.
-Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
+Status anchorPeerIdentityFromSegment(const UbSegmentView& segment,
                                      NicId remote_topology_id,
                                      UbExpectedPeerIdentity& out,
                                      bool require_physical = true);

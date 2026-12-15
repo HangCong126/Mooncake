@@ -23,226 +23,78 @@
 #include <unordered_map>
 #include <vector>
 
+// The generic transfer DTOs are owned by the host-neutral reliability module
+// (mooncake::tent::ub) so its headers no longer include TENT headers. TENT
+// keeps the historical names in mooncake::tent as aliases of the same types,
+// exactly like mooncake::tent::Status.
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 
-using BatchID = uint64_t;
-using SegmentID = uint64_t;
+using ub::BatchID;
+using ub::SegmentID;
 
 // QoS priority levels
-static constexpr uint8_t PRIO_HIGH = 0;
-static constexpr uint8_t PRIO_MEDIUM = 1;
-static constexpr uint8_t PRIO_LOW = 2;
+using ub::PRIO_HIGH;
+using ub::PRIO_MEDIUM;
+using ub::PRIO_LOW;
 
 struct Notification {
     std::string name;
     std::string msg;
 };
 
-#ifndef LOCAL_SEGMENT_ID
-#define LOCAL_SEGMENT_ID (0ull)
-#endif
+using ub::kNumTransportTypes;
+using ub::kSupportedTransportTypes;
+using ub::TransportType;
+using ub::UNSPEC;
+using ub::RDMA;
+using ub::MNNVL;
+using ub::SHM;
+using ub::NVLINK;
+using ub::GDS;
+using ub::IOURING;
+using ub::TCP;
+using ub::AscendDirect;
+using ub::SUNRISE_LINK;
+using ub::TPU;
+using ub::UB;
+using ub::MPCOMM;
+using ub::HP_TCP;
+using ub::XPU;
+using ub::HYLINK;
+using ub::FABRIC;
+using ub::MLU;
+using ub::MEMFABRIC;
 
-enum TransportType : int {
-    UNSPEC = 0,
-    RDMA,
-    MNNVL,
-    SHM,
-    NVLINK,
-    GDS,
-    IOURING,
-    TCP,
-    AscendDirect,
-    SUNRISE_LINK,
-    TPU,
-    UB,
-    MPCOMM,
-    HP_TCP,
-    XPU,
-    HYLINK,
-    FABRIC,
-    MLU,
-    MEMFABRIC,
-    // Sentinel: must remain the last enumerator.
-    kNumTransportTypes,
-};
+using ub::c_to_transport_hint;
+using ub::transportTypeName;
+using ub::parseTransportType;
 
-const static int kSupportedTransportTypes = (int)kNumTransportTypes;
+using ub::IntentType;
+using ub::Request;
 
-inline TransportType c_to_transport_hint(int v) {
-    if (v < 0 || v >= kSupportedTransportTypes) return UNSPEC;
-    return static_cast<TransportType>(v);
-}
+using ub::TransferStatusEnum;
+using ub::INITIAL;
+using ub::PENDING;
+using ub::INVALID;
+using ub::CANCELED;
+using ub::COMPLETED;
+using ub::TIMEOUT;
+using ub::FAILED;
+using ub::transferStatusSeverity;
+using ub::TransferStatus;
+using ub::NicLoadStats;
 
-inline const char* transportTypeName(TransportType type) {
-    switch (type) {
-        case UNSPEC:
-            return "unspec";
-        case RDMA:
-            return "rdma";
-        case MNNVL:
-            return "mnnvl";
-        case SHM:
-            return "shm";
-        case NVLINK:
-            return "nvlink";
-        case GDS:
-            return "gds";
-        case IOURING:
-            return "io_uring";
-        case TCP:
-            return "tcp";
-        case AscendDirect:
-            return "ascend";
-        case SUNRISE_LINK:
-            return "sunrise_link";
-        case TPU:
-            return "tpu";
-        case UB:
-            return "ub";
-        case MPCOMM:
-            return "mpcomm";
-        case HP_TCP:
-            return "hp_tcp";
-        case MLU:
-            return "mlu";
-        case XPU:
-            return "xpu";
-        case HYLINK:
-            return "hylink";
-        case FABRIC:
-            return "fabric";
-        case MEMFABRIC:
-            return "memfabric";
-        case kNumTransportTypes:
-            return "unknown";
-    }
-    return "unknown";
-}
-
-inline TransportType parseTransportType(const std::string& str) {
-    if (str == "unspec") return UNSPEC;
-    if (str == "rdma") return RDMA;
-    if (str == "mnnvl") return MNNVL;
-    if (str == "shm") return SHM;
-    if (str == "nvlink") return NVLINK;
-    if (str == "gds") return GDS;
-    if (str == "io_uring") return IOURING;
-    if (str == "tcp") return TCP;
-    if (str == "ascend") return AscendDirect;
-    if (str == "sunrise_link") return SUNRISE_LINK;
-    if (str == "tpu") return TPU;
-    if (str == "ub") return UB;
-    if (str == "mpcomm") return MPCOMM;
-    if (str == "hp_tcp") return HP_TCP;
-    if (str == "xpu") return XPU;
-    if (str == "mlu") return MLU;
-    if (str == "hylink") return HYLINK;
-    if (str == "fabric") return FABRIC;
-    if (str == "memfabric") return MEMFABRIC;
-    return UNSPEC;
-}
-
-enum class IntentType : int {
-    INTENT_UNSPEC = 0,
-    FOREGROUND_GET,
-    BACKGROUND_PREFETCH,
-    MIGRATION,
-    CHECKPOINT,
-    WEIGHT_LOADING,
-    STAGING_INTERNAL,
-};
-
-struct Request {
-    enum OpCode { READ, WRITE };
-    OpCode opcode;
-    void* source;
-    SegmentID target_id;
-    uint64_t target_offset;
-    size_t length;
-    int priority =
-        PRIO_HIGH;  // Request priority (PRIO_HIGH, PRIO_MEDIUM, PRIO_LOW)
-    std::optional<std::string>
-        policy_name;  // Optional: bind to specific policy by name
-    TransportType transport_hint =
-        UNSPEC;  // UNSPEC = follow policy; otherwise pin this request to the
-                 // name transport.
-    // Optional SLO deadline as an absolute steady_clock timestamp in
-    // nanoseconds. 0 = no deadline (default), behaves exactly as today.
-    // When set, the engine records the feasibility metric (MLU = actual
-    // transfer time / available window) on completion, and -- each opt-in --
-    // the admission queue orders, promotes and may cancel the request by it
-    // (runtime_queue/*) and the RDMA workers order posts by it
-    // (transports/rdma/deadline_bw_arbitration). See RFC #2519, RFC #2792
-    // and docs/source/design/tent/deadline-scheduling.md.
-    uint64_t deadline_ns = 0;
-    IntentType intent_type = IntentType::INTENT_UNSPEC;
-};
-
-enum TransferStatusEnum {
-    INITIAL,
-    PENDING,
-    INVALID,
-    CANCELED,
-    COMPLETED,
-    TIMEOUT,
-    FAILED
-};
-
-// Rank for aggregating batch status. Unknown values rank with FAILED so
-// getBatchStatus never throws from unordered_map::at during teardown.
-inline int transferStatusSeverity(TransferStatusEnum s) {
-    switch (s) {
-        case INITIAL:
-        case PENDING:
-        case COMPLETED:
-            return 0;
-        case INVALID:
-            return 1;
-        case CANCELED:
-            return 2;
-        case TIMEOUT:
-            return 3;
-        case FAILED:
-            return 4;
-        default:
-            return 4;
-    }
-}
-
-struct TransferStatus {
-    TransferStatusEnum s;
-    size_t transferred_bytes;
-};
-
-// One RDMA NIC's load snapshot. Only NICs currently able to carry traffic
-// are reported: a NIC whose context failed to construct or whose port is
-// down is omitted rather than listed with a meaningless bandwidth.
-struct NicLoadStats {
-    std::string device_name;
-    uint64_t inflight_bytes{0};
-    double ewma_bandwidth_bps{0.0};
-};
-
-enum Permission {
-    kLocalReadWrite,
-    kGlobalReadOnly,
-    kGlobalReadWrite,
-};
-
-using Location = std::string;
-const static std::string kWildcardLocation = "*";
-
-struct MemoryOptions {
-    Location location = kWildcardLocation;
-    Permission perm = kGlobalReadWrite;
-    TransportType type = UNSPEC;
-    std::string shm_path = "";
-    size_t shm_offset = 0;
-    bool internal = false;
-};
-
-const std::string kLocalFileSegmentPrefix = "file://";
+using ub::Permission;
+using ub::kLocalReadWrite;
+using ub::kGlobalReadOnly;
+using ub::kGlobalReadWrite;
+using ub::Location;
+using ub::kWildcardLocation;
+using ub::MemoryOptions;
+using ub::kLocalFileSegmentPrefix;
 
 struct SegmentInfo {
     enum Type { Memory, File };

@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 
-#include "tent/common/config.h"
+#include "ub_reliability/config_view.h"
 #include "ub_reliability/status.h"
 #include "ub_reliability/bootstrap.h"
 #include "ub_reliability/device_selection.h"
@@ -316,7 +316,7 @@ struct UbParams {
     // Reads every UB setting from transports/ub/*. Numeric settings are
     // deliberately read as signed JSON integers first so a negative value is
     // rejected rather than silently converted to an unsigned default.
-    static Status FromConfig(const Config& config, UbParams& output) {
+    static Status FromConfig(const UbConfigView& config, UbParams& output) {
         UbParams parsed;
 
         CHECK_STATUS(readBool(config, "transports/ub/enable", parsed.enable,
@@ -867,7 +867,7 @@ struct UbParams {
         return Status::OK();
     }
 
-    static Status ReadAutoImportEidLimit(const Config& config,
+    static Status ReadAutoImportEidLimit(const UbConfigView& config,
                                          uint32_t& output) {
         return readPositive(config, "transports/ub/auto_import/eids_per_device",
                             1U, output);
@@ -894,7 +894,7 @@ struct UbParams {
     // trans_mode + jetty_pool/enable, so a leftover key can only be an
     // operator error; tell the operator exactly how to spell the old value
     // with the new keys instead of guessing which runtime it meant.
-    static Status rejectRemovedRuntimeProfile(const Config& config) {
+    static Status rejectRemovedRuntimeProfile(const UbConfigView& config) {
         static constexpr const char* kKey = "transports/ub/runtime_profile";
         const json value = config.get<json>(kKey, json());
         if (value.is_null()) return Status::OK();
@@ -908,7 +908,7 @@ struct UbParams {
             "accepts rc|rm only; use MC_URMA_JETTY_POOL_ENABLE for pooling");
     }
 
-    static Status readTransportMode(const Config& config,
+    static Status readTransportMode(const UbConfigView& config,
                                     UbTransportMode& output) {
         static constexpr const char* kKey = "transports/ub/trans_mode";
         const json value = config.get<json>(kKey, json());
@@ -933,7 +933,7 @@ struct UbParams {
     // just like 0, negatives, bools, strings, floats and overflow. get()
     // maps both absent and explicit null to null, so paths() (which lists
     // null leaves) distinguishes the two cases.
-    static Status readNodeTargetQuotaLimit(const Config& config,
+    static Status readNodeTargetQuotaLimit(const UbConfigView& config,
                                            uint32_t& output) {
         static constexpr const char* kKey =
             "transports/ub/max_target_jetties_per_node";
@@ -984,7 +984,7 @@ struct UbParams {
         return token;
     }
 
-    static Status readBondingMode(const Config& config, BondingMode& output) {
+    static Status readBondingMode(const UbConfigView& config, BondingMode& output) {
         static constexpr const char* kKey = "transports/ub/bonding_mode";
         const json value = config.get<json>(kKey, json());
         if (value.is_null()) return Status::OK();
@@ -1007,7 +1007,7 @@ struct UbParams {
         return Status::OK();
     }
 
-    static Status readBondingLevel(const Config& config,
+    static Status readBondingLevel(const UbConfigView& config,
                                    BondingLevel& output) {
         static constexpr const char* kKey = "transports/ub/bonding_level";
         const json value = config.get<json>(kKey, json());
@@ -1029,7 +1029,7 @@ struct UbParams {
     }
 
     template <typename T>
-    static Status readPositive(const Config& config, const char* key,
+    static Status readPositive(const UbConfigView& config, const char* key,
                                T default_value, T& output) {
         const json value = config.get<json>(key, json());
         if (value.is_null()) {
@@ -1060,7 +1060,7 @@ struct UbParams {
     }
 
     template <typename T>
-    static Status readNonNegative(const Config& config, const char* key,
+    static Status readNonNegative(const UbConfigView& config, const char* key,
                                   T default_value, T& output) {
         const json value = config.get<json>(key, json());
         if (value.is_null()) {
@@ -1091,7 +1091,7 @@ struct UbParams {
 
     // A fixed-value key may be omitted (the default is the fixed value) but
     // must never carry a different value.
-    static Status readFixedBool(const Config& config, const char* key,
+    static Status readFixedBool(const UbConfigView& config, const char* key,
                                 bool required) {
         const json value = config.get<json>(key, json());
         if (value.is_null()) return Status::OK();
@@ -1106,7 +1106,7 @@ struct UbParams {
         return Status::OK();
     }
 
-    static Status readFixedU32(const Config& config, const char* key,
+    static Status readFixedU32(const UbConfigView& config, const char* key,
                                uint32_t required) {
         const json value = config.get<json>(key, json());
         if (value.is_null()) return Status::OK();
@@ -1131,7 +1131,7 @@ struct UbParams {
 
     // String enumerations are read as JSON strings and matched exactly; an
     // unknown spelling is rejected rather than defaulted.
-    static Status readStringEnum(const Config& config, const char* key,
+    static Status readStringEnum(const UbConfigView& config, const char* key,
                                  const char* default_value,
                                  std::initializer_list<const char*> allowed,
                                  std::string& output) {
@@ -1159,7 +1159,7 @@ struct UbParams {
         return Status::InvalidArgument(message);
     }
 
-    static Status readBool(const Config& config, const char* key,
+    static Status readBool(const UbConfigView& config, const char* key,
                            bool default_value, bool& output) {
         const json value = config.get<json>(key, json());
         if (value.is_null()) {
@@ -1174,7 +1174,7 @@ struct UbParams {
         return Status::OK();
     }
 
-    static Status readStringList(const Config& config, const std::string& key,
+    static Status readStringList(const UbConfigView& config, const std::string& key,
                                  std::vector<std::string>& output) {
         const json value = config.get<json>(key, json());
         if (value.is_null()) {
@@ -1208,7 +1208,7 @@ struct UbParams {
         return Status::OK();
     }
 
-    static Status readDeviceIdentities(const Config& config,
+    static Status readDeviceIdentities(const UbConfigView& config,
                                        std::vector<DeviceIdentity>& output) {
         static constexpr const char* kKey = "transports/ub/device_identities";
         const json value = config.get<json>(kKey, json());
@@ -1279,7 +1279,7 @@ struct UbParams {
         return Status::OK();
     }
 
-    static Status readDeviceFilter(const Config& config,
+    static Status readDeviceFilter(const UbConfigView& config,
                                    std::vector<std::string>& output) {
         return readStringList(config, "transports/ub/device_filter", output);
     }
@@ -1287,7 +1287,7 @@ struct UbParams {
     // Renamed keys follow "new key wins, old key warns, conflicting pair is
     // rejected". Never silently pick one value.
     template <typename T>
-    static Status readRenamedPositive(const Config& config, const char* new_key,
+    static Status readRenamedPositive(const UbConfigView& config, const char* new_key,
                                       const char* old_key, T& output) {
         const json new_value = config.get<json>(new_key, json());
         const json old_value = config.get<json>(old_key, json());
@@ -1312,7 +1312,7 @@ struct UbParams {
     // malformed adjacency becomes a silently wrong path set at runtime. The
     // old shape (adjacency: {local: [peer...]}, target_map) is rejected with a
     // migration example instead of being reinterpreted.
-    static Status readProbeTopology(const Config& config, ProbeParams& probe) {
+    static Status readProbeTopology(const UbConfigView& config, ProbeParams& probe) {
         const json target_map =
             config.get<json>("transports/ub/probe/target_map", json());
         if (!target_map.is_null()) {

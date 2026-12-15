@@ -24,7 +24,6 @@
 #include <glog/logging.h>
 #include "mooncake_logging.h"
 
-#include "tent/runtime/topology.h"
 #include "ub_reliability/slice.h"
 
 #include "ub_reliability/types.h"
@@ -375,7 +374,7 @@ inline std::string formatUbTaskTrace(
 // queue push to the transfer path.
 class UbTaskTraceReporter final {
    public:
-    explicit UbTaskTraceReporter(std::shared_ptr<Topology> topology)
+    explicit UbTaskTraceReporter(std::shared_ptr<const UbTopologyView> topology)
         : topology_(std::move(topology)), thread_([this] { run(); }) {}
 
     ~UbTaskTraceReporter() {
@@ -415,7 +414,7 @@ class UbTaskTraceReporter final {
 
     void run() {
         const auto nic_name = [this](NicId id) {
-            return topology_ ? topology_->getNicName(id) : std::to_string(id);
+            return topology_ ? topology_->nicName(id) : std::to_string(id);
         };
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
@@ -436,7 +435,7 @@ class UbTaskTraceReporter final {
         }
     }
 
-    std::shared_ptr<Topology> topology_;
+    std::shared_ptr<const UbTopologyView> topology_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::pair<UbTask::Ptr, BatchID>> pending_;

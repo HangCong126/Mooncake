@@ -4,7 +4,6 @@
 
 #include "ub_reliability/workers.h"
 #include "ub_reliability/workers_internal.h"
-#include "tent/transport/ub/ub_probe_views.h"
 
 #include <algorithm>
 #include <array>
@@ -32,7 +31,7 @@
 #include "ub_reliability/device_selection.h"
 #include "ub_reliability/task_trace.h"
 #include "ub_reliability/jetty_lane_service.h"
-#include "tent_pooled_plane.h"
+#include "ub_reliability/pooled_plane.h"
 
 #include "ub_reliability/types.h"
 
@@ -111,8 +110,8 @@ inline void cpuRelax() {
 
 UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
                      std::vector<UbContextPtr> contexts,
-                     std::shared_ptr<Topology> local_topology,
-                     SegmentLookup* segment_manager, UbBufferManager* buffers,
+                     std::shared_ptr<const UbTopologyView> local_topology,
+                     UbSegmentLookup* segment_manager, UbBufferManager* buffers,
                      RailMonitor* rail_monitor, QuotaManager* quota,
                      UbParams params, EndpointResolver endpoint_resolver,
                      EndpointRetirer endpoint_retirer,
@@ -147,7 +146,7 @@ UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
       path_registry_(std::move(path_registry)),
       cached_endpoint_resolver_(std::move(cached_resolver)),
       cold_resolver_(std::move(cold_resolver)),
-      pooled_plane_(std::make_unique<TentPooledPlane>(*this)) {
+      pooled_plane_(std::make_unique<PooledPlane>(*this)) {
     gate_ctx_.retry_timeout_write = params_.retry_timeout_write;
     for (const auto& context : contexts_) {
         if (!context) continue;
@@ -1651,13 +1650,13 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
     uint64_t decode_metadata_ns = 0;
     uint64_t remote_order_ns = 0;
     auto status = segment_manager_->withCachedSegment(
-        pending.target_id, route.pin, [&](SegmentDesc* segment) -> Status {
+        pending.target_id, route.pin, [&](const UbSegmentView* segment) -> Status {
             if (traced) segment_cache_ns = steadyNowNs();
-            if (!segment || segment->type != SegmentType::Memory) {
+            if (!segment || !segment->memoryBacked()) {
                 return Status::InvalidMetadataType(
                     "UB target is not a memory segment" LOC_MARK);
             }
-            auto* buffer =
+            const auto* buffer =
                 segment->findBuffer(pending.slice->spec().remote_address,
                                     pending.slice->spec().length);
             if (traced) find_buffer_ns = steadyNowNs();
@@ -1694,7 +1693,8 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                 }
                 if (probe_topology_) {
                     parsed->probe_peer_id =
-                        probe_topology_->probePeerId(segment->name)
+                        probe_topology_->probePeerId(
+                            std::string(segment->name()))
                             .value_or(LOCAL_SEGMENT_ID);
                 }
                 storeRouteMetadata(route.pin, *buffer, pending.target_id,
@@ -1714,8 +1714,7 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                         RouteMetadata::AdjacencySnapshot{
                             revision,
                             probe_topology_->viewFor(
-                            segment->name,
-                            ub::TentSegmentView(*segment))});
+                            std::string(segment->name()), *segment)});
                     route.metadata->adjacency.store(adjacency,
                                                     std::memory_order_release);
                 }
@@ -1739,22 +1738,24 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
 }
 
 std::shared_ptr<const UbWorkers::RouteMetadata> UbWorkers::cachedRouteMetadata(
-    const SegmentDescRef& pin, const BufferDesc& buffer) const {
+    const UbSegmentRef& pin, const BufferDesc& buffer) const {
+    if (!pin) return nullptr;
     std::shared_lock<std::shared_mutex> lock(route_metadata_mutex_);
-    auto it = route_metadata_cache_.find({pin.get(), &buffer});
+    auto it = route_metadata_cache_.find({pin->identity(), &buffer});
     if (it == route_metadata_cache_.end()) return nullptr;
     // Weak-handle validation: serve the entry only while the snapshot it was
     // decoded from is still the pinned object. A recycled segment address
     // can never pass here because the weak handle resolves to the exact
     // allocation, and that allocation is kept alive by the pin itself.
     auto snapshot = it->second.snapshot.lock();
-    if (!snapshot || snapshot.get() != pin.get()) return nullptr;
+    if (!snapshot || snapshot.get() != pin->identity()) return nullptr;
     return it->second.metadata;
 }
 
 void UbWorkers::storeRouteMetadata(
-    const SegmentDescRef& pin, const BufferDesc& buffer,
+    const UbSegmentRef& pin, const BufferDesc& buffer,
     SegmentID peer, const std::shared_ptr<RouteMetadata>& metadata) {
+    if (!pin) return;
     std::unique_lock<std::shared_mutex> lock(route_metadata_mutex_);
     if (metadata->ready_paths) {
         auto& weak_epoch = peer_ready_epochs_[peer];
@@ -1768,8 +1769,8 @@ void UbWorkers::storeRouteMetadata(
     // Overwrite unconditionally: concurrent posters parsed the same
     // immutable string, and this also refreshes an entry raced in after its
     // snapshot died.
-    auto& entry = route_metadata_cache_[{pin.get(), &buffer}];
-    entry.snapshot = pin;
+    auto& entry = route_metadata_cache_[{pin->identity(), &buffer}];
+    entry.snapshot = pin->snapshotPin();
     entry.metadata = metadata;
     // Amortized prune of entries whose snapshot has expired. Entries are
     // bounded (one per live buffer per snapshot), so a full sweep every
@@ -1820,26 +1821,26 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
         if (allowed && seen.insert(id).second) {
             const auto rank = device_rank.find(id);
             ordered.push_back({id, rank == device_rank.end()
-                                       ? Topology::DevicePriorityRanks
+                                       ? kUbDevicePriorityRanks
                                        : rank->second});
         }
     };
     if (local_topology_) {
-        if (const auto* memory = local_topology_->getMemEntry(location)) {
-            for (size_t rank = 0; rank < Topology::DevicePriorityRanks;
-                 ++rank) {
-                for (auto id : memory->device_list[rank]) {
-                    auto [it, inserted] = device_rank.emplace(id, rank);
-                    if (!inserted) it->second = std::min(it->second, rank);
-                    append(id);
-                }
+        const auto device_lists = local_topology_->deviceLists(location);
+        for (size_t rank = 0;
+             rank < kUbDevicePriorityRanks && rank < device_lists.size();
+             ++rank) {
+            for (auto id : device_lists[rank]) {
+                auto [it, inserted] = device_rank.emplace(id, rank);
+                if (!inserted) it->second = std::min(it->second, rank);
+                append(id);
             }
         }
     }
     for (const auto& context : contexts_) {
         if (context) {
             device_rank.try_emplace(context->topologyId(),
-                                    Topology::DevicePriorityRanks);
+                                    kUbDevicePriorityRanks);
             append(context->topologyId());
         }
     }
@@ -1872,7 +1873,7 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
 }
 
 std::vector<NicId> UbWorkers::orderedRemoteDevices(
-    const SegmentDesc& segment, const BufferDesc& buffer,
+    const UbSegmentView& segment, const BufferDesc& buffer,
     const UbBufferMetadata& metadata) {
     std::vector<NicId> ordered;
     std::unordered_set<NicId> advertised;
@@ -1880,18 +1881,18 @@ std::vector<NicId> UbWorkers::orderedRemoteDevices(
         advertised.insert(item.topology_id);
     }
     std::unordered_set<NicId> seen;
-    const auto& topology = segment.getMemory().topology;
+    const auto& topology = segment.topology();
     auto append = [&](NicId id) {
-        const auto* nic = topology.getNicEntry(id);
-        if (nic && nic->type == Topology::NIC_UB && advertised.count(id) &&
+        const auto nic = topology.nic(id);
+        if (nic.has_value() && nic->is_ub && advertised.count(id) &&
             seen.insert(id).second) {
             ordered.push_back(id);
         }
     };
-    if (const auto* memory = topology.getMemEntry(buffer.location)) {
-        for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
-            for (auto id : memory->device_list[rank]) append(id);
-        }
+    const auto device_lists = topology.deviceLists(buffer.location);
+    for (size_t rank = 0;
+         rank < kUbDevicePriorityRanks && rank < device_lists.size(); ++rank) {
+        for (auto id : device_lists[rank]) append(id);
     }
     for (const auto& item : metadata.segments) append(item.topology_id);
     return ordered;
@@ -2243,7 +2244,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 << " remote=" << first_denied_remote;
             return Status::InvalidArgument(
                 "UB adjacency rejects every posting candidate: peer=" +
-                (route.pin ? route.pin->name : std::string("<unknown>")) +
+                (route.pin ? std::string(route.pin->name()) : std::string("<unknown>")) +
                 " local_nic=" + std::to_string(first_denied_local) +
                 " remote_nic=" + std::to_string(first_denied_remote) +
                 " reason=" + adjacencyDecisionName(first_adjacency_denial) +

@@ -11,7 +11,6 @@
 #include "ub_reliability/probe_poster_urma.h"
 #include "ub_reliability/probe_provider_standalone.h"
 #include "ub_reliability/probe_topology.h"
-#include "tent/transport/ub/ub_probe_views.h"
 #include "ub_reliability/probe_scheduler.h"
 #include "ub_reliability/device.h"
 
@@ -36,9 +35,8 @@
 
 #include <glog/logging.h>
 
-#include "tent/common/utils/string_builder.h"
-#include "tent/runtime/segment.h"
-#include "tent/thirdparty/nlohmann/json.h"
+#include "ub_reliability/nic_path.h"
+#include "ub_reliability/thirdparty/nlohmann/json.h"
 #include "ub_reliability/admission.h"
 #include "ub_reliability/bootstrap.h"
 #include "ub_reliability/buffers.h"
@@ -69,7 +67,14 @@
 
 namespace mooncake::ub_reliability {
 
-using namespace mooncake::tent;
+using ub::BatchID;
+using ub::BufferDesc;
+using ub::MemoryOptions;
+using ub::NicLoadStats;
+using ub::Request;
+using ub::SegmentID;
+using ub::TransferStatus;
+
 namespace {
 
 // Bounds for the C04 path-layer control plane. The executor queue is sized for
@@ -301,7 +306,7 @@ struct Device::Impl {
     // disabled transports are never touched. On success the discovery
     // snapshot is cached so install verifies the injected records against
     // the exact data they were collected from.
-    Status autoImportDeviceIdentities(Config& config) {
+    Status autoImportDeviceIdentities(ub::UbConfigView& config) {
         const auto existing = config.get<nlohmann::json>(
             "transports/ub/device_identities", nlohmann::json());
         if (existing.is_array() && !existing.empty()) {
@@ -342,8 +347,8 @@ struct Device::Impl {
             discovered, identities, eids_per_device, physical_only || pooling);
         if (!status.ok()) return status;
 
-        config.set("transports/ub/device_identities",
-                   ub::deviceIdentitiesToJson(identities));
+        config.setJson("transports/ub/device_identities",
+                       ub::deviceIdentitiesToJson(identities));
         auto_import_snapshot = discovered;
         auto_import_snapshot_valid = true;
         LOG(INFO) << "UB auto-imported " << identities.size()
@@ -361,7 +366,7 @@ struct Device::Impl {
     // rely on the injected in-memory records alone. A write failure never
     // fails the install: the injected records already remove the need for
     // manual editing in this process.
-    void persistAutoImportedIdentities(const Config& config) {
+    void persistAutoImportedIdentities(const ub::UbConfigView& config) {
         const auto source_file =
             config.get<std::string>("config_source_file", "");
         if (source_file.empty()) return;
@@ -414,8 +419,8 @@ struct Device::Impl {
 
     Status install(const std::string& segment_name,
                    std::shared_ptr<DeviceHost> control,
-                   std::shared_ptr<Topology> topology,
-                   std::shared_ptr<Config> config) {
+                   std::shared_ptr<ub::UbLocalTopology> topology,
+                   std::shared_ptr<ub::UbConfigView> config) {
         std::lock_guard<std::shared_mutex> lock(lifecycle_mutex);
         if (installed.load(std::memory_order_acquire)) {
             return Status::InvalidArgument(
@@ -434,7 +439,7 @@ struct Device::Impl {
             return Status::DeviceNotFound(
                 "A real or injected URMA adapter is unavailable" LOC_MARK);
         }
-        if (!config) config = std::make_shared<Config>();
+        if (!config) config = std::make_shared<ub::UbEmptyConfigView>();
         {
             uint64_t next_epoch = generationSeed();
             while (next_epoch == topology_epoch) {
@@ -532,31 +537,28 @@ struct Device::Impl {
         // Hosts without a topology planner can use the provider's physical
         // inventory directly. The selector treats missing NUMA ranks equally.
         if (!local_topology) {
-            local_topology = std::make_shared<Topology>();
-            auto& nics = local_topology->nic_list_;
-            nics.reserve(discovered.size());
+            auto snapshot = std::make_shared<ub::UbTopologySnapshot>();
             for (const auto& device : discovered) {
-                Topology::NicEntry nic{};
-                nic.type = Topology::NIC_UB;
-                nic.name = device.topology_name;
+                std::unordered_map<std::string, std::string> attrs;
                 ub::encodeTopologyDeviceAttributes(
-                    device, static_cast<ub::NicId>(nics.size()),
-                    nic.device_attrs);
-                nics.push_back(std::move(nic));
+                    device, static_cast<ub::NicId>(snapshot->nicCount()),
+                    attrs);
+                snapshot->addNic(device.topology_name, true, std::move(attrs));
             }
+            local_topology = std::move(snapshot);
         }
 
         // Publish the trusted kind, not the raw discovery kind: the peer's
         // ProbeBootstrapUb identity check requires physical UB NICs.
-        std::vector<Topology::UbNicKindOverride> kind_overrides;
+        std::vector<ub::UbNicKindOverride> kind_overrides;
         kind_overrides.reserve(discovered.size());
         for (const auto& device : discovered) {
-            kind_overrides.push_back(Topology::UbNicKindOverride{
+            kind_overrides.push_back(ub::UbNicKindOverride{
                 device.topology_name,
                 std::string(ub::deviceKindName(device.kind)),
                 std::string(ub::deviceKindSourceName(device.kind_source))});
         }
-        status = local_topology->applyUbDeviceKinds(kind_overrides);
+        status = local_topology->applyDeviceKinds(kind_overrides);
         if (!status.ok()) return failInstall(status);
 
         // Declared topology is resolved once, against the same discovery
@@ -565,8 +567,7 @@ struct Device::Impl {
         // §4.3 rule 9); it is never skipped or guessed.
         probe_topology = std::make_shared<ub::ProbeTopology>();
         status = ub::ProbeTopology::resolve(
-            params.probe, discovered, ub::TentTopologyView(*local_topology),
-            *probe_topology,
+            params.probe, discovered, *local_topology, *probe_topology,
             params.observability.topology_dump_limit);
         if (!status.ok()) return failInstall(status);
 
@@ -678,11 +679,12 @@ struct Device::Impl {
             if (probe_topology->declared()) {
                 required_targets = probe_topology->ports().size();
             } else {
-                for (size_t id = 0; id < local_topology->getNicCount(); ++id) {
-                    const auto* nic = local_topology->getNicEntry(
-                        static_cast<int>(id));
-                    if (!nic || nic->type != Topology::NIC_UB) continue;
-                    auto found = by_topology_name.find(nic->name);
+                for (size_t id = 0; id < local_topology->nicCount(); ++id) {
+                    const auto nic =
+                        local_topology->nic(static_cast<ub::NicId>(id));
+                    if (!nic || !nic->is_ub) continue;
+                    auto found =
+                        by_topology_name.find(std::string(nic->name));
                     if (found == by_topology_name.end() ||
                         !found->second.active) {
                         continue;
@@ -730,11 +732,11 @@ struct Device::Impl {
                 preferred_names.push_back(found->second.native_device_name);
             }
         } else {
-            for (size_t id = 0; id < local_topology->getNicCount(); ++id) {
-                const auto* nic =
-                    local_topology->getNicEntry(static_cast<int>(id));
-                if (!nic || nic->type != Topology::NIC_UB) continue;
-                auto found = by_topology_name.find(nic->name);
+            for (size_t id = 0; id < local_topology->nicCount(); ++id) {
+                const auto nic =
+                    local_topology->nic(static_cast<ub::NicId>(id));
+                if (!nic || !nic->is_ub) continue;
+                auto found = by_topology_name.find(std::string(nic->name));
                 if (found == by_topology_name.end() || !found->second.active) {
                     continue;
                 }
@@ -756,7 +758,8 @@ struct Device::Impl {
                         contexts.push_back(std::move(context));
                         return failInstall(status);
                     }
-                    LOG(WARNING) << "Disable UB device " << nic->name << ": "
+                    LOG(WARNING) << "Disable UB device "
+                                 << std::string(nic->name) << ": "
                                  << status.ToString();
                     continue;
                 }
@@ -1796,17 +1799,18 @@ struct Device::Impl {
     }
 
     Status publishLocalDevices() {
-        return metadata->publish([this](SegmentDesc& segment) -> Status {
-            if (segment.type != SegmentType::Memory) {
+        return metadata->publish([this](ub::UbSegmentEditor& segment) -> Status {
+            if (!segment.memoryBacked()) {
                 return Status::InvalidMetadataType(
                     "Local segment is not memory-backed" LOC_MARK);
             }
-            auto& detail = std::get<MemorySegmentDesc>(segment.detail);
             // setupLocalSegment() copied topology_ before install ran, so
             // the published snapshot still carries the raw discovery kind
             // (unknown). Refresh it from the install-time topology that
-            // applyUbDeviceKinds() has already patched.
-            if (local_topology) detail.topology = *local_topology;
+            // applyDeviceKinds() has already patched.
+            if (local_topology) {
+                CHECK_STATUS(segment.setTopology(*local_topology));
+            }
             auto transport_attrs = nlohmann::json{
                 {"schema_version", 1},
                 {"protocol", "urma"},
@@ -1817,25 +1821,21 @@ struct Device::Impl {
                 transport_attrs["logical_device"] =
                     ub_reliability::kDeviceName;
             }
-            detail.transport_attrs[TransportType::UB] =
-                transport_attrs.dump();
-            std::unordered_set<std::string> existing;
-            for (const auto& device : detail.devices) {
-                existing.insert(device.name);
-            }
+            segment.setTransportAttrs(ub::TransportType::UB,
+                                      transport_attrs.dump());
             for (const auto& context : contexts) {
                 if (!context || !context->active()) continue;
-                if (existing.insert(context->deviceInfo().topology_name)
-                        .second) {
-                    DeviceDesc device;
-                    device.name = context->deviceInfo().topology_name;
-                    device.lid = 0;
-                    device.gid.clear();
-                    device.transport_attrs[TransportType::UB] =
-                        ub::encodeDeviceMetadata(context->topologyId(),
-                                                 context->deviceInfo());
-                    detail.devices.push_back(std::move(device));
-                }
+                const std::string& topology_name =
+                    context->deviceInfo().topology_name;
+                if (segment.hasDevice(topology_name)) continue;
+                ub::DeviceDesc device;
+                device.name = topology_name;
+                device.lid = 0;
+                device.gid.clear();
+                device.transport_attrs[ub::TransportType::UB] =
+                    ub::encodeDeviceMetadata(context->topologyId(),
+                                             context->deviceInfo());
+                CHECK_STATUS(segment.addDevice(std::move(device)));
             }
             return Status::OK();
         });
@@ -1868,10 +1868,9 @@ struct Device::Impl {
             return Status::InvalidArgument(
                 "UB transport is shutting down or route is invalid" LOC_MARK);
         }
-        const auto* remote_nic =
-            request.remote_segment->getMemory().topology.getNicEntry(
-                request.remote_topology_id);
-        if (!remote_nic || remote_nic->type != Topology::NIC_UB) {
+        const auto remote_nic =
+            request.remote_segment->topology().nic(request.remote_topology_id);
+        if (!remote_nic || !remote_nic->is_ub) {
             return Status::DeviceNotFound(
                 "Remote segment does not advertise a UB topology "
                 "device" LOC_MARK);
@@ -1879,7 +1878,8 @@ struct Device::Impl {
         const ub::UbEndpointKey key{
             request.local_context->topologyId(), request.remote_segment_id,
             request.remote_topology_id,
-            MakeNicPath(request.remote_segment->name, remote_nic->name)};
+            ub::MakeNicPath(request.remote_segment->name(),
+                            remote_nic->name)};
         endpoint = endpoints->get(key);
         if (endpoint && endpoint->ready()) {
             recordReadyEndpoint(endpoint);
@@ -1899,16 +1899,16 @@ struct Device::Impl {
             !request.local_context || !request.remote_segment) {
             return resolveEndpointLeader(request, endpoint);
         }
-        const auto* remote_nic =
-            request.remote_segment->getMemory().topology.getNicEntry(
-                request.remote_topology_id);
-        if (!remote_nic || remote_nic->type != Topology::NIC_UB) {
+        const auto remote_nic =
+            request.remote_segment->topology().nic(request.remote_topology_id);
+        if (!remote_nic || !remote_nic->is_ub) {
             return resolveEndpointLeader(request, endpoint);
         }
         const ub::UbEndpointKey key{
             request.local_context->topologyId(), request.remote_segment_id,
             request.remote_topology_id,
-            MakeNicPath(request.remote_segment->name, remote_nic->name)};
+            ub::MakeNicPath(request.remote_segment->name(),
+                            remote_nic->name)};
         std::shared_ptr<ResolveFlight> flight;
         bool leader = false;
         {
@@ -1970,16 +1970,15 @@ struct Device::Impl {
             return Status::InvalidArgument(
                 "UB transport is shutting down or route is invalid" LOC_MARK);
         }
-        const auto* remote_nic =
-            request.remote_segment->getMemory().topology.getNicEntry(
-                request.remote_topology_id);
-        if (!remote_nic || remote_nic->type != Topology::NIC_UB) {
+        const auto remote_nic =
+            request.remote_segment->topology().nic(request.remote_topology_id);
+        if (!remote_nic || !remote_nic->is_ub) {
             return Status::DeviceNotFound(
                 "Remote segment does not advertise a UB topology "
                 "device" LOC_MARK);
         }
         const std::string peer_path =
-            MakeNicPath(request.remote_segment->name, remote_nic->name);
+            ub::MakeNicPath(request.remote_segment->name(), remote_nic->name);
         ub::UbEndpointKey key{request.local_context->topologyId(),
                               request.remote_segment_id,
                               request.remote_topology_id, peer_path};
@@ -2013,7 +2012,7 @@ struct Device::Impl {
         }
 
         const std::string local_path =
-            MakeNicPath(local_segment_name,
+            ub::MakeNicPath(local_segment_name,
                         request.local_context->deviceInfo().topology_name);
         UbBootstrapDesc bootstrap;
         Status status;
@@ -2037,7 +2036,8 @@ struct Device::Impl {
         UbBootstrapDesc response;
         const auto rpc_begin = std::chrono::steady_clock::now();
         status = metadata->bootstrap(
-            request.remote_segment->rpc_server_addr, bootstrap, response);
+            std::string(request.remote_segment->rpcServerAddr()), bootstrap,
+            response);
         const uint64_t rpc_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - rpc_begin)
@@ -2126,13 +2126,13 @@ struct Device::Impl {
 
         // The registered segment metadata is the only trusted anchor for the
         // requester's ports. Never accept a self-asserted EID (design §7.7).
-        SegmentDescRef requester_segment;
+        ub::UbSegmentRef requester_segment;
         if (request.requester_segment == local_segment_name) {
             requester_segment = metadata->segments().getLocal();
         } else {
             auto fetch = std::async(
                 std::launch::async, [this, name = request.requester_segment]() {
-                    SegmentDescRef segment;
+                    ub::UbSegmentRef segment;
                     auto fetch_status =
                         metadata->segments().getRemote(segment, name);
                     return std::make_pair(fetch_status, std::move(segment));
@@ -2156,24 +2156,20 @@ struct Device::Impl {
                            });
             return value;
         };
-        const auto& topology = requester_segment->getMemory().topology;
+        const auto& topology = requester_segment->topology();
         for (const auto& port : request.ports) {
             size_t matches = 0;
             bool physical = true;
-            for (size_t id = 0; id < topology.getNicCount(); ++id) {
-                const auto* nic =
-                    topology.getNicEntry(static_cast<ub::NicId>(id));
-                if (!nic || nic->type != Topology::NIC_UB) continue;
-                auto eid =
-                    nic->device_attrs.find(std::string(ub::kTopologyEidAttr));
-                if (eid == nic->device_attrs.end()) continue;
+            for (size_t id = 0; id < topology.nicCount(); ++id) {
+                const auto nic = topology.nic(static_cast<ub::NicId>(id));
+                if (!nic || !nic->is_ub) continue;
+                const auto eid = nic->attr(ub::kTopologyEidAttr);
+                if (!eid.has_value()) continue;
                 if (nic->name != port.topology_name) continue;
-                if (lower(eid->second) != lower(port.eid)) continue;
-                auto kind = nic->device_attrs.find(
-                    std::string(ub::kTopologyDeviceKindAttr));
-                if (kind != nic->device_attrs.end() &&
-                    kind->second !=
-                        ub::deviceKindName(ub::DeviceKind::PHYSICAL)) {
+                if (lower(std::string(*eid)) != lower(port.eid)) continue;
+                const auto kind = nic->attr(ub::kTopologyDeviceKindAttr);
+                if (kind.has_value() &&
+                    *kind != ub::deviceKindName(ub::DeviceKind::PHYSICAL)) {
                     physical = false;
                 }
                 ++matches;
@@ -2264,7 +2260,7 @@ struct Device::Impl {
             return -1;
         }
         const std::string local_name =
-            getNicNameFromNicPath(request.peer_nic_path);
+            ub::getNicNameFromNicPath(request.peer_nic_path);
         auto context_it = context_by_topology_name.find(local_name);
         if (local_name.empty() ||
             context_it == context_by_topology_name.end()) {
@@ -2312,7 +2308,7 @@ struct Device::Impl {
         // install time), never the self-asserted request fields; every
         // strict v2 validation and the RM target profile checks still run
         // in bindRm before any native import.
-        SegmentDescRef requester_segment;
+        ub::UbSegmentRef requester_segment;
         Status anchor_status;
         if (request.segment_name == local_segment_name) {
             // Self/loopback bootstrap: the local snapshot is authoritative
@@ -2325,7 +2321,7 @@ struct Device::Impl {
             // thread for the fetch and block this handler on the result.
             auto fetch = std::async(
                 std::launch::async, [this, name = request.segment_name]() {
-                    SegmentDescRef seg;
+                    ub::UbSegmentRef seg;
                     auto st = metadata->segments().getRemote(seg, name);
                     return std::make_pair(st, std::move(seg));
                 });
@@ -2452,8 +2448,8 @@ struct Device::Impl {
     uint64_t topology_epoch{generationSeed()};
     std::string local_segment_name;
     std::shared_ptr<DeviceHost> metadata;
-    std::shared_ptr<Topology> local_topology;
-    std::shared_ptr<Config> conf;
+    std::shared_ptr<ub::UbLocalTopology> local_topology;
+    std::shared_ptr<ub::UbConfigView> conf;
     std::vector<ub::UbContextPtr> contexts;
     std::unordered_map<ub::NicId, ub::UbContextPtr>
         context_by_topology_id;
@@ -2560,8 +2556,8 @@ Device::~Device() {
 
 Status Device::install(const std::string& local_segment_name,
                        std::shared_ptr<DeviceHost> metadata,
-                       std::shared_ptr<Config> conf,
-                       std::shared_ptr<Topology> local_topology) {
+                       std::shared_ptr<ub::UbConfigView> conf,
+                       std::shared_ptr<ub::UbLocalTopology> local_topology) {
     return impl_->install(local_segment_name, std::move(metadata),
                           std::move(local_topology), std::move(conf));
 }
@@ -2938,7 +2934,7 @@ Status Device::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
     stats.reserve(stats.size() + device_stats.size());
     for (const auto& device : device_stats) {
         std::string name =
-            impl_->local_topology->getNicName(device.local_topology_id);
+            impl_->local_topology->nicName(device.local_topology_id);
         if (name.empty()) name = std::to_string(device.local_topology_id);
         const auto bandwidth =
             bandwidth_by_device.find(device.local_topology_id);

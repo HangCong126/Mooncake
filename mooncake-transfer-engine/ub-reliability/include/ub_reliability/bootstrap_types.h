@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "tent/thirdparty/nlohmann/json.h"
+#include "ub_reliability/thirdparty/nlohmann/json.h"
 #include "ub_reliability/urma_adapter.h"
 
 namespace mooncake::tent {

@@ -13,8 +13,6 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "tent/common/types.h"
-#include "tent/runtime/topology.h"
 #include "ub_reliability/bootstrap.h"
 #include "ub_reliability/bootstrap_types.h"
 #include "ub_reliability/context.h"

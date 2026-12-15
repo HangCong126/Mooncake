@@ -10,7 +10,7 @@
 #include <sstream>
 #include <unordered_set>
 
-#include "tent/thirdparty/nlohmann/json.h"
+#include "ub_reliability/thirdparty/nlohmann/json.h"
 
 #include "ub_reliability/types.h"
 

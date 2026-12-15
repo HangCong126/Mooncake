@@ -48,6 +48,7 @@
 #include "ub_reliability/quota.h"
 #include "ub_reliability/rail_monitor.h"
 #include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/ub_probe_views.h"
 #include "tent/transport/ub/ub_transport.h"
 #include "ub_reliability/workers.h"
 #include "ub_fake_topology.h"
@@ -125,6 +126,7 @@ struct ProbeWorkersEnv {
     std::shared_ptr<Topology> topology = fakeTopology();
     std::unique_ptr<UbBufferManager> buffers;
     std::unique_ptr<SegmentManager> manager;
+    std::unique_ptr<TentSegmentLookup> lookup;
     std::unique_ptr<EndpointStore> endpoints;
     RailMonitor rails;
     QuotaManager quota;
@@ -236,6 +238,7 @@ struct ProbeWorkersEnv {
                  .ok()) {
             return false;
         }
+        lookup = std::make_unique<TentSegmentLookup>(*manager);
         // Self transfers target the local segment (id 0) by default; the
         // scope scenarios need the advertised remote segment, so use a
         // non-local id for them.
@@ -293,8 +296,9 @@ struct ProbeWorkersEnv {
             }
         }
         workers = std::make_unique<UbWorkers>(
-            adapter, contexts, topology, manager.get(), buffers.get(), &rails,
-            &quota, params, makeResolver(),
+            adapter, contexts,
+            std::make_shared<TentLocalTopology>(topology), lookup.get(),
+            buffers.get(), &rails, &quota, params, makeResolver(),
             [this](const std::shared_ptr<UbEndpoint>& endpoint) {
                 if (endpoints) (void)endpoints->retire(endpoint);
             },
@@ -364,6 +368,7 @@ struct ProbeWorkersEnv {
             EXPECT_TRUE(buffers->clear().ok());
             buffers.reset();
         }
+        lookup.reset();
         manager.reset();
         if (context) {
             EXPECT_TRUE(context->shutdown().ok());

@@ -53,12 +53,12 @@ std::string AsyncColdResolveScheduler::keyFor(
     key += std::to_string(request.remote_topology_id);
     key += ':';
     if (request.remote_segment) {
-        key += request.remote_segment->name;
+        key += std::string(request.remote_segment->name());
         key += '/';
-        if (const auto* nic =
-                request.remote_segment->getMemory().topology.getNicEntry(
-                    request.remote_topology_id)) {
-            key += nic->name;
+        if (const auto nic =
+                request.remote_segment->topology().nic(request.remote_topology_id);
+            nic.has_value()) {
+            key += std::string(nic->name);
         }
     }
     return key;

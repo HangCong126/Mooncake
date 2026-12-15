@@ -18,6 +18,7 @@
 #include <tent/thirdparty/nlohmann/json.h>
 #include <tent/common/status.h>
 #include <tent/common/types.h>
+#include "ub_reliability/config_view.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -31,7 +32,7 @@ namespace mooncake {
 namespace tent {
 using json = nlohmann::json;
 
-class Config {
+class Config : public ub::UbConfigView {
     static const char kDelimiter = '/';
 
    public:
@@ -76,7 +77,7 @@ class Config {
         return get<std::string>(key, std::string(def));
     }
 
-    bool contains(const std::string& key_path) const {
+    bool contains(const std::string& key_path) const override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (key_path.empty()) return false;
 
@@ -101,6 +102,16 @@ class Config {
 
         auto flat_it = config_data_.find(key_path);
         return flat_it != config_data_.end() && !flat_it->is_null();
+    }
+
+    // ub::UbConfigView overrides: expose the same nested/flat lookup
+    // semantics to the host-neutral reliability module.
+    json getJson(const std::string& key_path) const override {
+        return get<json>(key_path, json());
+    }
+
+    void setJson(const std::string& key_path, const json& value) override {
+        set(key_path, value);
     }
 
     template <typename T>
@@ -166,7 +177,7 @@ class Config {
 
     // Atomically writes the current configuration to file_path (temp file
     // plus replace), so a concurrent reader never observes a partial file.
-    Status saveFile(const std::string& file_path) const;
+    Status saveFile(const std::string& file_path) const override;
 
     std::string dump(int indent = 2) const;
 
@@ -180,7 +191,7 @@ class Config {
 
     // Return canonical slash-delimited paths for every configured value.
     // Arrays and empty objects are treated as values rather than traversed.
-    std::vector<std::string> paths() const;
+    std::vector<std::string> paths() const override;
 
    private:
     json config_data_;

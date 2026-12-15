@@ -104,6 +104,7 @@ struct Fixture {
     std::unique_ptr<BootstrapProbePeerSource> source;
     std::unique_ptr<HandshakeProbePeerDirectory> directory;
     std::unique_ptr<SegmentManager> segments;
+    std::unique_ptr<TentSegmentLookup> segment_lookup;
     SegmentDescRef peer_segment;
     RecordingAvailabilitySink sink;
 
@@ -189,6 +190,7 @@ struct Fixture {
         peer_segment = std::move(segment);
         segments = std::make_unique<SegmentManager>(
             std::make_unique<StaticRegistry>(peer_segment));
+        segment_lookup = std::make_unique<TentSegmentLookup>(*segments);
         topology.setPeerRegistry(registry.get());
         return true;
     }
@@ -232,7 +234,7 @@ TEST(UbProbePeerCoordinatorTest, AppliesPublicationAndAddsEveryDeclaredEdge) {
     ASSERT_TRUE(fixture.build());
     int rpc_calls = 0;
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();
@@ -274,7 +276,7 @@ TEST(UbProbePeerCoordinatorTest, FailureBacksOffAndKeepsLastPublication) {
     ASSERT_TRUE(fixture.build());
     int calls = 0;
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();
@@ -305,7 +307,7 @@ TEST(UbProbePeerCoordinatorTest, UnknownPublicationPortsAreIgnored) {
     Fixture fixture;
     ASSERT_TRUE(fixture.build());
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();
@@ -328,7 +330,7 @@ TEST(UbProbePeerCoordinatorTest, IngestAppliesTheRequestersPublication) {
     Fixture fixture;
     ASSERT_TRUE(fixture.build());
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();
@@ -338,9 +340,13 @@ TEST(UbProbePeerCoordinatorTest, IngestAppliesTheRequestersPublication) {
     };
     ProbePeerCoordinator coordinator(fixture.params, deps);
     ASSERT_TRUE(coordinator.start().ok());
+    std::shared_ptr<const TentSegmentView> peer_view =
+        std::make_shared<TentSegmentView>(fixture.peer_segment);
     ASSERT_TRUE(coordinator
-                    .ingestPeerPublication("node-b", fixture.peer_segment,
-                                           fixture.response())
+                    .ingestPeerPublication(
+                        "node-b",
+                        std::static_pointer_cast<const UbSegmentView>(peer_view),
+                        fixture.response())
                     .ok());
     auto published = [&] {
         auto binding = fixture.registry->find("node-b");
@@ -361,7 +367,7 @@ TEST(UbProbePeerCoordinatorTest, FailureWakesOnItsBackoffDeadline) {
     fixture.params.handshake.refresh_interval_ms = 1000;
     int calls = 0;
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();
@@ -386,7 +392,7 @@ TEST(UbProbePeerCoordinatorTest, AsyncHandshakeTimesOutAndMarksStale) {
     fixture.params.handshake.refresh_interval_ms = 1000;
     fixture.params.handshake.retry_backoff_ms = 100;
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();
@@ -408,7 +414,7 @@ TEST(UbProbePeerCoordinatorTest, OlderSameGenerationPublicationIsCountedStale) {
     Fixture fixture;
     ASSERT_TRUE(fixture.build());
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();
@@ -440,7 +446,7 @@ TEST(UbProbePeerCoordinatorTest, AsyncAttemptEarlyReturnDoesNotDeadlock) {
     fixture.peer_segment->name = "not-the-peer";
     int rpc_calls = 0;
     ProbePeerCoordinator::Dependencies deps;
-    deps.segment_manager = fixture.segments.get();
+    deps.segment_manager = fixture.segment_lookup.get();
     deps.registry = fixture.registry.get();
     deps.provider = fixture.provider.get();
     deps.topology = fixture.topology_owner.get();

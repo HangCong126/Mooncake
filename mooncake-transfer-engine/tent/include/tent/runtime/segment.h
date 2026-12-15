@@ -34,53 +34,12 @@
 namespace mooncake {
 namespace tent {
 using json = nlohmann::json;
-using SegmentID = uint64_t;
-
-struct DeviceDesc {
-    std::string name;
-    std::unordered_map<TransportType, std::string> transport_attrs;
-
-    // backward compatilble
-    uint32_t lid;
-    std::string gid;
-
-   public:
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE(DeviceDesc, name, lid, gid, transport_attrs);
-};
-
-struct Region {
-    uint64_t size;
-    std::string location;
-
-   public:
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE(Region, size, location);
-};
-
-struct BufferDesc {
-    uint64_t addr;
-    uint64_t length;
-    std::string location;
-    std::vector<TransportType> transports;
-    std::vector<Region> regions;
-    std::unordered_map<TransportType, std::string> transport_attrs;
-    // mutable elements
-    int ref_count{0};
-
-    // backward compatilble
-    std::vector<uint32_t> rkey;
-    std::string shm_path;
-    std::string mnnvl_handle;
-    std::vector<uint32_t> lkey;  // not uploaded, available in local only
-
-    bool internal{false};
-    // Local registration policy, deliberately excluded from JSON metadata.
-    Permission permission{kGlobalReadWrite};
-
-   public:
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE(BufferDesc, addr, length, location,
-                                   transports, regions, transport_attrs, rkey,
-                                   shm_path, mnnvl_handle, internal);
-};
+// Generic buffer/device DTOs are owned by the host-neutral reliability module;
+// TENT keeps the historical names as aliases.
+using ub::DeviceDesc;
+using ub::Region;
+using ub::BufferDesc;
+using ub::SegmentType;
 
 struct FileBufferDesc {
     std::string path;
@@ -145,22 +104,6 @@ struct FileSegmentDesc {
     NLOHMANN_DEFINE_TYPE_INTRUSIVE(FileSegmentDesc, buffers);
 };
 
-enum class SegmentType { Memory, File };
-
-inline void to_json(json& j, const SegmentType& t) {
-    j = (t == SegmentType::Memory ? "memory" : "file");
-}
-
-inline void from_json(const json& j, SegmentType& t) {
-    auto s = j.get<std::string>();
-    if (s == "memory")
-        t = SegmentType::Memory;
-    else if (s == "file")
-        t = SegmentType::File;
-    else
-        throw std::runtime_error("unknown segment type: " + s);
-}
-
 struct SegmentDesc {
     std::string name;
     SegmentType type;
@@ -176,7 +119,9 @@ struct SegmentDesc {
 
    public:
     BufferDesc* findBuffer(uint64_t base, uint64_t length);
+    const BufferDesc* findBuffer(uint64_t base, uint64_t length) const;
     DeviceDesc* findDevice(const std::string& name);
+    MemorySegmentDesc& getMemory() { return std::get<MemorySegmentDesc>(detail); }
     const MemorySegmentDesc& getMemory() const {
         return std::get<MemorySegmentDesc>(detail);
     }

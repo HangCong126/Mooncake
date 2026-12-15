@@ -15,12 +15,17 @@ with `mooncake::tent::Status` kept as a compatibility alias). The reusable
 `JettyDrainController`, `JettyLaneService` and the URMA provider adapter; its
 public headers include no `tent/*` header and it does not link `tent_common`,
 so YLT and SPDK hosts can link it directly. The full `ub_reliability` target
-adds the TENT device, workers, probe and bootstrap implementation and links
-those two targets plus `tent_common`; TENT's pooled data path enters
-`PooledReliability` through
-`tent/src/transport/ub/pooled/tent_pooled_plane.{h,cpp}`. RC and unpooled RM
-records keep the legacy completion gate. YLT and SPDK are not integrated
-today.
+adds the device, workers, pooled plane (`pooled_plane.{h,cpp}`), probe and
+bootstrap implementation; it includes no `tent/*` header and links only the
+two targets above plus generic logging/diagnostics libraries, not
+`tent_common`. A host (TENT, YLT, SPDK) adapts its own topology, segment
+directory and config store to `UbTopologyView`/`UbSegmentView`/
+`UbSegmentLookup`/`UbConfigView` and publishes its local segment through
+`UbSegmentEditor`; TENT's adapters live in
+`tent/include/tent/transport/ub/ub_probe_views.h`. TENT's pooled data path
+enters `PooledReliability` through the module-owned `PooledPlane`. RC and
+unpooled RM records keep the legacy completion gate. YLT and SPDK are not
+integrated today.
 
 ## Boundary
 
@@ -90,7 +95,7 @@ must also be routed through the native pool's tombstone/quarantine path.
 
 | Host | `Request` and `post` | Required adapter work |
 | --- | --- | --- |
-| TENT | One UB slice WR; `UrmaAdapter` posts READ/WRITE and `UbWorkers` dispatches CQEs. | `TentPooledPlane` implements only `lanePoolFor`/`post`/`abandonAttempt`: it binds the candidate to module `JettyLaneService`, publishes physical paths, posts the READ/WRITE WR and applies `Settlement`. Leases, shared-JFC credit, claim and `JettyDrainController` drain live in `JettyLaneService`. Move `Device`, `UbWorkers`, TENT configuration and bootstrap RPC into `tent_xport_ub` so the full reusable pool target can drop `tent_common`. |
+| TENT | One UB slice WR; `UrmaAdapter` posts READ/WRITE and `UbWorkers` dispatches CQEs. | `PooledPlane` implements only `lanePoolFor`/`post`/`abandonAttempt`: it binds the candidate to module `JettyLaneService`, publishes physical paths, posts the READ/WRITE WR and applies `Settlement`. Leases, shared-JFC credit, claim and `JettyDrainController` drain live in `JettyLaneService`. TENT supplies only the host adapters (`DeviceHost`, `TentTopologyView`/`TentLocalTopology`/`TentSegmentView`/`TentSegmentLookup`/`TentSegmentEditor`, `Config : UbConfigView`) in `tent_xport_ub`. |
 | YLT URMA RPC | One SEND WR; its socket/coroutine remains the owner of request completion. | Supply a SEND-capable pool profile, receive credit and peer bootstrap, map provider post acceptance and CQEs, and keep coroutine/buffers alive through settlement. Its transport is fetched in `FindYLT.cmake`, so adapter code belongs with that transport. |
 | SPDK NVMe/URMA | One NVMe command on a qpair; qpair/poll group owns callback threading. | Integrate at the SPDK URMA transport boundary, expose a verified per-command acceptance and fence contract, and map the qpair's native resources to `Lease`. The Store's `SpdkInitiator` wrapper cannot infer Jetty ownership or safe retirement from a command return code alone. |
 
@@ -114,15 +119,14 @@ sources can be partially linked without unresolved TENT symbols. The probe
 topology layer (`probe_types.h`, `probe_peer_registry.h`, `probe_topology.h`)
 likewise includes no TENT header: `types.h` defines the module-owned `NicId`,
 `SegmentID` and host-neutral `UbTopologyView` / `UbSegmentView` interfaces.
-TENT supplies zero-copy adapters in
-`tent/include/tent/transport/ub/ub_probe_views.h` for its existing `Topology`
-and `SegmentDesc`; YLT and SPDK can implement the same views over their own
-metadata. Bonding/BONDP code is deliberately untouched and remains a parallel
-path; the reliability module neither modifies nor relies on it. The TENT
-pooled submit/poll path routes through this interface and the TENT
-integration tests cover its behavior. Remaining migration work is moving the
-TENT host pieces (`Device`, `UbWorkers`, config/bootstrap RPC) behind
-`tent_xport_ub` so the full `ub_reliability` target also drops `tent_common`,
-plus the separate YLT and SPDK adapters and their native integration tests. The
-current target split keeps the portable API and the pooled lane core
-independently consumable while those migrations proceed.
+`ub_reliability` builds the device, workers, pooled plane, probe and bootstrap
+sources without any `tent/include` path and without `tent_common`; TENT's
+host-only pieces (`DeviceHost` over `ControlService`, `Topology`/`SegmentDesc`/
+`Config` adapters and bootstrap RPC) live in `tent_xport_ub`. Bonding/BONDP
+code is deliberately untouched and remains a parallel path; the reliability
+module neither modifies nor relies on it. The TENT pooled submit/poll path
+routes through this interface and the TENT integration tests cover its
+behavior. Remaining migration work is the separate YLT and SPDK adapters and
+their native integration tests. The current target split keeps the portable
+API, pooled lane core and full device/worker implementation independently
+usable without TENT headers or libraries while those migrations proceed.
