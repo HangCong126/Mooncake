@@ -87,10 +87,10 @@ EntryState mapCampaignOutcome(CompletionCategory category) {
     switch (category) {
         case CompletionCategory::SUCCESS:
             return EntryState::kOk;
-        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::LOCAL_ACCESS_ERROR:
         case CompletionCategory::TIMEOUT:
             return EntryState::kFail;
+        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::LOCAL_DEVICE_ERROR:
         case CompletionCategory::ENDPOINT_ERROR:
         case CompletionCategory::MEMORY_ERROR:
@@ -226,12 +226,6 @@ Status ProbeLinkManager::initialize(const ProbeGraph& graph) {
 
     graph_epoch_ = graph.graph_epoch;
     last_applied_seq_ = 0;
-    // The graph is installed before the endpoints, lanes and the pool have
-    // converged, so business path-fault evidence inside this window is not
-    // trusted to isolate a path (see ProbeParams::business_fault_grace_ms).
-    const uint64_t grace_ns = params_.businessFaultGraceNs();
-    business_fault_grace_until_ns_ =
-        grace_ns == 0 ? 0 : normalizedNow(0) + grace_ns;
     initialized_ = true;
     return Status::OK();
 }
@@ -342,12 +336,12 @@ void ProbeLinkManager::setHealthLocked(const PathVersion& version,
             ++stats_.path_state_disabled;
             break;
     }
-    // Path-bucket availability changes for health changes that alter business
-    // eligibility, plus disable. ELIGIBLE -> HEALTHY does not change
-    // eligibility, and ISOLATED -> RECOVERING keeps the path unusable, so
-    // neither wakes deferred business slices (design §6.2).
+    // Wake routing when a transition changes business eligibility.
     if (health == LinkHealth::kHealthy || health == LinkHealth::kIsolated ||
-        health == LinkHealth::kDisabled) {
+        health == LinkHealth::kDisabled ||
+        (health == LinkHealth::kRecovering &&
+         (previous == LinkHealth::kHealthy ||
+          previous == LinkHealth::kEligibleUnverified))) {
         effects.bump = true;
     }
 }
@@ -393,7 +387,8 @@ bool ProbeLinkManager::timeEligibleLocked(const PathVersion& version,
         }
     } else if (!params_.monitor_connected_paths &&
                runtime.health != LinkHealth::kIsolated &&
-               runtime.health != LinkHealth::kRecovering) {
+               runtime.health != LinkHealth::kRecovering &&
+               !runtime.business_verification_pending) {
         // The declared graph keeps its campaign-only policy on healthy paths.
         return false;
     }
@@ -809,6 +804,7 @@ void ProbeLinkManager::onPostResult(const std::shared_ptr<ProbeRecord>& record,
                 } else if (rejections > params_.post_rejection_cap) {
                     // Give up the obligation explicitly and count it.
                     ++stats_.probe_verification_abandoned;
+                    runtime->business_verification_pending = false;
                     campaignProgressLocked(record->key, EntryState::kCanceled);
                     LOG_EVERY_N(WARNING, 10)
                         << "UB probe verification abandoned after "
@@ -841,6 +837,7 @@ void ProbeLinkManager::onPostResult(const std::shared_ptr<ProbeRecord>& record,
             releaseBudgetLocked(record->peer);
             PathRuntime* runtime = findPathLocked(record->key.version);
             if (runtime != nullptr) {
+                runtime->business_verification_pending = false;
                 if (record->test_probe) {
                     runtime->test_due_ns = now + params_.testIntervalNs();
                 } else {
@@ -1093,6 +1090,18 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
     // inside the same selftest are non-test records but still must not rebuild
     // the lane: the selftest peer descriptor source is static.
     const bool test_mode = params_.test_periodic_all;
+    runtime.business_verification_pending = false;
+    if (completion.category != CompletionCategory::SUCCESS &&
+        completion.native_status != 4 && completion.native_status != 9) {
+        // Only native CR 4 and 9 prove a path fault. Other CRs settle this
+        // verification without changing health or probe resources.
+        if (test_probe) ++stats_.probe_test_fail;
+        if (runtime.health == LinkHealth::kIsolated ||
+            runtime.health == LinkHealth::kRecovering) {
+            runtime.next_probe_ns = now_ns + params_.intervalNs();
+        }
+        return;
+    }
     switch (completion.category) {
         case CompletionCategory::SUCCESS: {
             const uint64_t failures_before_reset = runtime.consecutive_failures;
@@ -1125,12 +1134,13 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 // Probe proved liveness, but an external gate is closed:
                 // stay RECOVERING and keep proving liveness on the normal
                 // interval (design §10.3).
+                setHealthLocked(version, runtime, LinkHealth::kRecovering,
+                                "probe_success_gate_closed", effects);
                 ++stats_.probe_gate_blocked_by_external;
                 runtime.next_probe_ns = now_ns + params_.intervalNs();
             }
             return;
         }
-        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::TIMEOUT: {
             // Provider-side ACK timeout carries a completion and is treated as
             // a path fault, while the lane is retired too, so both possible
@@ -1310,6 +1320,7 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 }
             }
             return;
+        case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::LOCAL_DEVICE_ERROR:
         case CompletionCategory::ENDPOINT_ERROR:
         case CompletionCategory::UNKNOWN_ERROR:
@@ -1635,10 +1646,6 @@ void ProbeLinkManager::onBusinessPathSuccessResolved(
         if (!version) return;
         PathRuntime* runtime = findPathLocked(*version);
         if (runtime == nullptr) return;
-        // Any business success on this path breaks the consecutive
-        // path-fault streak, so a path that keeps working is never isolated
-        // by scattered transients.
-        runtime->business_fault_streak = 0;
         if (runtime->health != LinkHealth::kEligibleUnverified) return;
         publishHealthyLocked(*version, *runtime, "business_success", effects);
         // Business eligibility did not change (both states are usable), so no
@@ -1665,8 +1672,7 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
                                                    uint64_t endpoint_generation,
                                                    BusinessErrorKind kind,
                                                    uint64_t now_ns) {
-    // Shutdown only settles existing responsibility: no new campaign and no new
-    // isolation (design §14.1-8).
+    // Shutdown only settles existing responsibility: no new campaign.
     if (!accepting_.load()) return;
     const uint64_t now = normalizedNow(now_ns);
 
@@ -1693,9 +1699,10 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
         } else {
             ++stats_.business_unknown_error;
         }
-        return;
     }
-    if (kind != BusinessErrorKind::kPathFault) return;
+    if (kind != BusinessErrorKind::kPathFault &&
+        kind != BusinessErrorKind::kLaneError &&
+        kind != BusinessErrorKind::kUnknown) return;
 
     Effects effects;
     {
@@ -1737,22 +1744,9 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
             ++stats_.business_error_while_disabled;
             return;
         }
-        if (business_fault_grace_until_ns_ != 0 &&
-            now < business_fault_grace_until_ns_) {
-            // Startup convergence: endpoints, lanes and the pool still produce
-            // transient faults. Counting them keeps the window observable
-            // without turning one transient into a permanent isolation.
-            ++stats_.business_fault_in_grace;
-            return;
-        }
-        if (++runtime->business_fault_streak < params_.failure_threshold) {
-            ++stats_.business_fault_below_threshold;
-            return;
-        }
-        runtime->business_fault_streak = 0;
+        if (runtime->business_verification_pending) return;
+        runtime->business_verification_pending = true;
         ++runtime->fault_epoch;
-        setHealthLocked(*version, *runtime, LinkHealth::kIsolated,
-                        "business_path_error", effects);
         runtime->backoff_ns = 0;
         runtime->next_probe_ns = now;
         runtime->consecutive_failures = 0;
@@ -2404,6 +2398,24 @@ void ProbeLinkManager::scanTimeouts(uint64_t now_ns) {
             LOG_EVERY_N(WARNING, 100)
                 << "UB probe completion timeout (unknown responsibility): "
                 << probeKeyText(record->key);
+            const bool current =
+                staleReasonLocked(*record) == StaleReason::kNone;
+            PathRuntime* runtime = findPathLocked(record->key.version);
+            if (runtime != nullptr && current &&
+                (!record->test_probe || params_.test_apply_health)) {
+                runtime->business_verification_pending = false;
+                ++stats_.probe_failure_path;
+                if (runtime->health != LinkHealth::kIsolated) {
+                    ++runtime->fault_epoch;
+                    setHealthLocked(record->key.version, *runtime,
+                                    LinkHealth::kIsolated,
+                                    "probe_completion_timeout", effects);
+                }
+                ++runtime->consecutive_failures;
+                runtime->backoff_ns =
+                    backoffDelayLocked(runtime->consecutive_failures);
+                runtime->next_probe_ns = now + runtime->backoff_ns;
+            }
             PortRuntime* port =
                 findPortLocked(record->key.version.path.local_nic);
             if (port != nullptr) {
@@ -2423,7 +2435,6 @@ void ProbeLinkManager::scanTimeouts(uint64_t now_ns) {
                     }
                 }
             }
-            PathRuntime* runtime = findPathLocked(record->key.version);
             if (runtime != nullptr && record->test_probe) {
                 runtime->test_due_ns = now + params_.testIntervalNs();
             }

@@ -382,6 +382,16 @@ inline Completion makeCompletion(
     Completion completion;
     completion.token = token;
     completion.category = category;
+    switch (category) {
+        case CompletionCategory::LOCAL_ACCESS_ERROR:
+            completion.native_status = 4;
+            break;
+        case CompletionCategory::TIMEOUT:
+            completion.native_status = 9;
+            break;
+        default:
+            break;
+    }
     completion.completed_bytes = 1;
     return completion;
 }

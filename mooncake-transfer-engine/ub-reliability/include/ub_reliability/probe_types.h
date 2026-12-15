@@ -365,21 +365,19 @@ struct ProbeParams {
     // W1 single-slot behavior; a deployment may raise it up to the number of
     // declared paths on a port (each path is still single-flight).
     uint32_t max_inflight_per_port{1};
-    // Consecutive business path-fault evidence required on one path before it
-    // is isolated, and the startup window after the graph is installed during
-    // which business evidence never isolates (endpoint/lane convergence). Both
-    // exist because a single startup transient used to become a permanent
-    // isolation with no recovery path. 0 disables the grace window.
+    // Legacy configuration keys retained for compatibility. Business errors
+    // now request independent verification; neither value delays a probe or
+    // directly isolates a path.
     uint32_t failure_threshold{3};
     uint64_t business_fault_grace_ms{3000};
-    // Consecutive probe LOCAL_ACCESS_ERROR / MEMORY_ERROR completions on one
+    // Consecutive probe LOCAL_ACCESS_ERROR completions on one
     // path after which the remote probe area import is invalidated so the next
     // directory snapshot re-imports it. A driver-level import binding that goes
     // stale (tpid reuse, peer-side import churn) otherwise fails every probe
     // WRITE forever: the lane is retired only once and the directory reuses an
     // import whose descriptor hex never changes. 0 disables the escalation.
     uint32_t area_reimport_threshold{3};
-    // Consecutive probe LOCAL_ACCESS_ERROR / MEMORY_ERROR completions on one
+    // Consecutive probe LOCAL_ACCESS_ERROR completions on one
     // path after which the *local* lane is retired again, so the replacement
     // Jetty starts with an empty remote-target import cache. Re-importing the
     // remote area cannot repair a cached urma target-jetty import that is bound
@@ -602,9 +600,8 @@ struct ProbeStats {
     uint64_t business_lane_error{0};
     uint64_t business_unknown_error{0};
     uint64_t business_error_while_disabled{0};
-    // Business path-fault evidence dropped before it could isolate: inside the
-    // startup grace window, below the consecutive-failure threshold, or
-    // provably older than the edge's published endpoint generation.
+    // Legacy counters retained for compatibility. The probe-first flow does
+    // not increment the first two; stale endpoint evidence is still counted.
     uint64_t business_fault_in_grace{0};
     uint64_t business_fault_below_threshold{0};
     uint64_t business_evidence_stale{0};
