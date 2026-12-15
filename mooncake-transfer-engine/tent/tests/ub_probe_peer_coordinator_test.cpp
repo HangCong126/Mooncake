@@ -25,6 +25,7 @@
 #include "ub_reliability/probe_topology.h"
 #include "ub_reliability/topology_attrs.h"
 #include "ub_fake_urma.h"
+#include "tent/transport/ub/ub_probe_views.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -135,7 +136,7 @@ struct Fixture {
         local_device = makeDevice("local0", kLocalEid);
         addUbNic(local, local_device);
         ProbeTopology resolved;
-        if (!ProbeTopology::resolve(params, {local_device}, local, resolved)
+        if (!ProbeTopology::resolve(params, {local_device}, TentTopologyView(local), resolved)
                  .ok()) {
             return false;
         }

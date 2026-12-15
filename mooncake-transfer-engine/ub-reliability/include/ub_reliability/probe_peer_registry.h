@@ -18,9 +18,9 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "tent/runtime/topology.h"
 #include "ub_reliability/probe_resources.h"
 #include "ub_reliability/probe_types.h"
+#include "ub_reliability/types.h"
 
 namespace mooncake {
 namespace tent {
@@ -32,7 +32,7 @@ namespace ub {
 struct ProbePeerPortBinding {
     std::string id;
     std::string eid;
-    Topology::NicID remote_nic{-1};
+    NicId remote_nic{-1};
     std::string topology_name;
     std::string peer_nic_path;
     uint64_t target_epoch{0};

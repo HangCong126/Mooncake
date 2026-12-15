@@ -125,7 +125,7 @@ class ProbePeerCoordinator {
     void finishAsyncAttempt(const std::shared_ptr<AttemptState>& attempt,
                             bool success, bool timeout);
     Status buildRequest(ProbeBootstrapRequest& request) const;
-    Status applyResponse(const std::string& peer, const SegmentDesc& segment,
+    Status applyResponse(const std::string& peer, const UbSegmentView& segment,
                          const ProbeBootstrapResponse& response,
                          uint64_t now_ns);
     void noteAttemptFinishedLocked(const std::string& peer, uint64_t now_ns,

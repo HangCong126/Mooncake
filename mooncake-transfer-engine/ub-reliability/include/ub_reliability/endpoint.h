@@ -20,6 +20,8 @@
 #include "ub_reliability/context.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 // Capability strings exchanged in the v1 bootstrap descriptor. The transport
@@ -33,9 +35,9 @@ inline constexpr const char* kUbCapabilityRcTransport = "transport_mode:rc";
 // NIC path is part of the identity because a remote topology ID may be reused
 // after the peer republishes its topology.
 struct UbEndpointKey {
-    Topology::NicID local_topology_id{-1};
+    NicId local_topology_id{-1};
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
-    Topology::NicID remote_topology_id{-1};
+    NicId remote_topology_id{-1};
     std::string peer_nic_path;
 
     bool operator==(const UbEndpointKey&) const = default;

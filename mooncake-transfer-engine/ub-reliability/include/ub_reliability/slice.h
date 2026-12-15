@@ -33,6 +33,8 @@
 #include "tent/common/types.h"
 #include "tent/runtime/topology.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 inline uint64_t steadyNowNs() {
@@ -46,7 +48,7 @@ inline uint64_t steadyNowNs() {
 // generation is part of the identity so a completion from a retired endpoint
 // cannot be mistaken for work posted on its replacement.
 struct UbPostPath {
-    Topology::NicID local_topology_id{-1};
+    NicId local_topology_id{-1};
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
     int remote_device_id{-1};
     uint64_t endpoint_generation{0};

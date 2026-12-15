@@ -19,6 +19,8 @@
 #include "ub_reliability/target_registry.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 class UbSendJettyPool;
@@ -34,7 +36,7 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
         kClosed,
     };
 
-    UbContext(Topology::NicID topology_id, DeviceInfo device,
+    UbContext(NicId topology_id, DeviceInfo device,
               std::shared_ptr<UrmaAdapter> adapter);
     ~UbContext();
 
@@ -65,7 +67,7 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     [[nodiscard]] bool recordPollSuccess(size_t jfc_index,
                                          uint64_t cooldown_ns) noexcept;
 
-    [[nodiscard]] Topology::NicID topologyId() const noexcept {
+    [[nodiscard]] NicId topologyId() const noexcept {
         return topology_id_;
     }
     // Process-unique identity for bootstrap v2 context_incarnation. It is
@@ -178,7 +180,7 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     Status shutdownLocked();
     static uint64_t allocateIncarnation() noexcept;
 
-    const Topology::NicID topology_id_;
+    const NicId topology_id_;
     const DeviceInfo device_;
     std::shared_ptr<UrmaAdapter> adapter_;
     const uint64_t incarnation_;

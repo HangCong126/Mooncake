@@ -110,7 +110,15 @@ be compiled directly with a C++20 compiler and the module's `include` path
 `ub_reliability_pool` depends only on `ub_reliability_portable`, the URMA
 provider headers/library and generic logging/diagnostics libraries. Its
 headers were checked to compile without any `tent/include` path, and the pool
-sources can be partially linked without unresolved TENT symbols. The TENT
+sources can be partially linked without unresolved TENT symbols. The probe
+topology layer (`probe_types.h`, `probe_peer_registry.h`, `probe_topology.h`)
+likewise includes no TENT header: `types.h` defines the module-owned `NicId`,
+`SegmentID` and host-neutral `UbTopologyView` / `UbSegmentView` interfaces.
+TENT supplies zero-copy adapters in
+`tent/include/tent/transport/ub/ub_probe_views.h` for its existing `Topology`
+and `SegmentDesc`; YLT and SPDK can implement the same views over their own
+metadata. Bonding/BONDP code is deliberately untouched and remains a parallel
+path; the reliability module neither modifies nor relies on it. The TENT
 pooled submit/poll path routes through this interface and the TENT
 integration tests cover its behavior. Remaining migration work is moving the
 TENT host pieces (`Device`, `UbWorkers`, config/bootstrap RPC) behind

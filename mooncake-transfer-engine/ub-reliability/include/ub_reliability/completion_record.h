@@ -43,6 +43,8 @@
 #include <cstdint>
 #include <string>
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 // ---------------------------------------------------------------------------
@@ -180,7 +182,7 @@ enum class OwnerDisposition : uint8_t {
 [[nodiscard]] const char* recordDropReasonName(RecordDropReason reason);
 
 // Path identity in the shape both sides share (design §5.4). The fields mirror
-// Topology::NicID/SegmentID but stay plain scalars: the kernel knows scalars
+// NicId/SegmentID but stay plain scalars: the kernel knows scalars
 // only, and each owner keeps its own conversion function.
 struct RecordPath {
     int local_nic{-1};

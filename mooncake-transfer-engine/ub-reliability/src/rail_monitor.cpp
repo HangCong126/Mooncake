@@ -18,6 +18,8 @@
 #include <limits>
 #include <unordered_map>
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 namespace {
@@ -192,7 +194,7 @@ double RailMonitor::aggregateBandwidth(uint64_t now_ns) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     bool has_sample = false;
-    std::unordered_map<Topology::NicID, double> best_per_device;
+    std::unordered_map<NicId, double> best_per_device;
     for (auto& [key, state] : rails_) {
         const uint64_t observed_ns = observeTimeLocked(state, now_ns);
         refreshCooldownLocked(state, observed_ns);

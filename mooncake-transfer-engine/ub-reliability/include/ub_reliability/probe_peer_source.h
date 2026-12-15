@@ -18,6 +18,7 @@
 #include <optional>
 #include <vector>
 
+#include "tent/runtime/segment.h"
 #include "ub_reliability/control_executor.h"
 #include "ub_reliability/probe_bootstrap.h"
 #include "ub_reliability/probe_peer_handshake.h"

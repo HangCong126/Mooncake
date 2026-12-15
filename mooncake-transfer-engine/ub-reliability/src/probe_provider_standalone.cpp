@@ -27,6 +27,8 @@
 
 #include "ub_reliability/device_selection.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -156,7 +158,7 @@ Status StandaloneProbeResourceProvider::bindPorts(
         return Status::InvalidArgument("no declared probe port was supplied");
     }
     std::unordered_set<std::string> port_ids;
-    std::unordered_set<Topology::NicID> local_nics;
+    std::unordered_set<NicId> local_nics;
     for (const auto& spec : specs) {
         if (spec.port_id.empty()) {
             return Status::InvalidArgument("declared probe port has no id");
@@ -413,7 +415,7 @@ Status StandaloneProbeResourceProvider::discoverLocked() {
         // Production resolves the business Topology NIC id so business
         // evidence (UbPostPath.local_topology_id) and probe paths share the
         // same key. Selftest/unit tests fall back to the discovery order.
-        port.config.local_nic = static_cast<Topology::NicID>(index);
+        port.config.local_nic = static_cast<NicId>(index);
         if (topology_resolver_) {
             const auto resolved =
                 topology_resolver_(physical[index].topology_name);
@@ -474,10 +476,10 @@ Status StandaloneProbeResourceProvider::discoverLocked() {
     return Status::OK();
 }
 
-std::map<Topology::NicID, ContextPtr>
+std::map<NicId, ContextPtr>
 StandaloneProbeResourceProvider::contexts() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::map<Topology::NicID, ContextPtr> result;
+    std::map<NicId, ContextPtr> result;
     for (const auto& port : ports_) {
         if (port.lifecycle != PortLifecycle::kActive || !port.config.context)
             continue;
@@ -810,7 +812,7 @@ void StandaloneProbeResourceProvider::rollbackPortsLocked() {
 }
 
 bool StandaloneProbeResourceProvider::portDestroyedLocked(
-    Topology::NicID local_nic) const {
+    NicId local_nic) const {
     for (const auto& port : ports_) {
         if (port.config.local_nic != local_nic) continue;
         return port.lifecycle == PortLifecycle::kDestroyed;
@@ -870,8 +872,8 @@ Status StandaloneProbeResourceProvider::buildGraphLocked(ProbeGraph& graph) {
     if (!status.ok()) return status;
 
     std::set<PathVersion> versions;
-    std::set<Topology::NicID> available_ports;
-    std::set<Topology::NicID> known_ports;
+    std::set<NicId> available_ports;
+    std::set<NicId> known_ports;
     for (const auto& port : ports_) {
         known_ports.insert(port.config.local_nic);
         if (port.lifecycle == PortLifecycle::kActive)
@@ -966,7 +968,7 @@ Status StandaloneProbeResourceProvider::createLocalResourcesLocked() {
                   << " recovered from orphaned state on resource creation";
     }
 
-    std::set<Topology::NicID> local_nics;
+    std::set<NicId> local_nics;
     size_t available = 0;
     for (const auto& port : ports_) {
         if (port.lifecycle != PortLifecycle::kActive) continue;
@@ -1090,7 +1092,7 @@ void StandaloneProbeResourceProvider::requestAreaReimport(
 }
 
 void StandaloneProbeResourceProvider::requestIncarnationRefresh(
-    Topology::NicID local_nic) {
+    NicId local_nic) {
     if (local_nic < 0) return;
     {
         std::lock_guard<std::mutex> lock(reimport_mutex_);
@@ -1153,7 +1155,7 @@ void StandaloneProbeResourceProvider::requestIncarnationRefresh(
 }
 
 void StandaloneProbeResourceProvider::processAreaReregistrations(
-    const std::vector<Topology::NicID>& nics) {
+    const std::vector<NicId>& nics) {
     for (const auto local_nic : nics) {
         uint64_t publication_epoch = 0;
         std::function<void(uint64_t)> publication_changed;
@@ -1527,7 +1529,7 @@ void StandaloneProbeResourceProvider::maintenanceLoop() {
     for (;;) {
         RetireRequest request;
         std::vector<PathVersion> reimports;
-        std::vector<Topology::NicID> area_reregistrations;
+        std::vector<NicId> area_reregistrations;
         {
             std::unique_lock<std::mutex> lock(rebuild_mutex_);
             const bool ready = rebuild_cv_.wait_for(

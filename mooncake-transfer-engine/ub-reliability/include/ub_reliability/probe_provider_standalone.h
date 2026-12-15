@@ -48,6 +48,8 @@
 #include "ub_reliability/probe_resources.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -56,7 +58,7 @@ namespace ub {
 // channel generation (non-zero); `shared_jfc` is required in shared mode and
 // ignored in dedicated mode.
 struct ProbeLocalPortConfig {
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     ContextPtr context;
     JfcPtr shared_jfc;
     uint64_t generation{1};
@@ -67,7 +69,7 @@ struct ProbeLocalPortConfig {
 // the context is the business context (never closed by the provider).
 struct ProbePortSpec {
     std::string port_id;
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     // Probe-owned context target. The provider opens (and owns) its own
     // Context for a declared port; business contexts are a different type and
     // must not be shared with the probe JFC/Jetty.
@@ -105,7 +107,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // Maps a probe device's topology_name to the business Topology NIC id.
     // Without a resolver (selftest/unit tests) the discovery index is used.
     using TopologyIdResolver =
-        std::function<Topology::NicID(const std::string& topology_name)>;
+        std::function<NicId(const std::string& topology_name)>;
     // Self-owned mode (v1.7): discovers non-bonding physical devices, opens
     // probe-only Contexts and creates JFC/Jetty/pages. The remote directory is
     // attached with setRemoteDirectory() after discover().
@@ -171,7 +173,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
 
     // Probe-local Contexts keyed by the stable local port index; used to build
     // the remote directory.
-    [[nodiscard]] std::map<Topology::NicID, ContextPtr> contexts() const;
+    [[nodiscard]] std::map<NicId, ContextPtr> contexts() const;
 
     // Attaches the remote descriptor source before snapshot().
     void setRemoteDirectory(ProbePeerDirectory* directory);
@@ -205,7 +207,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // through its old import, so replaced area registrations and their pages
     // stay alive until the port is proven destroyed. Runs on the maintenance
     // thread; the caller (an RPC thread) never touches native resources.
-    void requestIncarnationRefresh(Topology::NicID local_nic);
+    void requestIncarnationRefresh(NicId local_nic);
 
     // Unresolved responsibility handoff. References stay quarantined until
     // shutdown; retired pages are unregistered only after both the quarantine
@@ -226,7 +228,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     void setCompletionSink(ProbeCompletionSink sink) override;
 
     struct PortView {
-        Topology::NicID local_nic{-1};
+        NicId local_nic{-1};
         uint64_t generation{0};
         uint32_t native_jetty_id{0};
         uint64_t source_address{0};
@@ -243,7 +245,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // It is registered with remote-write permission and published to peers by
     // the handshake layer; the PLM never needs it.
     struct LocalAreaView {
-        Topology::NicID local_nic{-1};
+        NicId local_nic{-1};
         uint64_t generation{0};
         uint64_t address{0};
         uint64_t length{0};
@@ -353,7 +355,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         void* memory{nullptr};
         size_t size{0};
         uint64_t generation{0};
-        Topology::NicID local_nic{-1};
+        NicId local_nic{-1};
         std::shared_ptr<RetirementProof> proof;
     };
 
@@ -365,7 +367,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         void* memory{nullptr};
         size_t size{0};
         uint64_t area_epoch{0};
-        Topology::NicID local_nic{-1};
+        NicId local_nic{-1};
     };
 
     struct SnapshotUpdate {
@@ -383,7 +385,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     void processReimports(const std::vector<PathVersion>& paths);
     // Re-registers the queued local probe area pages. Runs on the maintenance
     // thread.
-    void processAreaReregistrations(const std::vector<Topology::NicID>& nics);
+    void processAreaReregistrations(const std::vector<NicId>& nics);
     // Allocates and registers a replacement local area page for `port` and
     // bumps its area_epoch. The previous registration is retained.
     Status reregisterAreaLocked(PortState& port);
@@ -412,7 +414,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // can still reach the memory they keep registered.
     void releaseProvenQuarantineLocked();
     void releaseProvenRetiredPagesLocked();
-    bool portDestroyedLocked(Topology::NicID local_nic) const;
+    bool portDestroyedLocked(NicId local_nic) const;
     Status buildGraphLocked(ProbeGraph& graph);
     ProbePortSupply makePortSupplyLocked(const PortState& port) const;
     Status rebuildPortLocked(PortState& port, uint64_t error_epoch,
@@ -429,7 +431,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     std::deque<RetireRequest> rebuild_queue_;
     std::mutex reimport_mutex_;
     std::vector<PathVersion> pending_reimports_;
-    std::vector<Topology::NicID> pending_area_reregistrations_;
+    std::vector<NicId> pending_area_reregistrations_;
     bool rebuild_stopping_{false};
     bool rebuild_active_{false};
     const std::shared_ptr<UrmaAdapter> adapter_;

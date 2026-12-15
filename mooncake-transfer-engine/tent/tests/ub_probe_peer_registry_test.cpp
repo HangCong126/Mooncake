@@ -16,6 +16,7 @@
 #include "ub_reliability/probe_peer_source.h"
 #include "ub_reliability/probe_topology.h"
 #include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/ub_probe_views.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -270,7 +271,7 @@ ProbeTopology makeTopology(Topology& local, DeviceInfo& device) {
     addUbNic(local, device);
     ProbeTopology topology;
     EXPECT_TRUE(
-        ProbeTopology::resolve(params.probe, {device}, local, topology).ok());
+        ProbeTopology::resolve(params.probe, {device}, TentTopologyView(local), topology).ok());
     return topology;
 }
 
@@ -321,14 +322,14 @@ TEST(UbProbePeerRegistryTest, AdjacencyViewTracksPublicationAndGates) {
     const auto segment = makePeerSegment({peer0, peer1});
 
     // Before the first publication every declared edge stays usable.
-    auto view = topology.viewFor("node-b", segment);
+    auto view = topology.viewFor("node-b", TentSegmentView(segment));
     EXPECT_FALSE(view.publication_seen);
     EXPECT_EQ(view.check(0, 0), AdjacencyDecision::kAllowed);
     EXPECT_EQ(view.check(0, 1), AdjacencyDecision::kAllowed);
 
     // Published with a closed gate: business is blocked, not silently healed.
     ASSERT_TRUE(registry.apply(makePublication(11, 1, true, false), 100).ok());
-    view = topology.viewFor("node-b", segment);
+    view = topology.viewFor("node-b", TentSegmentView(segment));
     EXPECT_TRUE(view.publication_seen);
     EXPECT_EQ(view.check(0, 0), AdjacencyDecision::kPeerGateBlocked);
 
@@ -339,7 +340,7 @@ TEST(UbProbePeerRegistryTest, AdjacencyViewTracksPublicationAndGates) {
             registry.apply(makePublication(11, 3 + round, false), 300 + round)
                 .ok());
     }
-    view = topology.viewFor("node-b", segment);
+    view = topology.viewFor("node-b", TentSegmentView(segment));
     EXPECT_EQ(view.check(0, 0), AdjacencyDecision::kAllowed);
     EXPECT_EQ(view.check(0, 1), AdjacencyDecision::kPortMissing);
 }
@@ -355,7 +356,7 @@ TEST(UbProbePeerRegistryTest, AdjacencyViewFailsClosedForFileSegments) {
     file_segment.name = "node-b";
     file_segment.type = SegmentType::File;
 
-    const auto view = topology.viewFor("node-b", file_segment);
+    const auto view = topology.viewFor("node-b", TentSegmentView(file_segment));
     EXPECT_TRUE(view.enforced);
     EXPECT_TRUE(view.peer_eid_unmatched);
     EXPECT_EQ(view.check(0, 0), AdjacencyDecision::kPeerEidUnmatched);

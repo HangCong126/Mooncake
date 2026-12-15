@@ -14,6 +14,7 @@
 #include "ub_reliability/params.h"
 #include "ub_reliability/probe_topology.h"
 #include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/ub_probe_views.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -114,7 +115,7 @@ TEST(UbProbeTopologyTest, ResolvesBindingsAndBuildsAdjacencyView) {
     ASSERT_TRUE(parsed.ok()) << parsed.ToString();
 
     ProbeTopology topology;
-    ASSERT_TRUE(ProbeTopology::resolve(params, {d0, d1}, local, topology).ok());
+    ASSERT_TRUE(ProbeTopology::resolve(params, {d0, d1}, TentTopologyView(local), topology).ok());
     ASSERT_TRUE(topology.declared());
     ASSERT_TRUE(topology.enforces());
     ASSERT_EQ(topology.ports().size(), 2u);
@@ -128,7 +129,7 @@ TEST(UbProbeTopologyTest, ResolvesBindingsAndBuildsAdjacencyView) {
     const auto peer2 = makeDevice("udma2", kPeerEid2, 0);
     const auto segment = makePeerSegment({peer0, peer1, peer2});
 
-    const AdjacencyView view = topology.viewFor("node-b", segment);
+    const AdjacencyView view = topology.viewFor("node-b", TentSegmentView(segment));
     EXPECT_TRUE(view.enforced);
     EXPECT_TRUE(view.peer_declared);
     EXPECT_FALSE(view.peer_eid_unmatched);
@@ -149,7 +150,7 @@ TEST(UbProbeTopologyTest, ResolvesBindingsAndBuildsAdjacencyView) {
     EXPECT_FALSE(local_declared);
 
     // A peer with no adjacency entry is rejected as a whole.
-    EXPECT_EQ(topology.viewFor("node-z", segment).check(nic0, 0),
+    EXPECT_EQ(topology.viewFor("node-z", TentSegmentView(segment)).check(nic0, 0),
               AdjacencyDecision::kUndeclaredPeer);
 }
 
@@ -165,11 +166,11 @@ TEST(UbProbeTopologyTest, PeerEidMissingFromMetadataFailsClosed) {
                     params)
                     .ok());
     ProbeTopology topology;
-    ASSERT_TRUE(ProbeTopology::resolve(params, {d0}, local, topology).ok());
+    ASSERT_TRUE(ProbeTopology::resolve(params, {d0}, TentTopologyView(local), topology).ok());
 
     // The peer only publishes R0; R1 is declared but unknown.
     const auto segment = makePeerSegment({makeDevice("udma0", kPeerEid0, 0)});
-    const AdjacencyView view = topology.viewFor("node-b", segment);
+    const AdjacencyView view = topology.viewFor("node-b", TentSegmentView(segment));
     EXPECT_TRUE(view.enforced);
     EXPECT_TRUE(view.peer_eid_unmatched);
     // Every candidate for this peer fails closed, including R0.
@@ -200,9 +201,9 @@ TEST(UbProbeTopologyTest, EidsAreMatchedCaseInsensitively) {
     })";
     ASSERT_TRUE(parseProbeParams(config, params).ok());
     ProbeTopology topology;
-    ASSERT_TRUE(ProbeTopology::resolve(params, {d0}, local, topology).ok());
+    ASSERT_TRUE(ProbeTopology::resolve(params, {d0}, TentTopologyView(local), topology).ok());
     const auto segment = makePeerSegment({makeDevice("udma0", kPeerEid0, 0)});
-    EXPECT_EQ(topology.viewFor("node-b", segment).check(0, 0),
+    EXPECT_EQ(topology.viewFor("node-b", TentSegmentView(segment)).check(0, 0),
               AdjacencyDecision::kAllowed);
 }
 
@@ -337,30 +338,30 @@ TEST(UbProbeTopologyTest, CrossScopeEdgeFailsInstallUnlessDisabled) {
     load(true, "0000:0000:013f:0201:0010:0000:df04:c500", same_scope);
     ProbeTopology topology;
     EXPECT_TRUE(
-        ProbeTopology::resolve(same_scope, {device}, local, topology).ok());
+        ProbeTopology::resolve(same_scope, {device}, TentTopologyView(local), topology).ok());
 
     ProbeParams strict;
     load(true, "0000:0000:007f:0201:0010:0000:df04:c500", strict);
-    auto status = ProbeTopology::resolve(strict, {device}, local, topology);
+    auto status = ProbeTopology::resolve(strict, {device}, TentTopologyView(local), topology);
     EXPECT_TRUE(status.IsInvalidArgument());
     EXPECT_NE(status.ToString().find("crosses EID scope"), std::string::npos);
 
     ProbeParams relaxed;
     load(false, "0000:0000:007f:0201:0010:0000:df04:c500", relaxed);
     EXPECT_TRUE(
-        ProbeTopology::resolve(relaxed, {device}, local, topology).ok());
+        ProbeTopology::resolve(relaxed, {device}, TentTopologyView(local), topology).ok());
 }
 
 TEST(UbProbeTopologyTest, EmptyDeclarationDoesNotEnforce) {
     Topology local;
     ProbeParams params;  // probe off, no declaration
     ProbeTopology topology;
-    ASSERT_TRUE(ProbeTopology::resolve(params, {}, local, topology).ok());
+    ASSERT_TRUE(ProbeTopology::resolve(params, {}, TentTopologyView(local), topology).ok());
     EXPECT_FALSE(topology.declared());
     EXPECT_FALSE(topology.enforces());
 
     SegmentDesc segment = makePeerSegment({});
-    const AdjacencyView view = topology.viewFor("node-b", segment);
+    const AdjacencyView view = topology.viewFor("node-b", TentSegmentView(segment));
     EXPECT_FALSE(view.enforced);
     EXPECT_EQ(view.check(0, 0), AdjacencyDecision::kAllowed);
 }
@@ -380,7 +381,7 @@ TEST(UbProbeTopologyTest, ResolveRejectsAmbiguousOrMismatchedBindings) {
                          params)
             .ok());
     ProbeTopology topology;
-    EXPECT_TRUE(ProbeTopology::resolve(params, {d0, d1}, local, topology)
+    EXPECT_TRUE(ProbeTopology::resolve(params, {d0, d1}, TentTopologyView(local), topology)
                     .IsInvalidArgument());
 
     // No match at all.
@@ -389,7 +390,7 @@ TEST(UbProbeTopologyTest, ResolveRejectsAmbiguousOrMismatchedBindings) {
                                       R"({"node-b": {"P0": ["R0"]}})"),
                          params)
             .ok());
-    EXPECT_TRUE(ProbeTopology::resolve(params, {d0, d1}, local, topology)
+    EXPECT_TRUE(ProbeTopology::resolve(params, {d0, d1}, TentTopologyView(local), topology)
                     .IsInvalidArgument());
 
     // EID assertion disagrees with the device selected by bind.
@@ -401,7 +402,7 @@ TEST(UbProbeTopologyTest, ResolveRejectsAmbiguousOrMismatchedBindings) {
                          R"({"node-b": {"P0": ["R0"]}})"),
             bad_eid)
             .ok());
-    EXPECT_TRUE(ProbeTopology::resolve(bad_eid, {d0, d1}, local, topology)
+    EXPECT_TRUE(ProbeTopology::resolve(bad_eid, {d0, d1}, TentTopologyView(local), topology)
                     .IsInvalidArgument());
 }
 

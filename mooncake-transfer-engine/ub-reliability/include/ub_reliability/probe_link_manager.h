@@ -57,6 +57,8 @@
 #include "ub_reliability/slice.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -125,7 +127,7 @@ struct ProbeRecord {
 struct ProbeAction {
     PathVersion version;
     ProbePeerKey peer;
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     uint64_t jetty_generation{0};
     uint64_t area_epoch{0};
     uint64_t due_ns{0};
@@ -264,13 +266,13 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
                              uint64_t now_ns = 0);
     // A local context/JFC failed: every path on that port becomes DISABLED and
     // is not recovered by probing (design §6.2).
-    void onContextUnavailable(Topology::NicID local_nic, uint64_t now_ns = 0);
+    void onContextUnavailable(NicId local_nic, uint64_t now_ns = 0);
 
     // F7: the dual of onContextUnavailable(). Called when the business context
     // is observed healthy again. It only revives paths that the context
     // failure disabled (never graph/port-revoked ones) and moves them to
     // kRecovering: HEALTHY is only ever published by a successful probe.
-    Status onContextAvailable(Topology::NicID local_nic, uint64_t now_ns = 0);
+    Status onContextAvailable(NicId local_nic, uint64_t now_ns = 0);
 
     // ---- W3 business-routing gate (design §7.1 / D-10) --------------------
     // Read-only queries used by path selection; they never mutate health and
@@ -423,14 +425,14 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
         kResource,
     };
 
-    using PortMap = std::map<Topology::NicID, PortRuntime>;
+    using PortMap = std::map<NicId, PortRuntime>;
     using PathMap = std::map<PathVersion, PathRuntime>;
     using EdgeMap = std::map<PathVersion, ProbeEdgeSupply>;
     using CampaignMap = std::map<ProbePeerKey, Campaign>;
     using RecordMap = std::map<uint64_t, std::shared_ptr<ProbeRecord>>;
 
     uint64_t normalizedNow(uint64_t now_ns) const;
-    PortRuntime* findPortLocked(Topology::NicID local_nic);
+    PortRuntime* findPortLocked(NicId local_nic);
     PathRuntime* findPathLocked(const PathVersion& version);
     ProbeEdgeSupply* findEdgeLocked(const PathVersion& version);
 

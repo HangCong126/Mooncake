@@ -25,13 +25,15 @@
 
 #include "ub_reliability/slice.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 // Health and learned bandwidth belong to a physical rail, rather than to one
 // endpoint incarnation. Endpoint generation is therefore reported in the
 // statistics but intentionally excluded from this key.
 struct UbRailKey {
-    Topology::NicID local_topology_id{-1};
+    NicId local_topology_id{-1};
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
     int remote_device_id{-1};
 

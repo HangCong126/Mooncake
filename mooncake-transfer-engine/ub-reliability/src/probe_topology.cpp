@@ -13,6 +13,8 @@
 #include "ub_reliability/probe_peer_registry.h"
 #include "ub_reliability/topology_attrs.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -46,22 +48,22 @@ bool supportsRm(const DeviceInfo& device) {
 // Resolves one configured peer EID against the peer segment metadata. The EID
 // is published by the peer in the NIC's opaque device attributes; a missing or
 // duplicate match is fail-closed.
-std::optional<Topology::NicID> remoteNicForEid(const Topology& topology,
-                                               const std::string& eid) {
+std::optional<NicId> remoteNicForEid(const UbTopologyView& topology,
+                                     const std::string& eid) {
     const std::string wanted = lowerAscii(eid);
-    std::optional<Topology::NicID> resolved;
-    for (size_t id = 0; id < topology.getNicCount(); ++id) {
-        const auto* nic =
-            topology.getNicEntry(static_cast<Topology::NicID>(id));
-        if (nic == nullptr || nic->type != Topology::NIC_UB) continue;
-        auto found = nic->device_attrs.find(std::string(kTopologyEidAttr));
-        if (found == nic->device_attrs.end()) continue;
-        if (lowerAscii(found->second) != wanted) continue;
+    std::optional<NicId> resolved;
+    for (size_t index = 0; index < topology.nicCount(); ++index) {
+        const auto id = static_cast<NicId>(index);
+        const auto nic = topology.nic(id);
+        if (!nic.has_value() || !nic->is_ub) continue;
+        const auto found = nic->attr(kTopologyEidAttr);
+        if (!found.has_value()) continue;
+        if (lowerAscii(*found) != wanted) continue;
         if (resolved.has_value()) {
             // Duplicate EIDs cannot be resolved deterministically.
             return std::nullopt;
         }
-        resolved = static_cast<Topology::NicID>(id);
+        resolved = id;
     }
     return resolved;
 }
@@ -155,8 +157,8 @@ ProbeTopologyStats ProbeTopology::stats() const {
     return result;
 }
 
-AdjacencyDecision AdjacencyView::check(Topology::NicID local_nic,
-                                       Topology::NicID remote_nic,
+AdjacencyDecision AdjacencyView::check(NicId local_nic,
+                                       NicId remote_nic,
                                        bool* local_declared) const {
     if (local_declared != nullptr) *local_declared = false;
     if (!enforced) return AdjacencyDecision::kAllowed;
@@ -195,7 +197,8 @@ AdjacencyDecision AdjacencyView::check(Topology::NicID local_nic,
 
 Status ProbeTopology::resolve(const ProbeParams& params,
                               const std::vector<DeviceInfo>& devices,
-                              const Topology& topology, ProbeTopology& output,
+                              const UbTopologyView& topology,
+                              ProbeTopology& output,
                               uint32_t topology_dump_limit) {
     ProbeTopology resolved;
     resolved.peers_ = params.peers;
@@ -215,7 +218,7 @@ Status ProbeTopology::resolve(const ProbeParams& params,
     resolved.enforces_ = params.enforcesAdjacency();
 
     std::unordered_set<std::string> port_ids;
-    std::unordered_set<Topology::NicID> local_nics;
+    std::unordered_set<NicId> local_nics;
     for (const auto& declaration : params.local_ports) {
         if (!port_ids.insert(declaration.id).second) {
             return Status::InvalidArgument(
@@ -257,14 +260,14 @@ Status ProbeTopology::resolve(const ProbeParams& params,
                 declaration.eid + "' but bind '" + declaration.bind +
                 "' resolved to '" + device.eid + "'");
         }
-        const Topology::NicID local_nic =
-            topology.getNicId(device.topology_name);
-        if (local_nic < 0) {
+        const auto resolved_nic = topology.nicId(device.topology_name);
+        if (!resolved_nic.has_value()) {
             return Status::InvalidArgument(
                 "probe/local_ports '" + declaration.id + "' resolved device '" +
                 device.topology_name +
                 "' is not present in the business topology");
         }
+        const NicId local_nic = *resolved_nic;
         if (!local_nics.insert(local_nic).second) {
             return Status::InvalidArgument(
                 "probe/local_ports binds two ids to the same business NIC " +
@@ -434,7 +437,7 @@ uint64_t ProbeTopology::publicationRevision() const noexcept {
 }
 
 AdjacencyView ProbeTopology::viewFor(const std::string& peer,
-                                     const SegmentDesc& remote) const {
+                                     const UbSegmentView& remote) const {
     AdjacencyView view;
     if (!enforces_) return view;
     view.enforced = true;
@@ -450,12 +453,12 @@ AdjacencyView ProbeTopology::viewFor(const std::string& peer,
         return view;
     }
 
-    if (remote.type != SegmentType::Memory) {
+    if (!remote.memoryBacked()) {
         view.peer_eid_unmatched = true;
         return view;
     }
-    const auto& remote_topology = remote.getMemory().topology;
-    std::unordered_map<std::string, Topology::NicID> remote_by_id;
+    const auto& remote_topology = remote.topology();
+    std::unordered_map<std::string, NicId> remote_by_id;
     for (const auto& port : peer_decl->second.ports) {
         auto nic = remoteNicForEid(remote_topology, port.eid);
         if (!nic.has_value()) {
@@ -466,7 +469,7 @@ AdjacencyView ProbeTopology::viewFor(const std::string& peer,
     }
 
     struct LocalSlot {
-        Topology::NicID nic;
+        NicId nic;
         std::vector<bool> remotes;
     };
     std::vector<LocalSlot> locals;

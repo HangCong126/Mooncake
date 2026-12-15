@@ -10,6 +10,8 @@
 #include "tent/common/types.h"
 #include "tent/common/utils/string_builder.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 namespace {
 
@@ -79,7 +81,7 @@ Status decodeCapabilities(const nlohmann::json& json,
 
 }  // namespace
 
-std::string encodeDeviceMetadata(Topology::NicID topology_id,
+std::string encodeDeviceMetadata(NicId topology_id,
                                  const DeviceInfo& device) {
     const auto& caps = device.capabilities;
     return nlohmann::json{
@@ -262,7 +264,7 @@ nlohmann::json deviceIdentitiesToJson(
 }
 
 Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
-                                     Topology::NicID remote_topology_id,
+                                     NicId remote_topology_id,
                                      UbExpectedPeerIdentity& out,
                                      bool require_physical) {
     const auto& memory = segment.getMemory();

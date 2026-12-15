@@ -20,6 +20,8 @@
 #include "ub_reliability/completion_record.h"
 #include "ub_reliability/workers.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 struct UbWorkers::ReadyPath {
@@ -44,8 +46,8 @@ struct UbWorkers::RouteMetadata {
     UbBufferMetadata buffer;
     mutable std::atomic<std::shared_ptr<const AdjacencySnapshot>> adjacency;
     uint64_t probe_peer_id{LOCAL_SEGMENT_ID};
-    std::unordered_map<Topology::NicID, std::string> remote_eids;
-    std::vector<Topology::NicID> remote_devices;
+    std::unordered_map<NicId, std::string> remote_eids;
+    std::vector<NicId> remote_devices;
     std::unique_ptr<ub_reliability::ReadyPaths<ReadyPath>> ready_paths;
     // All buffer and locality graphs for one peer share its endpoint epoch.
     std::shared_ptr<const std::atomic<uint64_t>> peer_ready_epoch;

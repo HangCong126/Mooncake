@@ -27,6 +27,8 @@
 #include "ub_reliability/device_selection.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -34,7 +36,7 @@ namespace ub {
 // Encodes one discovered UB device into the JSON string published in the
 // local segment metadata (DeviceDesc::transport_attrs[TransportType::UB]).
 // The schema is versioned by "schema_version".
-std::string encodeDeviceMetadata(Topology::NicID topology_id,
+std::string encodeDeviceMetadata(NicId topology_id,
                                  const DeviceInfo& device);
 
 // Decodes a metadata string produced by encodeDeviceMetadata() back into a
@@ -78,7 +80,7 @@ nlohmann::json deviceIdentitiesToJson(
 // peer's local NIC ID). require_physical=true is the pooled RM contract; the
 // unpooled RM runtime passes false and also accepts a BONDING peer device.
 Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
-                                     Topology::NicID remote_topology_id,
+                                     NicId remote_topology_id,
                                      UbExpectedPeerIdentity& out,
                                      bool require_physical = true);
 

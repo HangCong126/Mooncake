@@ -18,6 +18,8 @@
 #include "ub_reliability/endpoint.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 // Generation-aware endpoint cache. Failed and retired incarnations are
@@ -48,7 +50,7 @@ class EndpointStore final {
     bool retire(const std::shared_ptr<UbEndpoint>& endpoint);
     // Atomically unpublishes every endpoint backed by a failed local device.
     // Cleanup errors are quarantined for clear()/shutdown retry.
-    Status retireLocalDevice(Topology::NicID local_topology_id);
+    Status retireLocalDevice(NicId local_topology_id);
     Status clear();
     [[nodiscard]] size_t size() const;
 

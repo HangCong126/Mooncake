@@ -20,10 +20,12 @@
 #include "ub_reliability/chip_affinity.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 struct UbBufferSegmentMetadata {
-    Topology::NicID topology_id{-1};
+    NicId topology_id{-1};
     std::string device_name;
     std::string eid;
     int eid_index{-1};
@@ -64,7 +66,7 @@ struct ImportedSegmentRef {
     uint64_t generation{0};
     uint64_t buffer_base{0};
     uint64_t buffer_length{0};
-    Topology::NicID remote_topology_id{-1};
+    NicId remote_topology_id{-1};
 };
 
 // Owns registrations and imports independently from Classic TE.  Every
@@ -87,7 +89,7 @@ class UbBufferManager final {
     Status clear();
 
     Status findLocal(uint64_t address, size_t length,
-                     Topology::NicID local_topology_id,
+                     NicId local_topology_id,
                      LocalSegmentRef& result) const;
 
     // Location ("cpu:N", ...) recorded when the registered buffer containing
@@ -97,16 +99,16 @@ class UbBufferManager final {
     [[nodiscard]] std::string localLocation(uint64_t address) const;
 
     Status importRemote(SegmentID remote_segment_id,
-                        Topology::NicID local_topology_id,
-                        Topology::NicID remote_topology_id,
+                        NicId local_topology_id,
+                        NicId remote_topology_id,
                         const BufferDesc& remote_buffer, Request::OpCode opcode,
                         uint64_t address, size_t length,
                         ImportedSegmentRef& result);
     // Same as above for a caller that already decoded `remote_buffer`'s UB
     // metadata, so the hot path parses it once per slice instead of twice.
     Status importRemote(SegmentID remote_segment_id,
-                        Topology::NicID local_topology_id,
-                        Topology::NicID remote_topology_id,
+                        NicId local_topology_id,
+                        NicId remote_topology_id,
                         const BufferDesc& remote_buffer,
                         const UbBufferMetadata& metadata,
                         Request::OpCode opcode, uint64_t address, size_t length,
@@ -132,13 +134,13 @@ class UbBufferManager final {
         // Empty unless the whole buffer resolved to one concrete location.
         std::string location;
         std::vector<ChipRegion> chip_regions;
-        std::unordered_map<Topology::NicID, LocalSegmentPtr> segments;
+        std::unordered_map<NicId, LocalSegmentPtr> segments;
     };
 
     struct ImportKey {
-        Topology::NicID local_topology_id{-1};
+        NicId local_topology_id{-1};
         SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
-        Topology::NicID remote_topology_id{-1};
+        NicId remote_topology_id{-1};
         uint64_t buffer_base{0};
         uint64_t generation{0};
 
@@ -154,11 +156,11 @@ class UbBufferManager final {
     void retainPendingRecord(LocalRecord& record);
     static uint32_t segmentAccess(Permission permission);
     static bool permissionAllows(Permission permission, Request::OpCode opcode);
-    UbContextPtr findContext(Topology::NicID topology_id) const;
+    UbContextPtr findContext(NicId topology_id) const;
 
     std::shared_ptr<UrmaAdapter> adapter_;
     std::vector<UbContextPtr> contexts_;
-    std::unordered_map<Topology::NicID, UbContextPtr> context_by_topology_id_;
+    std::unordered_map<NicId, UbContextPtr> context_by_topology_id_;
 
     mutable std::shared_mutex local_mutex_;
     std::map<AddressRange, LocalRecord> local_buffers_;

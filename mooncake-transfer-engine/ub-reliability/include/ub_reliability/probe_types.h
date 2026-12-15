@@ -28,8 +28,7 @@
 #include <tuple>
 #include <vector>
 
-#include "tent/common/types.h"
-#include "tent/runtime/topology.h"
+#include "ub_reliability/types.h"
 
 namespace mooncake {
 namespace tent {
@@ -66,9 +65,9 @@ inline constexpr uint64_t kProbePeerIdBase = 1ULL << 63;
 // One probe link is one legal adjacency edge: (local port, peer segment,
 // remote port). It is deliberately NOT the cartesian product of the ports.
 struct ProbePathKey {
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     SegmentID segment_id{LOCAL_SEGMENT_ID};
-    Topology::NicID remote_nic{-1};
+    NicId remote_nic{-1};
 
     bool operator==(const ProbePathKey&) const = default;
 

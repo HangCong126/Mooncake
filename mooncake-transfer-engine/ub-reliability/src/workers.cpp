@@ -4,6 +4,7 @@
 
 #include "ub_reliability/workers.h"
 #include "ub_reliability/workers_internal.h"
+#include "tent/transport/ub/ub_probe_views.h"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,8 @@
 #include "ub_reliability/task_trace.h"
 #include "ub_reliability/jetty_lane_service.h"
 #include "tent_pooled_plane.h"
+
+#include "ub_reliability/types.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -1710,7 +1713,9 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                     adjacency = std::make_shared<RouteMetadata::AdjacencySnapshot>(
                         RouteMetadata::AdjacencySnapshot{
                             revision,
-                            probe_topology_->viewFor(segment->name, *segment)});
+                            probe_topology_->viewFor(
+                            segment->name,
+                            ub::TentSegmentView(*segment))});
                     route.metadata->adjacency.store(adjacency,
                                                     std::memory_order_release);
                 }
@@ -1800,10 +1805,10 @@ std::string UbWorkers::localLocationOf(const PendingSlice& pending) const {
 std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
     const PendingSlice& pending, const std::string& location) const {
     std::vector<LocalDeviceCandidate> ordered;
-    std::unordered_set<Topology::NicID> seen;
-    std::unordered_map<Topology::NicID, size_t> device_rank;
+    std::unordered_set<NicId> seen;
+    std::unordered_map<NicId, size_t> device_rank;
 
-    auto append = [&](Topology::NicID id) {
+    auto append = [&](NicId id) {
         auto found = context_by_topology_id_.find(id);
         if (found == context_by_topology_id_.end() || !found->second ||
             !found->second->active()) {
@@ -1842,7 +1847,7 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
     // other posting/polling threads; reading them inside the comparator makes
     // the sorting non-deterministic, which violates the strict weak ordering
     // requirements of std::stable_sort and can drive it out of bounds.
-    std::unordered_map<Topology::NicID, uint64_t> inflight_snapshot;
+    std::unordered_map<NicId, uint64_t> inflight_snapshot;
     for (const auto& candidate : ordered) {
         auto found = context_by_topology_id_.find(candidate.id);
         if (found != context_by_topology_id_.end() && found->second) {
@@ -1866,17 +1871,17 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
     return ordered;
 }
 
-std::vector<Topology::NicID> UbWorkers::orderedRemoteDevices(
+std::vector<NicId> UbWorkers::orderedRemoteDevices(
     const SegmentDesc& segment, const BufferDesc& buffer,
     const UbBufferMetadata& metadata) {
-    std::vector<Topology::NicID> ordered;
-    std::unordered_set<Topology::NicID> advertised;
+    std::vector<NicId> ordered;
+    std::unordered_set<NicId> advertised;
     for (const auto& item : metadata.segments) {
         advertised.insert(item.topology_id);
     }
-    std::unordered_set<Topology::NicID> seen;
+    std::unordered_set<NicId> seen;
     const auto& topology = segment.getMemory().topology;
-    auto append = [&](Topology::NicID id) {
+    auto append = [&](NicId id) {
         const auto* nic = topology.getNicEntry(id);
         if (nic && nic->type == Topology::NIC_UB && advertised.count(id) &&
             seen.insert(id).second) {
@@ -1913,7 +1918,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
     // endpoint is resolved. Endpoint-level load is deliberately absent: it is
     // only available after resolution and is applied to the finalists below.
     struct RailCandidate {
-        Topology::NicID local_id;
+        NicId local_id;
         int remote_id;
         size_t topology_rank;
         size_t retry_order;
@@ -1939,7 +1944,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
             return Status::TooManyRequests(
                 "Declared peer has no reachable probe port yet" LOC_MARK);
         }
-        std::unordered_set<Topology::NicID> declared_locals(
+        std::unordered_set<NicId> declared_locals(
             route.adjacency().local_nics.begin(),
             route.adjacency().local_nics.end());
         local_devices.erase(
@@ -2002,7 +2007,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
     }
     struct DeclaredPair {
         LocalDeviceCandidate local;
-        Topology::NicID remote_id;
+        NicId remote_id;
     };
     std::vector<DeclaredPair> declared_pairs;
     if (route.adjacency().enforced) {
@@ -2074,15 +2079,15 @@ Status UbWorkers::chooseAndResolveEndpoint(
     // policy through adjacency_policy.require_same_eid_scope.
     size_t scope_denied = 0;
     AdjacencyDecision first_adjacency_denial = AdjacencyDecision::kAllowed;
-    Topology::NicID first_denied_local = -1;
-    Topology::NicID first_denied_remote = -1;
+    NicId first_denied_local = -1;
+    NicId first_denied_remote = -1;
     if (route.adjacency().enforced) {
         declared_candidates_total_.fetch_add(combinations,
                                              std::memory_order_relaxed);
     }
     for (size_t flat = 0; flat < combinations; ++flat) {
         LocalDeviceCandidate local;
-        Topology::NicID remote_id = -1;
+        NicId remote_id = -1;
         if (route.adjacency().enforced) {
             local = declared_pairs[flat].local;
             remote_id = declared_pairs[flat].remote_id;
@@ -2276,7 +2281,7 @@ Status UbWorkers::chooseAndResolveEndpoint(
     // remote combination count.
     const size_t resolve_limit =
         std::max(kMinResolvedCandidates, local_devices.size());
-    std::vector<Topology::NicID> rail_local_ids;
+    std::vector<NicId> rail_local_ids;
     rail_local_ids.reserve(rails.size());
     for (const auto& rail : rails) rail_local_ids.push_back(rail.local_id);
     std::vector<Candidate> candidates;
@@ -3489,7 +3494,7 @@ void UbWorkers::enqueueDeviceRetire(const UbContextPtr& context) {
         context->failureCleanupComplete()) {
         return;
     }
-    const Topology::NicID local_nic = context->topologyId();
+    const NicId local_nic = context->topologyId();
     {
         std::lock_guard<std::mutex> lock(device_retire_mutex_);
         // The poller observes a failed context on every poll; queueing one job

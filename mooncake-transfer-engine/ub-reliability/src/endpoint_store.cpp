@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 namespace {
 
@@ -168,7 +170,7 @@ bool EndpointStore::retire(const std::shared_ptr<UbEndpoint>& endpoint) {
     return endpoint && retire(endpoint->key(), endpoint->generation());
 }
 
-Status EndpointStore::retireLocalDevice(Topology::NicID local_topology_id) {
+Status EndpointStore::retireLocalDevice(NicId local_topology_id) {
     std::vector<std::shared_ptr<UbEndpoint>> endpoints;
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = endpoints_.begin(); it != endpoints_.end();) {

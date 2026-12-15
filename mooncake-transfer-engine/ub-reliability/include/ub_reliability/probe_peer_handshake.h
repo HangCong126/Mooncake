@@ -37,6 +37,8 @@
 #include "ub_reliability/probe_resources.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -48,9 +50,9 @@ inline constexpr uint32_t kProbePeerDescriptorSchemaVersion = 1;
 // (or missing) schema version and is skipped with a counter.
 struct ProbePeerDescriptor {
     uint32_t schema_version{kProbePeerDescriptorSchemaVersion};
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     SegmentID peer_segment_id{LOCAL_SEGMENT_ID};
-    Topology::NicID remote_nic{-1};
+    NicId remote_nic{-1};
     std::string peer_nic_path;
     uint64_t topology_epoch{1};
     uint64_t target_epoch{1};
@@ -79,7 +81,7 @@ class ProbePeerDescriptorSource {
 class HandshakeProbePeerDirectory final : public ProbePeerDirectory {
    public:
     HandshakeProbePeerDirectory(std::shared_ptr<UrmaAdapter> adapter,
-                                std::map<Topology::NicID, ContextPtr> contexts,
+                                std::map<NicId, ContextPtr> contexts,
                                 ProbePeerDescriptorSource* source);
     ~HandshakeProbePeerDirectory() override;
 
@@ -109,9 +111,9 @@ class HandshakeProbePeerDirectory final : public ProbePeerDirectory {
 
    private:
     struct EdgeKey {
-        Topology::NicID local_nic{-1};
+        NicId local_nic{-1};
         SegmentID peer_segment_id{LOCAL_SEGMENT_ID};
-        Topology::NicID remote_nic{-1};
+        NicId remote_nic{-1};
         uint64_t topology_epoch{0};
         uint64_t target_epoch{0};
 
@@ -137,7 +139,7 @@ class HandshakeProbePeerDirectory final : public ProbePeerDirectory {
 
     mutable std::mutex mutex_;
     const std::shared_ptr<UrmaAdapter> adapter_;
-    const std::map<Topology::NicID, ContextPtr> contexts_;
+    const std::map<NicId, ContextPtr> contexts_;
     ProbePeerDescriptorSource* const source_;
     std::map<EdgeKey, CachedEdge> cache_;
     size_t unsupported_peer_count_{0};

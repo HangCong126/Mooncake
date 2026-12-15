@@ -16,6 +16,8 @@
 
 #include <algorithm>
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 QuotaManager::QuotaManager(QuotaLimits default_device_limits,
@@ -43,7 +45,7 @@ QuotaLimits QuotaManager::defaultPathLimits() const {
     return default_path_limits_;
 }
 
-bool QuotaManager::setDeviceLimits(Topology::NicID local_topology_id,
+bool QuotaManager::setDeviceLimits(NicId local_topology_id,
                                    const QuotaLimits& limits) {
     if (local_topology_id < 0) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -51,7 +53,7 @@ bool QuotaManager::setDeviceLimits(Topology::NicID local_topology_id,
     return true;
 }
 
-bool QuotaManager::clearDeviceLimits(Topology::NicID local_topology_id) {
+bool QuotaManager::clearDeviceLimits(NicId local_topology_id) {
     if (local_topology_id < 0) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = devices_.find(local_topology_id);
@@ -245,7 +247,7 @@ bool QuotaManager::release(const QuotaReservation& reservation) {
 }
 
 DeviceQuotaStats QuotaManager::deviceStats(
-    Topology::NicID local_topology_id) const {
+    NicId local_topology_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     DeviceQuotaStats result;
     result.local_topology_id = local_topology_id;

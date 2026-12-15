@@ -11,6 +11,7 @@
 #include "ub_reliability/probe_poster_urma.h"
 #include "ub_reliability/probe_provider_standalone.h"
 #include "ub_reliability/probe_topology.h"
+#include "tent/transport/ub/ub_probe_views.h"
 #include "ub_reliability/probe_scheduler.h"
 #include "ub_reliability/device.h"
 
@@ -63,6 +64,8 @@
 #include "ub_reliability/slice.h"
 #include "ub_reliability/urma_adapter.h"
 #include "ub_reliability/workers.h"
+
+#include "ub_reliability/types.h"
 
 namespace mooncake::ub_reliability {
 
@@ -374,8 +377,8 @@ struct Device::Impl {
     }
 
     Status createBusinessContext(
-        Topology::NicID local_nic, const ub::DeviceInfo& device,
-        std::unordered_map<Topology::NicID, uint32_t>& jfc_depth_by_device,
+        ub::NicId local_nic, const ub::DeviceInfo& device,
+        std::unordered_map<ub::NicId, uint32_t>& jfc_depth_by_device,
         ub::UbContextPtr& created) {
         ub::JfcOptions jfc_options;
         const bool rm_runtime = runtime_mode != ub::UbRuntimeMode::kRcLegacy;
@@ -537,7 +540,7 @@ struct Device::Impl {
                 nic.type = Topology::NIC_UB;
                 nic.name = device.topology_name;
                 ub::encodeTopologyDeviceAttributes(
-                    device, static_cast<Topology::NicID>(nics.size()),
+                    device, static_cast<ub::NicId>(nics.size()),
                     nic.device_attrs);
                 nics.push_back(std::move(nic));
             }
@@ -562,7 +565,8 @@ struct Device::Impl {
         // §4.3 rule 9); it is never skipped or guessed.
         probe_topology = std::make_shared<ub::ProbeTopology>();
         status = ub::ProbeTopology::resolve(
-            params.probe, discovered, *local_topology, *probe_topology,
+            params.probe, discovered, ub::TentTopologyView(*local_topology),
+            *probe_topology,
             params.observability.topology_dump_limit);
         if (!status.ok()) return failInstall(status);
 
@@ -585,7 +589,7 @@ struct Device::Impl {
         }
 
         std::unordered_map<std::string, ub::DeviceInfo> by_topology_name;
-        std::unordered_map<Topology::NicID, uint32_t> jfc_depth_by_device;
+        std::unordered_map<ub::NicId, uint32_t> jfc_depth_by_device;
         for (auto& device : discovered) {
             by_topology_name.emplace(device.topology_name, std::move(device));
         }
@@ -743,7 +747,7 @@ struct Device::Impl {
                     continue;
                 }
                 ub::UbContextPtr context;
-                status = createBusinessContext(static_cast<Topology::NicID>(id),
+                status = createBusinessContext(static_cast<ub::NicId>(id),
                                                found->second,
                                                jfc_depth_by_device, context);
                 if (!status.ok()) {
@@ -1498,7 +1502,7 @@ struct Device::Impl {
             [this](const std::shared_ptr<ub::UbEndpoint>& endpoint) {
                 if (endpoints) (void)endpoints->retire(endpoint);
             },
-            [this](Topology::NicID local_topology_id) {
+            [this](ub::NicId local_topology_id) {
                 if (!endpoints) {
                     return Status::InternalError(
                         "UB endpoint store is unavailable during device "
@@ -2158,7 +2162,7 @@ struct Device::Impl {
             bool physical = true;
             for (size_t id = 0; id < topology.getNicCount(); ++id) {
                 const auto* nic =
-                    topology.getNicEntry(static_cast<Topology::NicID>(id));
+                    topology.getNicEntry(static_cast<ub::NicId>(id));
                 if (!nic || nic->type != Topology::NIC_UB) continue;
                 auto eid =
                     nic->device_attrs.find(std::string(ub::kTopologyEidAttr));
@@ -2451,7 +2455,7 @@ struct Device::Impl {
     std::shared_ptr<Topology> local_topology;
     std::shared_ptr<Config> conf;
     std::vector<ub::UbContextPtr> contexts;
-    std::unordered_map<Topology::NicID, ub::UbContextPtr>
+    std::unordered_map<ub::NicId, ub::UbContextPtr>
         context_by_topology_id;
     std::unordered_map<std::string, ub::UbContextPtr> context_by_topology_name;
     std::unique_ptr<ub::UbBufferManager> buffers;
@@ -2893,7 +2897,7 @@ Status Device::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
         return Status::OK();
     }
 
-    std::unordered_map<Topology::NicID, double> bandwidth_by_device;
+    std::unordered_map<ub::NicId, double> bandwidth_by_device;
     for (const auto& rail : impl_->rails->allStats()) {
         if (rail.paused || rail.ewma_bandwidth_bytes_per_second < 0.0) {
             continue;

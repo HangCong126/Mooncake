@@ -22,6 +22,8 @@
 
 #include <glog/logging.h>
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -231,7 +233,7 @@ Status ProbeLinkManager::initialize(const ProbeGraph& graph) {
 }
 
 ProbeLinkManager::PortRuntime* ProbeLinkManager::findPortLocked(
-    Topology::NicID local_nic) {
+    NicId local_nic) {
     auto it = ports_.find(local_nic);
     return it == ports_.end() ? nullptr : &it->second;
 }
@@ -1842,7 +1844,7 @@ uint64_t ProbeLinkManager::businessFaultEpoch(const ProbePathKey& key) {
     return runtime == nullptr ? 0 : runtime->fault_epoch;
 }
 
-void ProbeLinkManager::onContextUnavailable(Topology::NicID local_nic,
+void ProbeLinkManager::onContextUnavailable(NicId local_nic,
                                             uint64_t now_ns) {
     const uint64_t now = normalizedNow(now_ns);
     Effects effects;
@@ -1869,7 +1871,7 @@ void ProbeLinkManager::onContextUnavailable(Topology::NicID local_nic,
     emitEffects(effects);
 }
 
-Status ProbeLinkManager::onContextAvailable(Topology::NicID local_nic,
+Status ProbeLinkManager::onContextAvailable(NicId local_nic,
                                             uint64_t now_ns) {
     const uint64_t now = normalizedNow(now_ns);
     Effects effects;

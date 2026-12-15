@@ -6,7 +6,7 @@
 // The configuration declares local ports (id -> physical EID binding), peer
 // ports (id -> real EID) and the legal edges between them. This header turns
 // that declaration into:
-//   * one resolved local binding per declared port (id -> Topology::NicID),
+//   * one resolved local binding per declared port (id -> NicId),
 //   * one read-only adjacency view per (peer, slice) that answers the business
 //     routing gate without any string lookup on the hot path.
 //
@@ -29,9 +29,8 @@
 
 #include "ub_reliability/status.h"
 #include "ub_reliability/probe_stats.h"
-#include "tent/runtime/segment.h"
-#include "tent/runtime/topology.h"
 #include "ub_reliability/probe_types.h"
+#include "ub_reliability/types.h"
 #include "ub_reliability/urma_adapter.h"
 
 namespace mooncake {
@@ -65,7 +64,7 @@ struct ProbeLocalPortBinding {
     std::string eid;
     std::string topology_name;
     std::string native_device_name;
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
 };
 
 enum class AdjacencyDecision : uint8_t {
@@ -111,8 +110,8 @@ struct AdjacencyView {
     // True once the peer has successfully published at least one snapshot.
     // Until then the declared edges are allowed as ELIGIBLE_UNVERIFIED.
     bool publication_seen{false};
-    std::vector<Topology::NicID> local_nics;
-    std::vector<Topology::NicID> remote_nics;
+    std::vector<NicId> local_nics;
+    std::vector<NicId> remote_nics;
     std::vector<uint8_t> allowed;
     // Per remote slot: 0 = published and gated, 1 = port missing/withdrawn,
     // 2 = published but a node/port/profile gate is closed. Ignored while
@@ -126,8 +125,8 @@ struct AdjacencyView {
     // `local_declared` is set when the local NIC is declared for this peer at
     // all, so the caller can distinguish "this port may not talk to that port"
     // from "this port is not part of the declared topology".
-    [[nodiscard]] AdjacencyDecision check(Topology::NicID local_nic,
-                                          Topology::NicID remote_nic,
+    [[nodiscard]] AdjacencyDecision check(NicId local_nic,
+                                          NicId remote_nic,
                                           bool* local_declared = nullptr) const;
 };
 
@@ -142,7 +141,7 @@ class ProbeTopology {
     // non-enforcing topology.
     static Status resolve(const ProbeParams& params,
                           const std::vector<DeviceInfo>& devices,
-                          const Topology& topology, ProbeTopology& output,
+                          const UbTopologyView& topology, ProbeTopology& output,
                           uint32_t topology_dump_limit = 0);
 
     [[nodiscard]] bool declared() const { return declared_; }
@@ -197,14 +196,14 @@ class ProbeTopology {
     // relaxed atomic increment per candidate decision.
     void recordAdjacency(AdjacencyDecision decision, bool unverified) const;
     [[nodiscard]] ProbeTopologyStats stats() const;
-    [[nodiscard]] std::optional<Topology::NicID> localNic(
+    [[nodiscard]] std::optional<NicId> localNic(
         const std::string& local_id) const {
         auto found = bindings_.find(local_id);
         if (found == bindings_.end()) return std::nullopt;
         return found->second;
     }
     [[nodiscard]] std::optional<std::string> localIdForNic(
-        Topology::NicID local_nic) const {
+        NicId local_nic) const {
         auto found = local_by_nic_.find(local_nic);
         if (found == local_by_nic_.end()) return std::nullopt;
         return found->second;
@@ -216,15 +215,15 @@ class ProbeTopology {
     // reported through AdjacencyView::peer_eid_unmatched so the routing gate
     // can fail closed with a specific reason.
     [[nodiscard]] AdjacencyView viewFor(const std::string& peer,
-                                        const SegmentDesc& remote) const;
+                                        const UbSegmentView& remote) const;
 
    private:
     bool declared_{false};
     bool enforces_{false};
     std::vector<ProbeLocalPortBinding> ports_;
-    std::unordered_map<std::string, Topology::NicID> bindings_;
+    std::unordered_map<std::string, NicId> bindings_;
     // local NicID -> declared local id (for diagnostics).
-    std::unordered_map<Topology::NicID, std::string> local_by_nic_;
+    std::unordered_map<NicId, std::string> local_by_nic_;
     std::map<std::string, ProbePeerDecl> peers_;
     std::map<std::string, std::map<std::string, std::vector<std::string>>>
         adjacency_;

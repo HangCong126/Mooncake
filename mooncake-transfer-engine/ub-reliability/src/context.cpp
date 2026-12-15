@@ -14,6 +14,8 @@
 #include "ub_reliability/jetty_pool.h"
 #include "ub_reliability/send_jetty_pool.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 namespace {
 
@@ -54,7 +56,7 @@ uint64_t UbContext::allocateIncarnation() noexcept {
     return incarnation;
 }
 
-UbContext::UbContext(Topology::NicID topology_id, DeviceInfo device,
+UbContext::UbContext(NicId topology_id, DeviceInfo device,
                      std::shared_ptr<UrmaAdapter> adapter)
     : topology_id_(topology_id),
       device_(std::move(device)),

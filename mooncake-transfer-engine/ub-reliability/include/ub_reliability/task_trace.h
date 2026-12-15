@@ -27,6 +27,8 @@
 #include "tent/runtime/topology.h"
 #include "ub_reliability/slice.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 // Per-task UB tracing is off unless MC_TRANSFER_TRACE_MIN_BYTES is a positive
@@ -189,7 +191,7 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
 // Retried slices report their final attempt.
 inline std::string formatUbTaskTrace(
     const UbTask& task, BatchID batch_id,
-    const std::function<std::string(Topology::NicID)>& nic_name) {
+    const std::function<std::string(NicId)>& nic_name) {
     const auto delta = [](uint64_t from, uint64_t to) {
         return to > from ? to - from : uint64_t{0};
     };
@@ -412,7 +414,7 @@ class UbTaskTraceReporter final {
     static constexpr size_t kMaxPending = 4096;
 
     void run() {
-        const auto nic_name = [this](Topology::NicID id) {
+        const auto nic_name = [this](NicId id) {
             return topology_ ? topology_->getNicName(id) : std::to_string(id);
         };
         std::unique_lock<std::mutex> lock(mutex_);

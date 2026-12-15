@@ -39,6 +39,8 @@
 #include "ub_reliability/probe_types.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -51,7 +53,7 @@ using RemoteJettyRef = RemoteJettyInfo;
 // probe Jetty per local port; the source page is registered page-aligned and
 // its content never changes.
 struct ProbePortSupply {
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     ContextPtr context;
     JettyPtr probe_jetty;
     uint64_t jetty_generation{0};
@@ -136,7 +138,7 @@ struct ProbeGraph {
 // Terminology matches the total design's glossary: local context identity,
 // native Jetty ID, and the probe channel generation.
 struct LaneKey {
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     uint32_t native_jetty_id{0};
     uint64_t jetty_generation{0};
 
@@ -203,7 +205,7 @@ struct GateBits {
 // strictly increasing.
 struct ProbeEvent {
     ProbeEventKind kind{ProbeEventKind::kGateChanged};
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     uint64_t graph_epoch{0};
     uint64_t event_seq{0};
     std::optional<ProbePortSupply> port;

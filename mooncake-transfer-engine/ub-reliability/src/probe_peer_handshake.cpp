@@ -19,6 +19,8 @@
 
 #include <glog/logging.h>
 
+#include "ub_reliability/types.h"
+
 namespace mooncake {
 namespace tent {
 namespace ub {
@@ -32,7 +34,7 @@ constexpr uint32_t kDefaultProbeAreaToken = 0xACFE;
 
 HandshakeProbePeerDirectory::HandshakeProbePeerDirectory(
     std::shared_ptr<UrmaAdapter> adapter,
-    std::map<Topology::NicID, ContextPtr> contexts,
+    std::map<NicId, ContextPtr> contexts,
     ProbePeerDescriptorSource* source)
     : adapter_(std::move(adapter)),
       contexts_(std::move(contexts)),

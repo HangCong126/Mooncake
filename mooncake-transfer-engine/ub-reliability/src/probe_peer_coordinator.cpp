@@ -12,6 +12,9 @@
 
 #include "tent/common/utils/string_builder.h"
 #include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/ub_probe_views.h"
+
+#include "ub_reliability/types.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -37,22 +40,19 @@ bool sameEid(const std::string& lhs, const std::string& rhs) {
 // Resolves one published port against the peer's registered segment metadata.
 // A missing or duplicate (name, EID) pair is rejected: the responder cannot
 // invent a port (design §7.3 rule 6).
-std::optional<Topology::NicID> resolveRemoteNic(
-    const SegmentDesc& segment, const std::string& topology_name,
-    const std::string& eid) {
-    const auto& topology = segment.getMemory().topology;
-    std::optional<Topology::NicID> resolved;
-    for (size_t id = 0; id < topology.getNicCount(); ++id) {
-        const auto* nic =
-            topology.getNicEntry(static_cast<Topology::NicID>(id));
-        if (nic == nullptr || nic->type != Topology::NIC_UB) continue;
+std::optional<NicId> resolveRemoteNic(const UbTopologyView& topology,
+                                      const std::string& topology_name,
+                                      const std::string& eid) {
+    std::optional<NicId> resolved;
+    for (size_t index = 0; index < topology.nicCount(); ++index) {
+        const auto id = static_cast<NicId>(index);
+        const auto nic = topology.nic(id);
+        if (!nic.has_value() || !nic->is_ub) continue;
         if (nic->name != topology_name) continue;
-        auto attr = nic->device_attrs.find(std::string(kTopologyEidAttr));
-        if (attr == nic->device_attrs.end() || !sameEid(attr->second, eid)) {
-            continue;
-        }
+        const auto attr = nic->attr(kTopologyEidAttr);
+        if (!attr.has_value() || !sameEid(std::string(*attr), eid)) continue;
         if (resolved.has_value()) return std::nullopt;
-        resolved = static_cast<Topology::NicID>(id);
+        resolved = id;
     }
     return resolved;
 }
@@ -477,8 +477,9 @@ Status ProbePeerCoordinator::startAsyncAttempt(const std::string& peer,
                 }
                 bool success = false;
                 if (rpc_status.ok()) {
-                    auto applied = applyResponse(attempt->peer, *segment,
-                                                 response, nowNs());
+                    auto applied = applyResponse(
+                        attempt->peer, TentSegmentView(*segment), response,
+                        nowNs());
                     success = applied.ok();
                     if (!success) {
                         deps_.registry->markStale(attempt->peer, nowNs());
@@ -598,7 +599,7 @@ Status ProbePeerCoordinator::runAttempt(const std::string& peer,
                                   << " status=" << status.ToString();
         return status;
     }
-    status = applyResponse(peer, *segment, response, now_ns);
+    status = applyResponse(peer, TentSegmentView(*segment), response, now_ns);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (status.ok()) {
@@ -617,7 +618,7 @@ Status ProbePeerCoordinator::runAttempt(const std::string& peer,
 }
 
 Status ProbePeerCoordinator::applyResponse(
-    const std::string& peer, const SegmentDesc& segment,
+    const std::string& peer, const UbSegmentView& segment,
     const ProbeBootstrapResponse& response, uint64_t now_ns) {
     if (response.schema_version != kProbeBootstrapSchemaVersion) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -630,7 +631,7 @@ Status ProbePeerCoordinator::applyResponse(
         return Status::InvalidArgument(
             "probe responder segment does not match the configured peer");
     }
-    if (segment.type != SegmentType::Memory) {
+    if (!segment.memoryBacked()) {
         return Status::InvalidArgument(
             "probe peer segment is not memory-backed");
     }
@@ -662,7 +663,7 @@ Status ProbePeerCoordinator::applyResponse(
         }
         if (hits.empty()) continue;
         const auto remote_nic = resolveRemoteNic(
-            segment, hits.front()->topology_name, hits.front()->eid);
+            segment.topology(), hits.front()->topology_name, hits.front()->eid);
         if (!remote_nic.has_value()) {
             std::lock_guard<std::mutex> lock(mutex_);
             ++stats_.publication_identity_mismatch;
@@ -674,7 +675,7 @@ Status ProbePeerCoordinator::applyResponse(
         port.eid = declared.eid;
         port.remote_nic = *remote_nic;
         port.topology_name = hits.front()->topology_name;
-        port.peer_nic_path = MakeNicPath(segment.nicPathServerName(),
+        port.peer_nic_path = MakeNicPath(std::string(segment.nicPathServerName()),
                                          hits.front()->topology_name);
         port.target_epoch = hits.front()->target_epoch;
         port.jetty = hits.front()->jetty;
@@ -808,7 +809,8 @@ Status ProbePeerCoordinator::ingestPeerPublication(
     submitControlTask([this, peer = std::string(peer), segment,
                        publication = std::move(publication)]() mutable {
         if (stopping_.load(std::memory_order_acquire)) return;
-        (void)applyResponse(peer, *segment, publication, nowNs());
+        (void)applyResponse(peer, TentSegmentView(*segment), publication,
+                            nowNs());
     });
     return Status::OK();
 }

@@ -43,6 +43,8 @@
 #include "ub_reliability/tombstone.h"
 #include "ub_reliability/urma_adapter.h"
 
+#include "ub_reliability/types.h"
+
 namespace mooncake::tent::ub {
 
 class UbEndpoint;
@@ -54,7 +56,7 @@ struct EndpointResolveRequest {
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
     // A queued bootstrap can outlive the route and its cache entry.
     std::shared_ptr<const SegmentDesc> remote_segment;
-    Topology::NicID remote_topology_id{-1};
+    NicId remote_topology_id{-1};
     uint64_t segment_generation{0};
 };
 
@@ -62,7 +64,7 @@ using EndpointResolver = std::function<Status(const EndpointResolveRequest&,
                                               std::shared_ptr<UbEndpoint>&)>;
 using EndpointRetirer = std::function<void(const std::shared_ptr<UbEndpoint>&)>;
 using LocalDeviceFailureHandler =
-    std::function<Status(Topology::NicID local_topology_id)>;
+    std::function<Status(NicId local_topology_id)>;
 
 using UbPathSelectionScore = ub_reliability::PathScore;
 inline constexpr auto betterUbPathScore = ub_reliability::betterPathScore;
@@ -77,7 +79,7 @@ inline constexpr auto betterUbPathScore = ub_reliability::betterPathScore;
 // caller that still needs candidates - a single-device topology, or a rail that
 // failed to resolve - can fill its floor without attempting a rail twice.
 [[nodiscard]] inline std::vector<size_t> ubResolutionAttemptOrder(
-    const std::vector<Topology::NicID>& local_topology_ids) {
+    const std::vector<NicId>& local_topology_ids) {
     const size_t count = local_topology_ids.size();
     std::vector<bool> taken(count, false);
     std::vector<size_t> order;
@@ -167,7 +169,7 @@ struct UbBusinessStatsSnapshot {
 // One dedicated probe completion queue handed over by the pooling side. The
 // handle stays owned by the provider; workers only polls it (design §11.1).
 struct ProbeJfcSlot {
-    Topology::NicID local_nic{-1};
+    NicId local_nic{-1};
     JfcPtr jfc;
 };
 
@@ -342,7 +344,7 @@ class UbWorkers final : public gate::Sink {
         uint64_t expire_ns{0};
     };
     struct LocalDeviceCandidate {
-        Topology::NicID id{-1};
+        NicId id{-1};
         size_t topology_rank{Topology::DevicePriorityRanks};
     };
 
@@ -572,13 +574,13 @@ class UbWorkers final : public gate::Sink {
     std::vector<LocalDeviceCandidate> orderedLocalDevices(
         const PendingSlice& pending, const std::string& location) const;
     std::string localLocationOf(const PendingSlice& pending) const;
-    static std::vector<Topology::NicID> orderedRemoteDevices(
+    static std::vector<NicId> orderedRemoteDevices(
         const SegmentDesc& segment, const BufferDesc& buffer,
         const UbBufferMetadata& metadata);
 
     std::shared_ptr<UrmaAdapter> adapter_;
     std::vector<UbContextPtr> contexts_;
-    std::unordered_map<Topology::NicID, UbContextPtr> context_by_topology_id_;
+    std::unordered_map<NicId, UbContextPtr> context_by_topology_id_;
     std::shared_ptr<Topology> local_topology_;
     SegmentLookup* segment_manager_;
     std::function<std::string(void*)> locate_memory_;
@@ -644,7 +646,7 @@ class UbWorkers final : public gate::Sink {
     // Deduplicates device-retirement jobs per local NIC: the poller sees the
     // failed context repeatedly and must not queue one job per poll.
     std::mutex device_retire_mutex_;
-    std::unordered_set<Topology::NicID> device_retire_queued_;
+    std::unordered_set<NicId> device_retire_queued_;
 
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
