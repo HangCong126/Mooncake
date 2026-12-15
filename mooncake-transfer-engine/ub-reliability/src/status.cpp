@@ -18,8 +18,9 @@
 
 #include "ub_reliability/status.h"
 
-#include <cstdio>
 #include <cstring>
+
+#include "glog/logging.h"
 
 namespace mooncake {
 namespace ub_reliability {
@@ -85,10 +86,7 @@ std::string_view Status::CodeToString(Status::Code code) {
         case Code::kNotImplemented:
             return "NotImplemented";
         default:
-            // Keep the module free of glog so ub_reliability_portable can be
-            // linked standalone by non-TENT hosts.
-            std::fprintf(stderr, "Unknown status code: %u\n",
-                         static_cast<unsigned>(static_cast<uint16_t>(code)));
+            LOG(ERROR) << "Unknown code: " << static_cast<uint16_t>(code);
             return "UnknownCode";
     }
 }

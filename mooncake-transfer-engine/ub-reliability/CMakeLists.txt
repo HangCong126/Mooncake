@@ -12,7 +12,8 @@ target_compile_features(ub_reliability_headers INTERFACE cxx_std_20)
 add_library(ub_reliability_portable STATIC
   src/pooled_host_api.cpp
   src/status.cpp)
-target_link_libraries(ub_reliability_portable PUBLIC ub_reliability_headers)
+target_link_libraries(ub_reliability_portable PUBLIC ub_reliability_headers
+                                                      glog::glog)
 set_target_properties(ub_reliability_portable
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

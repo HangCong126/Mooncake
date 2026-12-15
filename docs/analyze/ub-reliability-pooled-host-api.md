@@ -70,7 +70,7 @@ add_subdirectory(mooncake-transfer-engine/ub-reliability) # 或既有上层工�
 target_link_libraries(your_host_adapter PRIVATE ub_reliability_portable)
 ```
 
-- `ub_reliability_portable` 是 `STATIC`、`POSITION_INDEPENDENT_CODE ON`，编译 `src/pooled_host_api.cpp` 与模块自有的 `src/status.cpp`；公开依赖只有 `ub_reliability_headers`（传递 include 目录 `${ub-reliability}/include`），不依赖 glog、URMA 或 TENT。
+- `ub_reliability_portable` 是 `STATIC`、`POSITION_INDEPENDENT_CODE ON`，编译 `src/pooled_host_api.cpp` 与模块自有的 `src/status.cpp`；依赖只有 `ub_reliability_headers`（传递 include 目录 `${ub-reliability}/include`）与 `glog::glog`（与其他 YLT/SPDK/bonding 路径共用的基础日志库），不依赖 URMA 或 TENT。
 - `ub_reliability_pool` 是池化发送 lane 的复用目标：`src/jetty_lane_service.cpp`、`send_jetty_pool.cpp`、`jfc.cpp`、`jetty_drain_controller.cpp`、`control_executor.cpp`、`tombstone.cpp`、`native_budget.cpp`、`jetty_refill_coordinator.cpp`、`jetty_retire_worker.cpp`、`urma_adapter.cpp`。它 `PUBLIC` 链接 `ub_reliability_portable`、`Urma::urma`、`glog::glog`（以及可选 `SpDiag::spdiag_lib`），**不链接 `tent_common`**，公开头也不包含 TENT runtime / RPC / JSON / BONDP 私有头。YLT / SPDK 在自己的 `PooledHost` 适配层里直接链接它即可复用 `JettyLaneService` 与 URMA provider adapter。
 - `Status` 由模块提供（`include/ub_reliability/status.h` + `src/status.cpp`，`mooncake::ub_reliability::Status`）；`mooncake::tent::Status` 是兼容别名，`tent/include/tent/common/status.h` 仅转发并保留 CUDA/HIP/Ascend 检查宏，`tent_common` `PUBLIC` 链接 `ub_reliability_portable` 获取其实现，不再编译 `tent/src/common/status.cpp`。
 - `ub_reliability`（完整 TENT 目标）`PUBLIC` 链接 `ub_reliability_portable`、`ub_reliability_pool` 与 `tent_common`；TENT 迁移时不会重复实现核心。
