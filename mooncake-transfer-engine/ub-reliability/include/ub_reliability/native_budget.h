@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 
 namespace mooncake::tent::ub {
 

@@ -16,14 +16,13 @@
 // modifications.
 // https://github.com/facebook/rocksdb/blob/main/util/status.cc
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 
+#include <cstdio>
 #include <cstring>
 
-#include "glog/logging.h"
-
 namespace mooncake {
-namespace tent {
+namespace ub_reliability {
 Status::Status(Status::Code code, std::string_view message) : code_(code) {
     if (code != Code::kOk) {
         // Only store the message when it is not empty.
@@ -86,7 +85,10 @@ std::string_view Status::CodeToString(Status::Code code) {
         case Code::kNotImplemented:
             return "NotImplemented";
         default:
-            LOG(ERROR) << "Unknown code: " << static_cast<uint16_t>(code);
+            // Keep the module free of glog so ub_reliability_portable can be
+            // linked standalone by non-TENT hosts.
+            std::fprintf(stderr, "Unknown status code: %u\n",
+                         static_cast<unsigned>(static_cast<uint16_t>(code)));
             return "UnknownCode";
     }
 }
@@ -121,5 +123,5 @@ std::ostream& operator<<(std::ostream& os, Status::Code code) {
 std::ostream& operator<<(std::ostream& os, const Status& s) {
     return os << s.ToString();
 }
-}  // namespace tent
+}  // namespace ub_reliability
 }  // namespace mooncake

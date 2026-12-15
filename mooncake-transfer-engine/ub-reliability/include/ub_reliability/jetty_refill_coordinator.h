@@ -11,7 +11,7 @@
 #include <mutex>
 #include <thread>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/pool_key.h"
 
 namespace mooncake::tent::ub {

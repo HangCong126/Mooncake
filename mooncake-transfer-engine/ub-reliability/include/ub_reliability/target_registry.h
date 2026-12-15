@@ -29,7 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/bootstrap.h"
 #include "ub_reliability/bootstrap_types.h"
 #include "ub_reliability/device_selection.h"

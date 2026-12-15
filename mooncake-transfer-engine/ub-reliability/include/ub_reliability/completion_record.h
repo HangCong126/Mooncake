@@ -43,9 +43,6 @@
 #include <cstdint>
 #include <string>
 
-#include "tent/common/status.h"
-#include "tent/common/types.h"
-
 namespace mooncake::tent::ub {
 
 // ---------------------------------------------------------------------------
@@ -187,7 +184,9 @@ enum class OwnerDisposition : uint8_t {
 // only, and each owner keeps its own conversion function.
 struct RecordPath {
     int local_nic{-1};
-    SegmentID segment_id{LOCAL_SEGMENT_ID};
+    // Plain uint64_t mirror of TENT's SegmentID (LOCAL_SEGMENT_ID == 0): the
+    // shared completion kernel must not depend on tent_common types.
+    uint64_t segment_id{0};
     int remote_nic{-1};
 
     bool operator==(const RecordPath&) const = default;

@@ -6,10 +6,11 @@
 // Every pooled attempt enters the portable core through PooledReliability::
 // submit(). The core owns path eligibility/ranking, attempt registration,
 // post ordering, completion evidence aggregation, fence decisions and the
-// final lease disposition. This file owns the TENT resources the core talks
-// to: quota/outstanding/K slot/credit/Jetty lease acquisition, the PLM claim,
-// the real URMA post, completion dispatch, the asynchronous jetty drain and
-// applying the returned Settlement to the native pool/slice/rail state.
+// final lease disposition. Module-owned lane capabilities (Jetty pool lease,
+// shared-JFC credit, post-right claim and async drain) live in
+// ub_reliability::JettyLaneService; this file binds each TENT attempt to that
+// service, performs the real URMA post and applies the returned Settlement to
+// the native pool/slice/rail state.
 
 #include "tent_pooled_plane.h"
 
@@ -69,8 +70,6 @@ PostAcceptance fromCoreAcceptance(ub_reliability::PostAcceptance acceptance) {
     }
     return PostAcceptance::kUnknown;
 }
-
-thread_local std::shared_ptr<TentPooledPlane::Attempt> g_submit_attempt;
 
 // Brackets a native post with the core handler reference plus the legacy
 // CompletionRecord handler_refs bit, so a timeout scan defers a record whose
@@ -184,21 +183,115 @@ void TentPooledPlane::submitPooled(
     a.path_version = path_version;
     a.worker_index = worker_index;
     a.length = length;
-    a.pool = pool;
     a.epochs = workers_.readDeferEpochs();
     a.host_attempt_id =
         next_host_attempt_id_.fetch_add(1, std::memory_order_relaxed);
-    a.fault_epoch_snapshot =
-        workers_.probe_manager_ == nullptr
-            ? 0
-            : (a.probe_key.valid()
-                   ? workers_.probe_manager_->businessFaultEpoch(a.probe_key)
-                   : workers_.probe_manager_->businessFaultEpoch(a.path));
-    a.pool_key = path_version.key.pool.valid() ? path_version.key.pool
-                                               : UbWorkers::poolKeyFor(endpoint);
-    a.attempt_key = AttemptKey{
+
+    // Bind the module lane service. Lease, shared-JFC credit, claim gating and
+    // async drain are decided there; the host only supplies its admission
+    // hooks (task K slot), fault-epoch source and diagnostics.
+    JettyLaneState& lane = a.lane;
+    lane.pool = pool;
+    lane.context_incarnation =
+        endpoint && endpoint->context() ? endpoint->context()->incarnation()
+                                        : 0;
+    lane.pool_key = path_version.key.pool.valid() ? path_version.key.pool
+                                                  : UbWorkers::poolKeyFor(endpoint);
+    lane.attempt_key = AttemptKey{
         reinterpret_cast<uint64_t>(pending.task.get()), attempt.slice_id,
         attempt.attempt};
+    lane.owner_pin = context;
+    lane.claim_enabled = workers_.params_.claim.enabled;
+    std::shared_ptr<UbTask> task = pending.task;
+    lane.acquire_permit = [task]() {
+        return !task || task->tryAcquireAttemptSlot();
+    };
+    lane.release_permit = [task]() {
+        if (task) task->releaseAttemptSlot();
+    };
+    lane.current_fault_epoch = [this, path, probe_key]() -> uint64_t {
+        if (workers_.probe_manager_ == nullptr) return 0;
+        return probe_key.valid()
+                   ? workers_.probe_manager_->businessFaultEpoch(probe_key)
+                   : workers_.probe_manager_->businessFaultEpoch(path);
+    };
+    auto lease_point = std::make_shared<SpDiag::PerfPoint>(
+        PerfKey::SD_TENT_POOL_LEASE, SpDiag::PerfLevel::MODULE);
+    lane.on_lease_attempt = [this, lease_point]() {
+        workers_.pool_lease_attempts_.fetch_add(1,
+                                                std::memory_order_relaxed);
+        lease_point->Start();
+    };
+    lane.on_lease_end = [lease_point](const Status& status) {
+        lease_point->End(status.ok() ? 0 : -1);
+    };
+    lane.on_lease_failure = [this](JettyLaneState::Failure failure,
+                                   const Status&, bool) {
+        switch (failure) {
+            case JettyLaneState::Failure::kTaskPermit:
+                workers_.task_K_wait_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case JettyLaneState::Failure::kCapacity:
+                workers_.pool_lease_misses_.fetch_add(1,
+                                                      std::memory_order_relaxed);
+                break;
+            case JettyLaneState::Failure::kPoolStopping:
+                workers_.pool_stop_rejections_.fetch_add(
+                    1, std::memory_order_relaxed);
+                break;
+            case JettyLaneState::Failure::kHardError:
+                workers_.pool_hard_errors_.fetch_add(1,
+                                                     std::memory_order_relaxed);
+                break;
+            case JettyLaneState::Failure::kNone:
+                break;
+        }
+    };
+    lane.on_claim_disabled = [this]() {
+        workers_.claim_disabled_.fetch_add(1, std::memory_order_relaxed);
+    };
+    lane.on_claim_result = [this](ClaimClosed closed, bool epoch_changed) {
+        switch (closed) {
+            case ClaimClosed::kPoolStopping:
+                workers_.claim_rejected_stopping_.fetch_add(
+                    1, std::memory_order_relaxed);
+                break;
+            case ClaimClosed::kMemberRetired:
+                workers_.claim_rejected_member_.fetch_add(
+                    1, std::memory_order_relaxed);
+                break;
+            case ClaimClosed::kGenerationMoved:
+                workers_.claim_rejected_generation_.fetch_add(
+                    1, std::memory_order_relaxed);
+                break;
+            case ClaimClosed::kErrorEpochMoved:
+                workers_.claim_rejected_error_epoch_.fetch_add(
+                    1, std::memory_order_relaxed);
+                break;
+            case ClaimClosed::kNone:
+                break;
+        }
+        if (epoch_changed) {
+            workers_.claim_after_isolation_.fetch_add(
+                1, std::memory_order_relaxed);
+        }
+    };
+    lane.on_unused_return = [this]() {
+        workers_.pooled_return_.fetch_add(1, std::memory_order_relaxed);
+    };
+    lane.on_retire_result = [this](bool ok, const Status& status) {
+        if (ok) {
+            workers_.pooled_async_retire_submitted_.fetch_add(
+                1, std::memory_order_relaxed);
+            return;
+        }
+        workers_.pooled_async_retire_rejected_.fetch_add(
+            1, std::memory_order_relaxed);
+        LOG_EVERY_N(WARNING, 100)
+            << "UB pooled timeout isolated after async retire rejection; "
+               "responsibility retained until completion/shutdown: "
+            << status.ToString();
+    };
 
     // Publish the verified physical path before entering the core so its own
     // eligibility and generation checks see the current endpoint incarnation.
@@ -218,6 +311,7 @@ void TentPooledPlane::submitPooled(
                             ? ub_reliability::Operation::kRead
                             : ub_reliability::Operation::kWrite;
     request.host_cookie = &a;
+    request.lane_context = &lane;
     // TENT's provider contract treats a successful CQE without a byte count
     // as a full-length completion (makeWrFacts only fails a reported
     // contradiction), so the core uses the matching length policy.
@@ -225,10 +319,8 @@ void TentPooledPlane::submitPooled(
         ub_reliability::LengthPolicy::kSuccessImpliesFullLength;
 
     std::array<ub_reliability::Candidate, 1> candidates{candidate};
-    g_submit_attempt = context;
     ub_reliability::SubmitResult result =
         core_.submit(candidates, request, *this);
-    g_submit_attempt.reset();
 
     if (result.code == ub_reliability::SubmitCode::kSubmitted) {
         std::shared_ptr<UbWorkers::BusinessRecord> record;
@@ -243,43 +335,41 @@ void TentPooledPlane::submitPooled(
     }
 
     if (a.rolled_back) {
-        // releaseUnused() already performed the full rollback/defer decision.
+        // releaseUnused()/abandonAttempt() already performed the full
+        // rollback and business defer/cancel decision.
         return;
     }
 
-    // The core did not reach a post for this attempt. Undo the resources
-    // acquired before submit() in reverse order.
-    if (a.k_slot_held) {
-        a.k_slot_held = false;
-        if (a.pending.task) a.pending.task->releaseAttemptSlot();
-    }
+    // The core did not reach a post for this attempt. The lane service has
+    // already released any admission permit and unused lease; undo the
+    // host-side business reservations in reverse order.
     endpoint->releaseOutstanding(length);
     if (a.reservation.valid()) (void)workers_.quota_->release(a.reservation);
 
-    switch (a.lease_failure) {
-        case Attempt::LeaseFailure::kTaskPermit:
+    switch (lane.failure) {
+        case JettyLaneState::Failure::kTaskPermit:
             (void)pending.slice->deferAttempt(attempt);
             workers_.deferPending(pending, DeferReason::kTaskPermit,
                                   a.epochs.task_permit);
             return;
-        case Attempt::LeaseFailure::kCapacity:
+        case JettyLaneState::Failure::kCapacity:
             (void)pending.slice->deferAttempt(attempt);
             workers_.deferPending(
                 pending, DeferReason::kPoolIdle, a.epochs.pool_idle,
                 deadlineAfter(steadyNowNs(), kTimedDeferNs));
             return;
-        case Attempt::LeaseFailure::kPoolStopping:
+        case JettyLaneState::Failure::kPoolStopping:
             (void)pending.slice->requestCancellation();
             return;
-        case Attempt::LeaseFailure::kHardError: {
+        case JettyLaneState::Failure::kHardError: {
             const auto resolution = pending.slice->resolveAttempt(
-                attempt, FAILED, 0, retryablePostStatus(a.lease_status));
+                attempt, FAILED, 0, retryablePostStatus(lane.lease_status));
             if (resolution == UbAttemptResolution::kRetryScheduled) {
                 workers_.enqueueRetry(pending);
             }
             return;
         }
-        case Attempt::LeaseFailure::kNone:
+        case JettyLaneState::Failure::kNone:
             break;
     }
     if (result.code == ub_reliability::SubmitCode::kStopping) {
@@ -296,134 +386,21 @@ void TentPooledPlane::submitPooled(
         deadlineAfter(steadyNowNs(), kTimedDeferNs));
 }
 
-std::optional<ub_reliability::Lease> TentPooledPlane::tryLease(
+ub_reliability::PooledLanePool* TentPooledPlane::lanePoolFor(
     const ub_reliability::Candidate& path,
     const ub_reliability::Request& request) {
     (void)path;
     auto* a = static_cast<Attempt*>(request.host_cookie);
-    if (a == nullptr || !a->pool) return std::nullopt;
-
-    // ④ K (D-6): task-level concurrency ticket. Exhaustion is capacity
-    // pressure, never a failure.
-    if (a->pending.task && !a->pending.task->tryAcquireAttemptSlot()) {
-        workers_.task_K_wait_.fetch_add(1, std::memory_order_relaxed);
-        a->lease_failure = Attempt::LeaseFailure::kTaskPermit;
-        return std::nullopt;
-    }
-    a->k_slot_held = a->pending.task != nullptr;
-
-    a->fault_epoch_snapshot =
-        workers_.probe_manager_ == nullptr
-            ? 0
-            : (a->probe_key.valid()
-                   ? workers_.probe_manager_->businessFaultEpoch(a->probe_key)
-                   : workers_.probe_manager_->businessFaultEpoch(a->path));
-
-    workers_.pool_lease_attempts_.fetch_add(1, std::memory_order_relaxed);
-    SpDiag::PerfPoint lease_point(PerfKey::SD_TENT_POOL_LEASE,
-                                  SpDiag::PerfLevel::MODULE);
-    lease_point.Start();
-    LeaseWithCredit leased;
-    const Status lease_status =
-        a->pool->tryLease(a->pool_key, a->attempt_key, leased);
-    lease_point.End(lease_status.ok() ? 0 : -1);
-    if (!lease_status.ok()) {
-        a->lease_status = lease_status;
-        if (a->k_slot_held) {
-            a->k_slot_held = false;
-            if (a->pending.task) a->pending.task->releaseAttemptSlot();
-        }
-        if (lease_status.IsTooManyRequests()) {
-            if (a->pool->stopping()) {
-                a->lease_failure = Attempt::LeaseFailure::kPoolStopping;
-                workers_.pool_stop_rejections_.fetch_add(
-                    1, std::memory_order_relaxed);
-            } else {
-                a->lease_failure = Attempt::LeaseFailure::kCapacity;
-                workers_.pool_lease_misses_.fetch_add(
-                    1, std::memory_order_relaxed);
-            }
-        } else {
-            a->lease_failure = Attempt::LeaseFailure::kHardError;
-            workers_.pool_hard_errors_.fetch_add(1,
-                                                 std::memory_order_relaxed);
-        }
-        return std::nullopt;
-    }
-
-    a->leased = std::move(leased);
-    a->has_lease = true;
-    a->lease_failure = Attempt::LeaseFailure::kNone;
-
-    ub_reliability::Lease out;
-    out.pin = g_submit_attempt;
-    out.context_incarnation =
-        a->endpoint && a->endpoint->context()
-            ? a->endpoint->context()->incarnation()
-            : 0;
-    out.lane_generation = a->leased.lease.lane().lane_generation;
-    return out;
+    if (a == nullptr || !a->lane.pool) return nullptr;
+    return &lane_service_;
 }
 
-bool TentPooledPlane::claimPost(const ub_reliability::Candidate& path,
-                                const ub_reliability::Lease& lease) {
-    (void)path;
-    auto* a = attemptOf(lease);
-    if (a == nullptr || !a->pool) return false;
-
-    const UbWorkers::ClaimDecision claim = workers_.claimPost(
-        a->pool, a->pool_key, a->attempt_key, a->leased, a->path, a->probe_key,
-        a->fault_epoch_snapshot);
-    a->claim = claim;
-    a->claim_evaluated = true;
-    if (claim.claimed()) return true;
-
-    switch (claim.closed) {
-        case ClaimClosed::kPoolStopping:
-            workers_.claim_rejected_stopping_.fetch_add(
-                1, std::memory_order_relaxed);
-            break;
-        case ClaimClosed::kMemberRetired:
-            workers_.claim_rejected_member_.fetch_add(1,
-                                                      std::memory_order_relaxed);
-            break;
-        case ClaimClosed::kGenerationMoved:
-            workers_.claim_rejected_generation_.fetch_add(
-                1, std::memory_order_relaxed);
-            break;
-        case ClaimClosed::kErrorEpochMoved:
-            workers_.claim_rejected_error_epoch_.fetch_add(
-                1, std::memory_order_relaxed);
-            break;
-        case ClaimClosed::kNone:
-            break;
-    }
-    if (claim.path_epoch_changed) {
-        workers_.claim_after_isolation_.fetch_add(1,
-                                                  std::memory_order_relaxed);
-    }
-    return false;
-}
-
-void TentPooledPlane::releaseUnused(ub_reliability::Lease lease) {
-    auto* a = attemptOf(lease);
+void TentPooledPlane::abandonAttempt(
+    const ub_reliability::Request& request) {
+    auto* a = static_cast<Attempt*>(request.host_cookie);
     if (a == nullptr || a->rolled_back) return;
     a->rolled_back = true;
 
-    if (a->pool && a->has_lease) {
-        if (auto credits = a->pool->creditLedger()) {
-            credits->release(a->leased.jfc_index,
-                             a->leased.jfc_credit_token);
-        }
-        (void)a->pool->returnOnce(std::move(a->leased.lease),
-                                  /*gate_passed=*/true);
-        a->has_lease = false;
-        workers_.pooled_return_.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (a->k_slot_held) {
-        a->k_slot_held = false;
-        if (a->pending.task) a->pending.task->releaseAttemptSlot();
-    }
     if (a->endpoint) a->endpoint->releaseOutstanding(a->length);
     if (a->reservation.valid()) {
         (void)workers_.quota_->release(a->reservation);
@@ -432,7 +409,7 @@ void TentPooledPlane::releaseUnused(ub_reliability::Lease lease) {
     // The legacy claim-rejection path always re-planned the slice even when
     // the pool had started stopping; only a lease refusal cancelled it. Keep
     // that distinction instead of conflating both rollbacks.
-    if (!a->claim_evaluated && a->pool && a->pool->stopping()) {
+    if (!a->lane.claim_evaluated && a->lane.pool && a->lane.pool->stopping()) {
         workers_.pool_stop_rejections_.fetch_add(1,
                                                  std::memory_order_relaxed);
         (void)a->pending.slice->requestCancellation();
@@ -451,7 +428,8 @@ ub_reliability::PostAcceptance TentPooledPlane::post(
     (void)request;
     auto* a = attemptOf(lease);
     if (a != nullptr &&
-        (a->pool == nullptr || a->pre_post != Attempt::PrePostFailure::kNone)) {
+        (a->lane.pool == nullptr ||
+         a->pre_post != Attempt::PrePostFailure::kNone)) {
         return ub_reliability::PostAcceptance::kNotAccepted;
     }
     // The request path is the one selected by TENT; verify identity against
@@ -466,17 +444,17 @@ ub_reliability::PostAcceptance TentPooledPlane::post(
     auto record = workers_.makeRecord(a->pending, a->endpoint, a->path,
                                       a->probe_key, a->reservation, a->local,
                                       a->remote, a->attempt);
-    record->pool = a->pool;
-    record->pooled_lane = a->leased.lease.lane();
-    record->pooled_identity = a->leased.identity;
-    record->lease = std::move(a->leased.lease);
-    a->has_lease = false;
-    record->credit_jfc_index = a->leased.jfc_index;
-    record->credit_token = a->leased.jfc_credit_token;
-    record->fault_epoch_snapshot = a->fault_epoch_snapshot;
+    record->pool = a->lane.pool;
+    record->pooled_lane = a->lane.leased.lease.lane();
+    record->pooled_identity = a->lane.identity;
+    record->credit_jfc_index = a->lane.leased.jfc_index;
+    record->credit_token = a->lane.leased.jfc_credit_token;
+    record->lease = std::move(a->lane.leased.lease);
+    a->lane.has_lease = false;
+    record->fault_epoch_snapshot = a->lane.fault_epoch_snapshot;
     record->attempt_slot_held = true;
-    a->k_slot_held = false;
-    record->core.fault_epoch = a->fault_epoch_snapshot;
+    a->lane.permit_held = false;
+    record->core.fault_epoch = a->lane.fault_epoch_snapshot;
     record->pooled_core_token = token;
     record->pooled_host_attempt = lease.pin;
     a->unpublished_record = record;
@@ -592,7 +570,7 @@ ub_reliability::PostAcceptance TentPooledPlane::post(
                 a->probe_key.valid()
                     ? workers_.probe_manager_->businessFaultEpoch(a->probe_key)
                     : workers_.probe_manager_->businessFaultEpoch(a->path);
-            if (current != a->fault_epoch_snapshot) {
+            if (current != a->lane.fault_epoch_snapshot) {
                 workers_.post_on_isolated_path_.fetch_add(
                     1, std::memory_order_relaxed);
             }
@@ -608,32 +586,6 @@ ub_reliability::PostAcceptance TentPooledPlane::post(
         record->core.post_returned.store(true, std::memory_order_release);
         return toCoreAcceptance(acceptance);
     }
-}
-
-bool TentPooledPlane::requestFence(ub_reliability::AttemptToken token,
-                                   const ub_reliability::Lease& lease) {
-    (void)token;
-    auto* a = attemptOf(lease);
-    if (a == nullptr) return false;
-    auto record = a->record_ref.lock();
-    if (!record) record = a->unpublished_record;
-    if (!record || !record->pool || !record->pooled_identity.valid()) {
-        return false;
-    }
-    const Status begun = record->pool->beginAsyncRetire(
-        record->pooled_identity, "slice timeout");
-    if (!begun.ok()) {
-        workers_.pooled_async_retire_rejected_.fetch_add(
-            1, std::memory_order_relaxed);
-        LOG_EVERY_N(WARNING, 100)
-            << "UB pooled timeout isolated after async retire rejection; "
-               "responsibility retained until completion/shutdown: "
-            << begun.ToString();
-        return false;
-    }
-    workers_.pooled_async_retire_submitted_.fetch_add(
-        1, std::memory_order_relaxed);
-    return true;
 }
 
 bool TentPooledPlane::handleCompletion(

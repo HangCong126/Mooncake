@@ -9,7 +9,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/send_jetty_pool.h"
 
 namespace mooncake::tent::ub {

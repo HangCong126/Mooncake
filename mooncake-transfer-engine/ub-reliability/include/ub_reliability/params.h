@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "tent/common/config.h"
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/bootstrap.h"
 #include "ub_reliability/device_selection.h"
 #include "ub_reliability/probe_types.h"

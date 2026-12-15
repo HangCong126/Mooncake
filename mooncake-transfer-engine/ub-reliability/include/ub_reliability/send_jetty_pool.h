@@ -31,7 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/admission.h"
 #include "ub_reliability/jfc.h"
 #include "ub_reliability/native_budget.h"

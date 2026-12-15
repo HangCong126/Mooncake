@@ -81,10 +81,13 @@ SubmitResult PooledReliability::submit(std::span<const Candidate> candidates,
             std::lock_guard lock(mutex_);
             if (stopping_) return {SubmitCode::kStopping, 0, 0};
         }
-        auto leased = host.tryLease(path, request);
+        PooledLanePool* lane_pool = host.lanePoolFor(path, request);
+        if (lane_pool == nullptr) continue;
+        auto leased = lane_pool->tryLease(path, request);
         if (!leased) continue;
         if (!leased->valid()) {
-            host.releaseUnused(std::move(*leased));
+            lane_pool->releaseUnused(std::move(*leased));
+            host.abandonAttempt(request);
             continue;
         }
         bool still_eligible = false;
@@ -93,11 +96,13 @@ SubmitResult PooledReliability::submit(std::span<const Candidate> candidates,
             still_eligible = !stopping_ && eligible(path);
         }
         if (!still_eligible) {
-            host.releaseUnused(std::move(*leased));
+            lane_pool->releaseUnused(std::move(*leased));
+            host.abandonAttempt(request);
             continue;
         }
-        if (!host.claimPost(path, *leased)) {
-            host.releaseUnused(std::move(*leased));
+        if (!lane_pool->claimPost(path, *leased)) {
+            lane_pool->releaseUnused(std::move(*leased));
+            host.abandonAttempt(request);
             continue;
         }
         AttemptToken token = 0;
@@ -111,12 +116,14 @@ SubmitResult PooledReliability::submit(std::span<const Candidate> candidates,
                 attempt.path = path.id;
                 attempt.path_generation = path.generation;
                 attempt.lease = std::move(*leased);
+                attempt.lane_pool = lane_pool;
                 post_lease = attempt.lease;
                 attempts_.emplace(token, std::move(attempt));
             }
         }
         if (token == 0) {
-            host.releaseUnused(std::move(*leased));
+            lane_pool->releaseUnused(std::move(*leased));
+            host.abandonAttempt(request);
             continue;
         }
         // Registration precedes native post, so an inline CQE finds its token.
@@ -200,20 +207,23 @@ bool PooledReliability::needsFenceLocked(const Attempt& a) const {
 }
 
 bool PooledReliability::requestFence(AttemptToken token, PooledHost& host) {
+    (void)host;
     Lease lease;
+    PooledLanePool* lane_pool = nullptr;
     {
         std::lock_guard lock(mutex_);
         auto it = attempts_.find(token);
         if (it == attempts_.end() || it->second.fence_requested ||
-            !needsFenceLocked(it->second)) {
+            !needsFenceLocked(it->second) || it->second.lane_pool == nullptr) {
             return false;
         }
         it->second.fence_requested = true;
         lease = it->second.lease;
+        lane_pool = it->second.lane_pool;
     }
     bool scheduled = false;
     try {
-        scheduled = host.requestFence(token, lease);
+        scheduled = lane_pool->requestFence(token, lease);
     } catch (...) {
         // The host did not confirm scheduling; allow a later retry.
     }

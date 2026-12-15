@@ -35,7 +35,7 @@
 #include <string>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/probe_types.h"
 #include "ub_reliability/urma_adapter.h"
 

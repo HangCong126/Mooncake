@@ -5,12 +5,12 @@
 | 状态 | 接口与便携核心已实现（`ubfault_dev` 工作区，含未提交的 `pooled_host_api.h/.cpp`） |
 | 接口头文件 | `mooncake-transfer-engine/ub-reliability/include/ub_reliability/pooled_host_api.h` |
 | 实现 | `mooncake-transfer-engine/ub-reliability/src/pooled_host_api.cpp` |
-| 构建目标 | `ub_reliability_portable`（STATIC，仅依赖 `ub_reliability_headers`） |
+| 构建目标 | `ub_reliability_portable`（STATIC：`pooled_host_api.cpp` + `status.cpp`）；`ub_reliability_pool`（STATIC：Jetty 池 / 共享 JFC credit / claim / 排空 / URMA provider adapter，不链接 `tent_common`） |
 | 验证目标 | `ub_reliability_host_api_test`（仅链接 `ub_reliability_portable`） |
 | 适用宿主 | TENT（本期接入）、Yalanting URMA RPC（YLT）、SPDK NVMe/URMA |
 | 相关文档 | [模块 README](../../mooncake-transfer-engine/ub-reliability/README.md) · [链路级可靠性模块化改造方案](tent-ub-link-reliability-modularization-design.md) · [完成门设计](tent-ub-w2-completion-gate-design.md) · [异步排空设计](tent-ub-async-drain-design.md) |
 
-> **当前落地状态**：`PooledReliability` / `PooledHost` 是宿主无关的公共契约和尝试证据引擎，可脱离 TENT 独立编译、链接和测试。TENT 生产数据通路的池化分支已切换到 `PooledReliability`：适配层位于 `tent/src/transport/ub/pooled/tent_pooled_plane.{h,cpp}`（`TentPooledPlane : ub_reliability::PooledHost`），由 `UbWorkers` 持有并从 `processPendingPooled`、CQE 分发、超时扫描/围栏证明和 `stop()` 底仓驱动；池化记录不再经过旧的 `CompletionRecord` 门控，RC / 非池化 RM 路径仍保留旧门控。YLT 与 SPDK 尚无适配实现。本接口当前只覆盖**物理、非 bonding、池化的发送路径**；接收侧资源、BONDP（bonding 设备）成员探测与切换不在范围内。
+> **当前落地状态**：`PooledReliability` 是宿主无关的公共契约和尝试证据引擎，可脱离 TENT 独立编译、链接和测试；`PooledHost` / `PooledLanePool` 把契约拆成两部分——宿主只绑定候选与执行原生 post，池化发送 lane（`SendJettyPool` 租约、共享 JFC credit、`claimPost` 门禁与可证明排空的异步 drain）由模块内 `JettyLaneService` 实现并经 `PooledLanePool` 接回核心。TENT 生产数据通路的池化分支已切换到该契约：适配层位于 `tent/src/transport/ub/pooled/tent_pooled_plane.{h,cpp}`（`TentPooledPlane : ub_reliability::PooledHost`），由 `UbWorkers` 持有并从 `processPendingPooled`、CQE 分发、超时扫描/围栏证明和 `stop()` 底仓驱动；池化记录不再经过旧的 `CompletionRecord` 门控，RC / 非池化 RM 路径仍保留旧门控。YLT 与 SPDK 尚无适配实现。`Status` 已迁入模块（`ub_reliability/status.h`，`mooncake::tent::Status` 保留为别名），池化核心头文件不再包含任何 `tent/*` 头；`ub_reliability_pool` 目标把 `SendJettyPool`、`JfcCreditLedger`、`JettyDrainController`、`JettyLaneService` 与 `UrmaAdapter` 独立出来且不链接 `tent_common`，YLT / SPDK 可直接链接该目标复用池化 lane。本接口当前只覆盖**物理、非 bonding、池化的发送路径**；接收侧资源、BONDP（bonding 设备）成员探测与切换不在范围内。
 
 ---
 
@@ -20,8 +20,8 @@
 
 | 参与方 | 职责 |
 | --- | --- |
-| **宿主适配层**（TENT / YLT / SPDK） | 校验物理设备与对端身份；发布合法候选路径；交换完整原生描述符；维护业务配额、WR 布局、原生 post/poll、缓冲区与业务重试；实现 `PooledHost` 回调。 |
-| **原生池适配层**（宿主侧的 Jetty 池 / qpair 等） | 获取发送 Jetty 与 JFC credit，执行池的最终 `claimPost` 门禁，维护原生排空证据并应用 `LeaseDisposition`；`Lease::pin` 保持资源存活到结算。 |
+| **宿主适配层**（TENT / YLT / SPDK） | 校验物理设备与对端身份；发布合法候选路径；交换完整原生描述符；维护业务配额、WR 布局、原生 post/poll、缓冲区与业务重试；实现 `PooledHost`（`lanePoolFor` / `post` / `abandonAttempt`）。 |
+| **模块池化 lane 服务**（`JettyLaneService`，`PooledLanePool`） | 持有 `SendJettyPool` 与共享 JFC `JfcCreditLedger`；`tryLease` 取发送 Jetty 与 JFC credit，`claimPost` 在池锁下做最终门禁，`releaseUnused` 完整回滚，`requestFence` 调度异步排空；`Lease::pin` 保持宿主 attempt 存活到结算。 |
 | **便携核心**（`PooledReliability`） | 拒绝未校验或过期的路径发布；对宿主允许的候选做健康过滤与排序；post 前分配 `AttemptToken` 并登记票据；保留受理状态 / CQE / fence 证据；一次性裁决租约归还还是退役。 |
 
 ```mermaid
@@ -29,16 +29,18 @@ flowchart LR
     TENT["TENT 适配层<br/>UbWorkers · READ/WRITE"]
     YLT["YLT 适配层<br/>SEND · 协程/socket"]
     SPDK["SPDK 适配层<br/>NVMe 命令 · qpair/poll group"]
-    HOST["PooledHost 回调<br/>tryLease / claimPost / post<br/>releaseUnused / requestFence"]
+    HOST["PooledHost 宿主契约<br/>lanePoolFor / post / abandonAttempt"]
+    LANE["PooledLanePool 模块契约<br/>JettyLaneService：tryLease / claimPost<br/>releaseUnused / requestFence"]
     CORE["PooledReliability 核心<br/>publishPath · rankPaths · submit<br/>onCompletion · onFence · tryFinalize"]
-    POOL["原生池 / URMA provider<br/>Jetty · JFC credit · target 导入 · drain"]
+    POOL["SendJettyPool · 共享 JFC credit<br/>JettyDrainController · URMA provider"]
 
     TENT --> HOST
     YLT --> HOST
     SPDK --> HOST
     HOST <--> CORE
+    CORE <--> LANE
+    LANE --> POOL
     HOST --> POOL
-    CORE -. "证据裁决" .-> HOST
 ```
 
 ### 1.1 边界上的硬约束
@@ -68,10 +70,11 @@ add_subdirectory(mooncake-transfer-engine/ub-reliability) # 或既有上层工�
 target_link_libraries(your_host_adapter PRIVATE ub_reliability_portable)
 ```
 
-- `ub_reliability_portable` 是 `STATIC`、`POSITION_INDEPENDENT_CODE ON`，只编译 `src/pooled_host_api.cpp`。
-- 公开依赖只有 `ub_reliability_headers`（传递 include 目录 `${ub-reliability}/include`）。
-- `ub_reliability`（完整 TENT 目标）已改为 `PUBLIC` 链接 `ub_reliability_portable`，TENT 迁移时不会重复实现核心。
-- 不定义 `USE_UB` 时 CMake 在定义 `ub_reliability_portable` 后即 `return()`，因此 **YLT / SPDK 在无 TENT UB 的构建里也能链接**。
+- `ub_reliability_portable` 是 `STATIC`、`POSITION_INDEPENDENT_CODE ON`，编译 `src/pooled_host_api.cpp` 与模块自有的 `src/status.cpp`；公开依赖只有 `ub_reliability_headers`（传递 include 目录 `${ub-reliability}/include`），不依赖 glog、URMA 或 TENT。
+- `ub_reliability_pool` 是池化发送 lane 的复用目标：`src/jetty_lane_service.cpp`、`send_jetty_pool.cpp`、`jfc.cpp`、`jetty_drain_controller.cpp`、`control_executor.cpp`、`tombstone.cpp`、`native_budget.cpp`、`jetty_refill_coordinator.cpp`、`jetty_retire_worker.cpp`、`urma_adapter.cpp`。它 `PUBLIC` 链接 `ub_reliability_portable`、`Urma::urma`、`glog::glog`（以及可选 `SpDiag::spdiag_lib`），**不链接 `tent_common`**，公开头也不包含 TENT runtime / RPC / JSON / BONDP 私有头。YLT / SPDK 在自己的 `PooledHost` 适配层里直接链接它即可复用 `JettyLaneService` 与 URMA provider adapter。
+- `Status` 由模块提供（`include/ub_reliability/status.h` + `src/status.cpp`，`mooncake::ub_reliability::Status`）；`mooncake::tent::Status` 是兼容别名，`tent/include/tent/common/status.h` 仅转发并保留 CUDA/HIP/Ascend 检查宏，`tent_common` `PUBLIC` 链接 `ub_reliability_portable` 获取其实现，不再编译 `tent/src/common/status.cpp`。
+- `ub_reliability`（完整 TENT 目标）`PUBLIC` 链接 `ub_reliability_portable`、`ub_reliability_pool` 与 `tent_common`；TENT 迁移时不会重复实现核心。
+- 不定义 `USE_UB` 时 CMake 在定义 `ub_reliability_portable` 后即 `return()`，因此 **YLT / SPDK 在无 TENT UB 的构建里也能链接便携核心**；`ub_reliability_pool` 仅在 `USE_UB` 下定义（依赖 `Urma::urma`）。
 
 ### 2.3 独立验证
 
@@ -79,6 +82,7 @@ target_link_libraries(your_host_adapter PRIVATE ub_reliability_portable)
 # 仅需头文件路径和两个源文件
 g++ -std=c++20 -Wall -Wextra -I mooncake-transfer-engine/ub-reliability/include \
     mooncake-transfer-engine/ub-reliability/src/pooled_host_api.cpp \
+    mooncake-transfer-engine/ub-reliability/src/status.cpp \
     mooncake-transfer-engine/ub-reliability/tests/pooled_host_api_test.cpp
 ```
 
@@ -90,31 +94,34 @@ g++ -std=c++20 -Wall -Wextra -I mooncake-transfer-engine/ub-reliability/include 
 
 ```text
 t0 rankPaths   宿主给出合法候选 → 核心按健康/负载过滤并排序（只读快照，不占任何资源）
-t1 tryLease    宿主按序为候选取业务配额/发送 Jetty/credit，返回 Lease(pin, context_incarnation, lane_generation)
+t1 tryLease    宿主绑定候选到模块 lane 服务；服务在池内取发送 Jetty/JFC credit，返回 Lease(pin, lane_context, context_incarnation, lane_generation)
 t2 复核        核心复查 stopping 与候选仍 eligible（未过期/未故障）
-t3 claimPost   宿主在池锁下按当前 error/stop epoch 做最终门禁
+t3 claimPost   模块 lane 服务在池锁下按当前 error/stop epoch 做最终门禁
 t4 登记 token  核心分配 AttemptToken 并入表（必须先于原生 post，以接住早到 CQE）
 t5 post        宿主在 post 线程构造并提交原生 WR，回送 PostAcceptance
 t6 poll        JFC 唯一 poll 者收到业务 CQE：onHandlerEnter → onCompletion → onHandlerExit
 t7 finalize    宿主在轮询批次结束后 tryFinalize → Settlement，按 disposition 归还或退役租约、释放配额与 credit、投递逻辑结果
-t8 fence       若 needsFence 为真：requestFence → 宿主启动原生 flush/drain → 完成时 onFence → 再 tryFinalize
+t8 fence       若 needsFence 为真：requestFence → 模块 lane 服务启动原生 flush/drain → 完成时 onFence → 再 tryFinalize
 ```
 
 ```mermaid
 sequenceDiagram
     participant H as 宿主适配层
     participant C as PooledReliability
-    participant P as 原生池 / URMA provider
+    participant L as JettyLaneService（模块）
+    participant P as SendJettyPool / 共享 JFC / URMA provider
 
     H->>C: publishPath(verified_physical, generation, evidence_epoch, health)
     H->>C: submit(candidates, request, host)
     C->>C: rankPaths（健康过滤 + PathScore 排序）
-    C->>H: tryLease(path, request)
-    H-->>C: Lease{pin, context_incarnation, lane_generation}
+    C->>H: lanePoolFor(path, request) → PooledLanePool*
+    C->>L: tryLease(path, request)
+    L->>P: SendJettyPool::tryLease + JFC credit 预留
+    L-->>C: Lease{pin, lane_context, context_incarnation, lane_generation}
     C->>C: 复查 stopping / eligible
-    C->>H: claimPost(path, lease)
-    H->>P: 池锁下复核 stop/error epoch
-    H-->>C: true
+    C->>L: claimPost(path, lease)
+    L->>P: 池锁下复核 stop/error epoch
+    L-->>C: true
     C->>C: 分配 token 并登记 Attempt
     C->>H: post(token, path, request, lease)
     H->>P: 构造并提交原生 WR
@@ -130,8 +137,8 @@ sequenceDiagram
     alt 需要 fence
         H->>C: needsFence(token) == true
         H->>C: requestFence(token, host)
-        C->>H: requestFence(token, lease)
-        H->>P: 启动原生 flush / drain
+        C->>L: requestFence(token, lease)
+        L->>P: beginAsyncRetire / 启动原生 flush / drain
         P-->>H: 排空完成
         H->>C: onFence(token)
         H->>C: tryFinalize(token, pool_open)
@@ -185,13 +192,15 @@ sequenceDiagram
 | `length` | `uint64_t` | 0 | 本次 WR 期望传输的完整字节数；用于校验 CQE 上报的 `completed_length`。 |
 | `operation` | `Operation` | `kRead` | 透传给宿主（`tryLease` / `post`），核心不解释。 |
 | `host_cookie` | `void*` | nullptr | 宿主任意 cookie；核心不访问。宿主须保证其在 `Settlement` 应用完成前有效。 |
+| `lane_context` | `void*` | nullptr | 宿主绑定到本次尝试的 lane 上下文；核心不访问，原样传给 `PooledLanePool` 回调与 `Lease::lane_context`。 |
 | `length_policy` | `LengthPolicy` | `kRequireExact` | 缺省要求 CQE 上报长度且等于 `length`。 |
 
 **`Lease`** — 一次尝试占用的原生资源租约：
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `pin` | `std::shared_ptr<void>` | 保持宿主发送 Jetty、JFC credit、配额及原生引用存活；`pin` 的析构本身**不代表** Jetty 可安全归还。 |
+| `pin` | `std::shared_ptr<void>` | 保持宿主 attempt 上下文与全部原生引用存活；`pin` 的析构本身**不代表** Jetty 可安全归还。 |
+| `lane_context` | `void*` | 透传给 `PooledLanePool` 的每次回调，用于定位本次尝试的模块 lane 状态；核心不访问。 |
 | `context_incarnation` | `uint64_t` | 非 0 才有效。 |
 | `lane_generation` | `uint64_t` | 非 0 才有效。 |
 | `valid()` | `bool` | `pin && context_incarnation != 0 && lane_generation != 0`。 |
@@ -233,21 +242,30 @@ sequenceDiagram
 
 ---
 
-## 5. `PooledHost` 宿主回调契约
+## 5. 宿主与模块回调契约
 
-所有回调都在**核心锁外**、在调用 `PooledReliability` 方法的那个线程上同步执行，因此回调内可以重入核心方法（例如在 `tryLease` 内调用 `publishPath`，或像 `post` 内联 `onCompletion`）。`tryLease`、`claimPost`、`releaseUnused`、`requestFence` **不得抛异常**；`post` 若抛异常，核心捕获并按 `kUnknown` 受理处理。
+所有回调都在**核心锁外**、在调用 `PooledReliability` 方法的那个线程上同步执行，因此回调内可以重入核心方法（例如在 `tryLease` 内调用 `publishPath`，或像 `post` 内联 `onCompletion`）。全部回调**不得抛异常**；`post` 若抛异常，核心捕获并按 `kUnknown` 受理处理。
+
+### 5.1 `PooledHost`（宿主适配层实现，只含业务绑定与原生 post）
 
 | 方法 | 调用时机 | 返回值 / 宿主必须做的事 |
 | --- | --- | --- |
-| `tryLease(const Candidate& path, const Request& request) -> std::optional<Lease>` | `submit` 按排序后候选逐个调用，直到某个候选成功进入 `post`。 | 返回 `std::nullopt` 表示该候选当前拿不到业务配额/资源，核心直接尝试下一个候选（不调用 `releaseUnused`）。返回无效 `Lease`（`!valid()`）时核心调用 `releaseUnused` 并继续下一个。成功时必须保证 `pin` 已持有发送 Jetty、JFC credit 及全部保活引用。 |
-| `claimPost(const Candidate& path, const Lease& lease) -> bool` | 租约复核通过后、登记 token/调用 `post` 之前。 | 在**池锁内**重读池的当前 stop/error epoch，确认租约仍可 post；返回 false 则核心调用 `releaseUnused` 并尝试下一个候选。必须紧跟原生 post 之前执行，使故障后不会再 post。 |
+| `PooledLanePool* lanePoolFor(const Candidate& path, const Request& request)` | `submit` 对每个已排序候选调用一次。 | 返回服务该候选的模块 lane 服务（如 `JettyLaneService`），`nullptr` 表示该宿主无法为该候选绑定 lane，核心尝试下一个候选。 |
 | `post(AttemptToken token, const Candidate& path, const Request& request, const Lease& lease) -> PostAcceptance` | token 已登记之后，由 `submit` 的调用线程同步执行（即宿主 post 线程）。 | 构造并提交原生 WR；返回三态受理证据。允许在**返回前**通过 `PooledReliability::onCompletion(token, ...)` 内联投递 CQE（token 已登记，核心能归属）。若抛异常由核心按 `kUnknown` 处理。 |
-| `releaseUnused(Lease lease)` | ① `tryLease` 返回了无效租约；② 取租后复查发现 stopping 或路径不再 eligible；③ `claimPost` 返回 false；④ `claimPost` 已通过但登记 token 前实例进入停止/失效竞态（token 分配失败）。 | 释放该租约已取得的全部预留。注意场景 ④ 中 `claimPost` 已成功，所以实现必须能释放「已 claim 但未 post」的资源，而不只是 `tryLease` 的原始预留。 |
-| `requestFence(AttemptToken token, const Lease& lease) -> bool` | 核心 `requestFence(token, host)` 判定需要 fence 且尚未请求过时调用。 | 安排原生 flush/drain 操作。返回 `true` 表示已成功安排；返回 `false`（或抛异常）时核心清除 `fence_requested`，允许后续重试。**只有**原生 DMA 与完成责任全部结束、持有 provider 证明时，才可调用 `PooledReliability::onFence(token)`（可在回调内同步调用，也可异步稍后调用）。 |
+| `abandonAttempt(const Request& request)` | 核心已经释放了本次尝试的未使用租约（或租约为无效）之后调用，用于回滚宿主侧业务预留。 | 释放宿主业务配额/outstanding 等预留，并执行业务层的 defer/取消/重试决策。**不得**再次释放模块 lane（核心已调用 `PooledLanePool::releaseUnused`）。 |
+
+### 5.2 `PooledLanePool`（模块 `JettyLaneService` 实现，持有池化发送 lane）
+
+| 方法 | 调用时机 | 返回值 / 实现必须做的事 |
+| --- | --- | --- |
+| `tryLease(const Candidate& path, const Request& request) -> std::optional<Lease>` | `submit` 按排序后候选逐个调用，直到某个候选成功进入 `post`。 | 从模块 `SendJettyPool` 取发送 Jetty 并预留共享 JFC credit；返回 `std::nullopt` 表示该候选当前拿不到容量（核心直接尝试下一个候选，不调用 `releaseUnused`）。返回无效 `Lease`（`!valid()`）时核心调用 `releaseUnused` 并继续下一个。成功时必须保证 `pin` 保活宿主 attempt、`lane_context` 指向本次尝试的 lane 状态。 |
+| `claimPost(const Candidate& path, const Lease& lease) -> bool` | 租约复核通过后、登记 token/调用 `post` 之前。 | 在**池锁内**重读池的当前 stop/error epoch，确认租约仍可 post；返回 false 则核心调用 `releaseUnused` 与 `abandonAttempt` 并尝试下一个候选。必须紧跟原生 post 之前执行，使故障后不会再 post。 |
+| `releaseUnused(Lease lease)` | ① `tryLease` 返回了无效租约；② 取租后复查发现 stopping 或路径不再 eligible；③ `claimPost` 返回 false；④ `claimPost` 已通过但登记 token 前实例进入停止/失效竞态（token 分配失败）。 | 释放该租约已取得的全部模块预留（JFC credit、发送 Jetty 归还或退役、宿主 admission permit）。注意场景 ④ 中 `claimPost` 已成功，所以实现必须能释放「已 claim 但未 post」的资源，而不只是 `tryLease` 的原始预留。 |
+| `requestFence(AttemptToken token, const Lease& lease) -> bool` | 核心 `requestFence(token, host)` 判定需要 fence 且尚未请求过时调用。 | 安排原生 flush/drain 操作（TENT 为 `SendJettyPool::beginAsyncRetire`）。返回 `true` 表示已成功安排；返回 `false`（或抛异常）时核心清除 `fence_requested`，允许后续重试。**只有**原生 DMA 与完成责任全部结束、持有 provider 证明时，才可调用 `PooledReliability::onFence(token)`（可在回调内同步调用，也可异步稍后调用）。 |
 
 补充要求：
 
-- 宿主实现必须保证 `post` 的失败路径不产生「无法证明」的归还：provider 无法证明排空时，宿主应保留租约并 fail-closed。
+- 宿主实现必须保证 `post` 的失败路径不产生「无法证明」的归还：provider 无法证明排空时，模块服务应保留租约并 fail-closed。
 - 控制 marker 不得作为业务 `onCompletion` 上报；只上报真实业务 CQE。
 - 上报的 `completed_length` 必须等于 `Request::length`；只有适配层依据已验证的原生契约设置了 `LengthPolicy::kSuccessImpliesFullLength` 才允许缺省长度。
 
@@ -280,10 +298,10 @@ sequenceDiagram
 1. `request.host_attempt_id == 0` → 立即返回默认 `SubmitResult{kUnavailable,0,0}`。
 2. `rankPaths(candidates)` 得到有序候选。
 3. 对每个候选：加锁检查 `stopping_`，若已停止立即返回 `{kStopping,0,0}`（不再尝试后续候选）。
-4. `host.tryLease(path, request)`；返回空 → 下一个候选；返回无效 `Lease` → `host.releaseUnused(...)` → 下一个。
-5. 加锁复查 `!stopping_ && eligible(path)`；不满足 → `host.releaseUnused(...)` → 下一个。
-6. `host.claimPost(path, lease)` 返回 false → `host.releaseUnused(...)` → 下一个。
-7. 加锁在 `!stopping_ && eligible(path)` 下分配 `token = next_token_++`，登记 `Attempt`（`post_returned=false`、`acceptance=kUnknown`、`completions=0`、`handlers=0`、`faulted=false`、`fenced=false`、`fence_requested=false`），并复制一份 `Lease` 给 `post`。若分配失败（竞态）→ `host.releaseUnused(...)` → 下一个。
+4. `lane_pool = host.lanePoolFor(path, request)`；为 `nullptr` → 下一个候选。调用 `lane_pool->tryLease(path, request)`；返回空 → 下一个候选；返回无效 `Lease` → `lane_pool->releaseUnused(...)`、`host.abandonAttempt(request)` → 下一个。
+5. 加锁复查 `!stopping_ && eligible(path)`；不满足 → `lane_pool->releaseUnused(...)`、`host.abandonAttempt(request)` → 下一个。
+6. `lane_pool->claimPost(path, lease)` 返回 false → `lane_pool->releaseUnused(...)`、`host.abandonAttempt(request)` → 下一个。
+7. 加锁在 `!stopping_ && eligible(path)` 下分配 `token = next_token_++`，登记 `Attempt`（含 `lane_pool`、`post_returned=false`、`acceptance=kUnknown`、`completions=0`、`handlers=0`、`faulted=false`、`fenced=false`、`fence_requested=false`），并复制一份 `Lease` 给 `post`。若分配失败（竞态）→ `lane_pool->releaseUnused(...)`、`host.abandonAttempt(request)` → 下一个。
 8. 调用 `host.post(token, path, request, lease)`（锁外）。若抛出任何异常，`acceptance` 保持 `kUnknown`。
 9. 加锁写回 `post_returned=true` 与 `acceptance`，返回 `{kSubmitted, token, path}`。
 
@@ -336,7 +354,7 @@ sequenceDiagram
 #### `bool requestFence(AttemptToken token, PooledHost& host)`
 
 - token 不存在、已请求过（`fence_requested`）、或当前 `needsFence` 为 false → 返回 `false` 且不调用宿主。
-- 置 `fence_requested=true`，复制租约后在锁外调用 `host.requestFence(token, lease)`。
+- 置 `fence_requested=true`，复制租约后在锁外调用该尝试记录的 `lane_pool->requestFence(token, lease)`。
 - 宿主返回 `false`（或抛异常）且此刻尚未 `fenced` → 清除 `fence_requested` 以便重试，返回 `false`。
 - 返回宿主是否成功安排的布尔值。宿主可在 `requestFence` 内同步调用 `onFence`。
 
@@ -384,7 +402,7 @@ sequenceDiagram
 
 1. **路径身份与发布**：验证物理设备与对端身份后，用稳定 `PathId`、非零 `generation`、单调 `evidence_epoch` 发布；未校验物理路径必须被拒绝；探测恢复可发布更新纪元后的 `kEligible`。
 2. **候选构造**：每个原生发送 WR 构造一个 `Request`；只放控制面、拓扑、MR 注册和对端访问规则允许的路径，并填好 `Candidate::score`；调用 `rankPaths` 得到顺序后按序取业务配额再 `submit`。
-3. **租约与门禁**：`tryLease` 把配额、Jetty、JFC credit、目标导入引用放进 `Lease`；`claimPost` 在池锁下复核 error/stop epoch。
+3. **候选绑定与门禁**：`lanePoolFor` 把候选绑定到模块 `JettyLaneService`；模块在 `tryLease` 中取发送 Jetty 与共享 JFC credit，在 `claimPost` 中于池锁下复核 error/stop epoch，并在 `Lease::pin` 中保活宿主 attempt。
 4. **提交与完成**：`post` 返回精确的 `kAccepted`/`kNotAccepted`/`kUnknown`；`kNotAccepted` 只在有零原生受理证明时使用；对真实业务 CQE 按 `onHandlerEnter` → `onCompletion` → `onHandlerExit` 上报；控制 marker 不上报。
 5. **排空与退出**：对 `needsFence` 的 token 调 `requestFence`，拿到 provider 证明后才 `onFence`；`tryFinalize` 返回后应用处置并只释放一次配额/credit；`beginStop` 后持续推进直到 `openAttempts()` 为空。
 
@@ -392,44 +410,35 @@ sequenceDiagram
 
 | 宿主 | `Request` / `post` 形态 | 必需适配工作 | 约束/备注 |
 | --- | --- | --- | --- |
-| **TENT** | 一个 UB 分片 WR；`UrmaAdapter` 提交 READ/WRITE，`UbWorkers` 分发 CQE。 | 由 `TentPooledPlane` 把 `SendJettyPool` 租约/claim、额度/credit/K 槽、`JettyDrainController` fence 映射到本契约；`Device`、`UbWorkers`、TENT 配置与 bootstrap RPC 留在 `tent_xport_ub`。 | TENT 池化生产分支经 `core.submit(...)` 进入核心，结算通过 `Settlement` 应用；RC / 非池化 RM 仍走旧门控。 |
+| **TENT** | 一个 UB 分片 WR；`UrmaAdapter` 提交 READ/WRITE，`UbWorkers` 分发 CQE。 | 由 `TentPooledPlane` 只做 `lanePoolFor`/`post`/`abandonAttempt`：绑定 `JettyLaneService`、发布物理路径、构造并提交 READ/WRITE、应用 `Settlement`；额度/outstanding/K 槽、`SendJettyPool` 租约、共享 JFC credit、claim、`JettyDrainController` 排空由模块 `JettyLaneService` 实现；`Device`、`UbWorkers`、TENT 配置与 bootstrap RPC 留在 `tent_xport_ub`。 | TENT 池化生产分支经 `core.submit(...)` 进入核心，结算通过 `Settlement` 应用；RC / 非池化 RM 仍走旧门控。 |
 | **YLT（Yalanting URMA RPC）** | 一个 SEND WR；socket/协程仍是请求完成的所有者。 | 提供 SEND 可用的池 profile、接收 credit 与对端 bootstrap；映射 provider 受理状态与 CQE；在结算完成前保持协程与缓冲区存活。 | SEND 接收侧资源归宿主；必须先验证发送 Jetty 的绑定、连接内顺序与排空满足池契约，再接入池化。适配代码放在 `FindYLT.cmake` 对应的传输侧。 |
 | **SPDK（NVMe/URMA）** | 一个 qpair 上的 NVMe 命令；qpair/poll group 拥有回调线程。 | 在 SPDK URMA 传输边界接入，提供经过验证的逐命令受理与 fence 契约，把 qpair 原生资源映射为 `Lease`。 | Store 的 `SpdkInitiator` 包装无法仅凭命令返回码推断 Jetty 所有权或安全退役；capsule/abort/qpair 退出/内存域保活继续由 SPDK 管理；对 C 调用方可加窄 C 包装。 |
 
 ### 7.3 适配器骨架示例
 
 ```cpp
+// Module side: reuse ub_reliability::JettyLaneService (or an equivalent
+// PooledLanePool implementation for another transport's native lane).
+// Host side only binds the candidate, posts the native WR and rolls back
+// host business reservations:
 struct MyHost final : PooledHost {
     PooledReliability& core;
-    NativePool& pool;
+    JettyLaneService lane;
 
-    std::optional<Lease> tryLease(const Candidate& path,
-                                  const Request& req) override {
-        auto l = pool.tryAcquire(path.id, req.length, req.operation);
-        if (!l) return std::nullopt;
-        Lease lease;
-        lease.pin = l->keep_alive;          // 持有 Jetty/JFC credit/quota
-        lease.context_incarnation = l->ctx_inc;
-        lease.lane_generation = l->lane_gen;
-        return lease;
-    }
-
-    bool claimPost(const Candidate&, const Lease& lease) override {
-        return pool.claimUnderLock(lease);   // 池锁下复核 stop/error epoch
+    PooledLanePool* lanePoolFor(const Candidate&, const Request&) override {
+        return &lane;                        // module-owned lease/claim/drain
     }
 
     PostAcceptance post(AttemptToken token, const Candidate& path,
                         const Request& req, const Lease& lease) override {
-        auto r = pool.nativePost(lease, req, token); // 内联 CQE 时直接 core.onCompletion(token, ...)
+        auto r = nativePost(lease, req, token); // 内联 CQE 时直接 core.onCompletion(token, ...)
         return r.proven_zero ? PostAcceptance::kNotAccepted
              : r.accepted   ? PostAcceptance::kAccepted
                             : PostAcceptance::kUnknown;
     }
 
-    void releaseUnused(Lease lease) override { pool.releaseAll(lease); }
-
-    bool requestFence(AttemptToken token, const Lease& lease) override {
-        return pool.scheduleDrain(lease, [this, token] { core.onFence(token); });
+    void abandonAttempt(const Request& req) override {
+        releaseHostQuotaAndDefer(req);       // 只回滚宿主业务预留
     }
 };
 ```
@@ -474,6 +483,6 @@ struct MyHost final : PooledHost {
 
 ## 10. 现状与待办
 
-1. **TENT**：池化提交/完成/退役主链已改经 `PooledReliability` + `TentPooledPlane`（见上文落地状态），并保留现有配置门禁（`trans_mode=rm`、`jetty_pool/enable=true`、`probe/enabled`）与诊断出口；后续需在真实/模拟 URMA 环境执行 `tent_ub_pool_integration_test` 等回归，观察旧门控计数在适配层中的等价映射。
-2. **YLT / SPDK**：各自实现 `PooledHost` 适配层，补齐 §7.2 中的 provider 证据与资源保活要求，并增加原生联调测试。
+1. **TENT**：池化提交/完成/退役主链已改经 `PooledReliability` + `JettyLaneService` + `TentPooledPlane`（见上文落地状态），并保留现有配置门禁（`trans_mode=rm`、`jetty_pool/enable=true`、`probe/enabled`）与诊断出口；后续需在真实/模拟 URMA 环境执行 `tent_ub_pool_integration_test` 等回归，观察旧门控计数在适配层中的等价映射。池化核心已完成与 `tent_common` 的剥离：`Status` 归模块所有（`tent::Status` 为别名），`ub_reliability_pool` 不链接 `tent_common`，`JettyLaneService`/`SendJettyPool`/`JfcCreditLedger`/`JettyDrainController`/`UrmaAdapter` 的公开头不再包含任何 `tent/*` 头。`Topology`、`Config`、`SegmentDesc` 等仍只被 TENT 宿主侧代码（`Device`、`UbWorkers`、probe、`TentPooledPlane`）使用；后续要把 `Device`/`UbWorkers`/TENT 配置与 bootstrap RPC 移到 `tent_xport_ub`，才能让整个 `ub_reliability` 目标不再依赖 `tent_common`。
+2. **YLT / SPDK**：各自实现 `PooledHost` 适配层并直接链接 `ub_reliability_portable` + `ub_reliability_pool`，补齐 §7.2 中的 provider 证据与资源保活要求，并增加原生联调测试。
 3. 接口本身的演进：本头文件为宿主无关契约，新增字段或语义变更需同时评审 TENT、YLT、SPDK 三方适配；`PooledReliability` 的线程模型、`Settlement` 一次性语义与 `tryFinalize` 的 `pool_open` 复核规则属于不可破坏的不变量。

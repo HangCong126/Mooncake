@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 // W3 D-12: PostAcceptance is defined once, in the shared completion kernel, so
 // the gate and the adapter agree on the enum identity (interface 5). This is a
 // leaf header: completion_record.h includes no adapter header, so there is no

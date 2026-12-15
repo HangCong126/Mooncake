@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/topology.h"
 #include "tent/thirdparty/nlohmann/json.h"

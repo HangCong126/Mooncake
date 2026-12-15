@@ -12,7 +12,7 @@
 #include <optional>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "tent/runtime/topology.h"
 #include "ub_reliability/jfc.h"
 #include "ub_reliability/send_jetty_pool.h"

@@ -35,7 +35,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/bootstrap_types.h"
 #include "ub_reliability/send_jetty_pool.h"
 #include "ub_reliability/target_registry.h"

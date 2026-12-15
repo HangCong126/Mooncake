@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "tent/common/types.h"
 #include "tent/runtime/topology.h"
 #include "ub_reliability/bootstrap.h"

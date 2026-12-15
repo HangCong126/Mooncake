@@ -44,7 +44,7 @@
 #include <thread>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/probe_resources.h"
 #include "ub_reliability/urma_adapter.h"
 

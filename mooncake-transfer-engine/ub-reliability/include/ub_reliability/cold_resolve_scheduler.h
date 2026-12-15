@@ -33,7 +33,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/path_registry.h"
 #include "ub_reliability/workers.h"
 

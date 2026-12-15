@@ -55,13 +55,19 @@ struct Request {
     // The host retains this cookie and all referenced buffers until the
     // settlement has been applied; the core never dereferences it.
     void* host_cookie{nullptr};
+    // Opaque per-attempt binding owned by the pooled lane service; the core
+    // only carries it through to PooledLanePool callbacks and never
+    // dereferences it.
+    void* lane_context{nullptr};
     LengthPolicy length_policy{LengthPolicy::kRequireExact};
 };
 
 struct Lease {
-    // Pins the host's send Jetty, JFC credit, quota and any native references.
-    // Its deleter alone does not imply that returning the Jetty is safe.
+    // Pins the host's attempt context (buffers, records and any host-owned
+    // references) until the settlement has been applied.
     std::shared_ptr<void> pin;
+    // Opaque lane-service state bound to this lease; see Request::lane_context.
+    void* lane_context{nullptr};
     uint64_t context_incarnation{0};
     uint64_t lane_generation{0};
 
@@ -70,24 +76,55 @@ struct Lease {
     }
 };
 
-// Called outside core locks. claimPost must check the pool's current error
-// epoch immediately before native post. post may deliver a CQE inline through
-// PooledReliability::onCompletion before returning its acceptance verdict.
+// Module-owned pooled send-lane service. The physical send Jetty pool, shared
+// JFC credit ledger, post-right claim and provider-verifiable async drain are
+// reliability-module capabilities; a host binds its paths/attempts to this
+// service instead of reimplementing pooling. Called outside core locks.
+class PooledLanePool {
+   public:
+    virtual ~PooledLanePool() = default;
+    // Acquire one send lane (Jetty + JFC credit + lane identity) for the
+    // candidate. std::nullopt means the candidate currently cannot be served
+    // (capacity/stopping); the core tries the next candidate.
+    virtual std::optional<Lease> tryLease(const Candidate& path,
+                                          const Request& request) = 0;
+    // Final gate under the pool's synchronization immediately before native
+    // post: reject a lease whose lane was stopped, retired or whose path epoch
+    // moved after the lease was taken.
+    virtual bool claimPost(const Candidate& path, const Lease& lease) = 0;
+    // Release a lease for which post was never called, including any credit,
+    // permit or pooled-lane reservation it still holds.
+    virtual void releaseUnused(Lease lease) = 0;
+    // Start a provider-verifiable drain for this leased lane. Return false if
+    // scheduling failed so the core can retry; call PooledReliability::onFence
+    // only after all native DMA and completion responsibility has ended.
+    virtual bool requestFence(AttemptToken token, const Lease& lease) = 0;
+};
+
+// What the transport host uniquely owns: binding a candidate/attempt to the
+// module lane service, constructing and posting the host's native WR, and
+// undoing host-side business reservations when an attempt never posted. All
+// callbacks run outside core locks on the thread calling into the core.
+// post may deliver a CQE inline through PooledReliability::onCompletion before
+// returning its acceptance verdict.
 class PooledHost {
    public:
     virtual ~PooledHost() = default;
-    virtual std::optional<Lease> tryLease(const Candidate& path,
-                                          const Request& request) = 0;
-    virtual bool claimPost(const Candidate& path, const Lease& lease) = 0;
+    // Return the module lane service serving this candidate, or nullptr if
+    // the host cannot bind one (the core tries the next candidate).
+    virtual PooledLanePool* lanePoolFor(const Candidate& path,
+                                        const Request& request) = 0;
+    // Construct the host WR over the leased module lane, publish the host
+    // attempt record and perform the native post. Must not throw; a throwing
+    // post is treated as kUnknown acceptance by the core.
     virtual PostAcceptance post(AttemptToken token, const Candidate& path,
                                 const Request& request,
                                 const Lease& lease) = 0;
-    // A lease for which post was never called. Must release all reservations.
-    virtual void releaseUnused(Lease lease) = 0;
-    // Start a provider-verifiable drain for this leased lane. Return false if
-    // scheduling failed so the core can retry; call onFence only after all
-    // native DMA and completion responsibility for the attempt has ended.
-    virtual bool requestFence(AttemptToken token, const Lease& lease) = 0;
+    // Undo host-side business reservations (task permit/outstanding/quota,
+    // business defer/retry) after the lane service returned an unused lease.
+    // Must not release the pooled lane itself: the core already called
+    // PooledLanePool::releaseUnused().
+    virtual void abandonAttempt(const Request& request) = 0;
 };
 
 enum class SubmitCode : uint8_t { kSubmitted, kUnavailable, kStopping };
@@ -143,6 +180,7 @@ class PooledReliability final {
         PathId path{0};
         uint64_t path_generation{0};
         Lease lease;
+        PooledLanePool* lane_pool{nullptr};
         bool post_returned{false};
         PostAcceptance acceptance{PostAcceptance::kUnknown};
         uint32_t completions{0};

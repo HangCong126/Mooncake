@@ -16,22 +16,30 @@ void expect(bool condition) {
     if (!condition) throw std::runtime_error("pooled host API assertion failed");
 }
 
-struct FakeHost final : rel::PooledHost {
-    explicit FakeHost(rel::PooledReliability& owner) : owner(owner) {}
+struct FakeHost;
+
+// Module-owned lane service stand-in: lease, claim, return and fence live
+// here, not on PooledHost.
+struct FakeLanePool final : rel::PooledLanePool {
+    explicit FakeLanePool(FakeHost& owner) : host(owner) {}
 
     std::optional<rel::Lease> tryLease(const rel::Candidate& path,
-                                       const rel::Request&) override {
-        ++lease_calls;
-        if (deny_path == path.id) return std::nullopt;
-        if (fault_during_lease) {
-            expect(owner.publishPath({path.id, path.generation, 2, true,
-                                      rel::PathHealth::kFaulted}));
-        }
-        return rel::Lease{std::make_shared<int>(1), 9, 1};
-    }
+                                       const rel::Request&) override;
+    bool claimPost(const rel::Candidate&, const rel::Lease&) override;
+    void releaseUnused(rel::Lease lease) override;
+    bool requestFence(rel::AttemptToken token,
+                      const rel::Lease& lease) override;
 
-    bool claimPost(const rel::Candidate&, const rel::Lease&) override {
-        return claim_ok;
+    FakeHost& host;
+};
+
+struct FakeHost final : rel::PooledHost {
+    explicit FakeHost(rel::PooledReliability& owner)
+        : owner(owner), lane(*this) {}
+
+    rel::PooledLanePool* lanePoolFor(const rel::Candidate&,
+                                     const rel::Request&) override {
+        return &lane;
     }
 
     rel::PostAcceptance post(rel::AttemptToken token, const rel::Candidate&,
@@ -44,20 +52,13 @@ struct FakeHost final : rel::PooledHost {
         return acceptance;
     }
 
-    void releaseUnused(rel::Lease lease) override {
-        expect(lease.pin != nullptr);
-        ++unused_releases;
-    }
-
-    bool requestFence(rel::AttemptToken token,
-                      const rel::Lease& lease) override {
-        expect(lease.valid());
-        ++fence_requests;
-        if (fence_schedules) owner.onFence(token);
-        return fence_schedules;
+    void abandonAttempt(const rel::Request& request) override {
+        (void)request;
+        ++abandoned_attempts;
     }
 
     rel::PooledReliability& owner;
+    FakeLanePool lane;
     rel::PostAcceptance acceptance{rel::PostAcceptance::kAccepted};
     rel::PathId deny_path{0};
     bool inline_completion{false};
@@ -67,8 +68,37 @@ struct FakeHost final : rel::PooledHost {
     int lease_calls{0};
     int posts{0};
     int unused_releases{0};
+    int abandoned_attempts{0};
     int fence_requests{0};
 };
+
+std::optional<rel::Lease> FakeLanePool::tryLease(const rel::Candidate& path,
+                                                 const rel::Request&) {
+    ++host.lease_calls;
+    if (host.deny_path == path.id) return std::nullopt;
+    if (host.fault_during_lease) {
+        expect(host.owner.publishPath({path.id, path.generation, 2, true,
+                                       rel::PathHealth::kFaulted}));
+    }
+    return rel::Lease{std::make_shared<int>(1), nullptr, 9, 1};
+}
+
+bool FakeLanePool::claimPost(const rel::Candidate&, const rel::Lease&) {
+    return host.claim_ok;
+}
+
+void FakeLanePool::releaseUnused(rel::Lease lease) {
+    expect(lease.pin != nullptr);
+    ++host.unused_releases;
+}
+
+bool FakeLanePool::requestFence(rel::AttemptToken token,
+                                const rel::Lease& lease) {
+    expect(lease.valid());
+    ++host.fence_requests;
+    if (host.fence_schedules) host.owner.onFence(token);
+    return host.fence_schedules;
+}
 
 rel::Candidate candidate(rel::PathId id, uint64_t generation = 1,
                          size_t rank = 0) {

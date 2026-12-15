@@ -30,6 +30,7 @@
 #include "ub_reliability/endpoint.h"
 #include "ub_reliability/device_selection.h"
 #include "ub_reliability/task_trace.h"
+#include "ub_reliability/jetty_lane_service.h"
 #include "tent_pooled_plane.h"
 
 namespace mooncake::tent::ub {
@@ -2880,31 +2881,23 @@ UbWorkers::ClaimDecision UbWorkers::claimPost(
     //      while holding its lock (W3g D-4).
     // Both are lock-free from this thread's perspective and allocation-free;
     // this runs between the last rollback point and the native post.
-    ClaimDecision decision;
+    std::optional<uint64_t> current_epoch;
     if (probe_manager_ != nullptr) {
-        const uint64_t current =
-            probe_key.valid() ? probe_manager_->businessFaultEpoch(probe_key)
-                              : probe_manager_->businessFaultEpoch(path);
-        if (current != fault_epoch_snapshot) {
-            decision.path_epoch_changed = true;
-        }
+        current_epoch = probe_key.valid()
+                            ? probe_manager_->businessFaultEpoch(probe_key)
+                            : probe_manager_->businessFaultEpoch(path);
     }
     if (!params_.claim.enabled) {
         // D-9 rollback lever: the pre-W3g recheck only. Counted so a config
         // accidentally left off is visible in the periodic summary.
         claim_disabled_.fetch_add(1, std::memory_order_relaxed);
-        if (pool && pool->stopping()) {
-            decision.closed = ClaimClosed::kPoolStopping;
-        }
-        return decision;
     }
-    if (!pool) return decision;
-    ClaimRequest request;
-    request.attempt = attempt;
-    request.lane_generation = leased.lease.lane().lane_generation;
-    request.error_epoch_snapshot = leased.error_epoch;
-    request.member = leased.lease.member().get();
-    decision.closed = pool->tryClaimPost(pool_key, attempt, request).closed;
+    const LaneClaimResult evaluated = evaluateJettyLaneClaim(
+        pool, pool_key, attempt, leased, fault_epoch_snapshot, current_epoch,
+        params_.claim.enabled);
+    ClaimDecision decision;
+    decision.closed = evaluated.closed;
+    decision.path_epoch_changed = evaluated.path_epoch_changed;
     return decision;
 }
 

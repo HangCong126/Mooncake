@@ -40,7 +40,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/control_executor.h"
 #include "ub_reliability/pool_key.h"
 #include "ub_reliability/tombstone.h"

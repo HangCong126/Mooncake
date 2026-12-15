@@ -7,7 +7,7 @@
 #include <string>
 #include <string_view>
 
-#include "tent/common/status.h"
+#include "ub_reliability/status.h"
 #include "ub_reliability/bootstrap_types.h"
 
 namespace mooncake::tent::ub {

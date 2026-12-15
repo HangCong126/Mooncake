@@ -8,11 +8,13 @@
 //   * the portable core (pooled_host_api.h) owns path eligibility/ranking,
 //     attempt registration, post ordering, completion evidence aggregation,
 //     fence decisions and lease settlement verdicts. It has no TENT types;
-//   * this adapter owns every TENT concept: ready-path publication, quota /
-//     outstanding / K-slot / pool lease acquisition, PLM epoch claim, native
-//     WR post, completion dispatch into the core, asynchronous jetty drain
-//     and applying the returned Settlement to the native pool, slice and
-//     event diagnostics;
+//   * the module-owned JettyLaneService (ub-reliability) owns the pooled send
+//     lane itself: SendJettyPool lease, shared-JFC credit, post-right claim
+//     and provider-verifiable async drain;
+//   * this adapter owns the TENT business concepts: ready-path publication,
+//     quota/outstanding/K-slot admission hooks, PLM fault-epoch input, native
+//     WR post, completion dispatch into the core, and applying the returned
+//     Settlement to the native pool, slice and event diagnostics;
 //   * UbWorkers drives this class from its pooled data-path branches and is a
 //     friend so the adapter can reach the native resources it manages.
 //
@@ -29,6 +31,7 @@
 #include <optional>
 #include <vector>
 
+#include "ub_reliability/jetty_lane_service.h"
 #include "ub_reliability/pooled_host_api.h"
 #include "ub_reliability/workers_internal.h"
 
@@ -61,27 +64,12 @@ class TentPooledPlane final : public ub_reliability::PooledHost {
         UbWorkers::DeferEpochs epochs{};
         size_t worker_index{0};
         size_t length{0};
-
-        // ---- lease / claim (tryLease + claimPost callbacks) ---------------
-        PoolKey pool_key{};
-        AttemptKey attempt_key{};
-        uint64_t fault_epoch_snapshot{0};
         uint64_t host_attempt_id{0};
-        std::shared_ptr<SendJettyPool> pool;
-        LeaseWithCredit leased;
-        bool has_lease{false};
-        bool k_slot_held{false};
-        enum class LeaseFailure : uint8_t {
-            kNone = 0,
-            kTaskPermit,    // K slot exhausted (capacity pressure)
-            kCapacity,      // pool/credit capacity miss (defer)
-            kPoolStopping,  // pool is stopping (cancel the slice)
-            kHardError,     // real lease error (consume retry)
-        };
-        LeaseFailure lease_failure{LeaseFailure::kNone};
-        Status lease_status;
-        UbWorkers::ClaimDecision claim{};
-        bool claim_evaluated{false};
+
+        // Module-owned pooled lane binding: Jetty pool, shared-JFC credit,
+        // claim state, identity and async-drain state all live in the module
+        // JettyLaneService; the adapter only fills the host hooks.
+        JettyLaneState lane;
         // Set once releaseUnused() has completed the rollback, so submitPooled
         // does not undo the same resources twice.
         bool rolled_back{false};
@@ -152,19 +140,18 @@ class TentPooledPlane final : public ub_reliability::PooledHost {
                                         ub_reliability::PathId& out);
 
     // ---- ub_reliability::PooledHost ---------------------------------------
-    std::optional<ub_reliability::Lease> tryLease(
+    // The host only binds the module lane service, performs the native WR
+    // post and undoes host-side business reservations. Leasing, shared-JFC
+    // credit, claim gating and async drain are owned by JettyLaneService.
+    ub_reliability::PooledLanePool* lanePoolFor(
         const ub_reliability::Candidate& path,
         const ub_reliability::Request& request) override;
-    bool claimPost(const ub_reliability::Candidate& path,
-                   const ub_reliability::Lease& lease) override;
     ub_reliability::PostAcceptance post(
         ub_reliability::AttemptToken token,
         const ub_reliability::Candidate& path,
         const ub_reliability::Request& request,
         const ub_reliability::Lease& lease) override;
-    void releaseUnused(ub_reliability::Lease lease) override;
-    bool requestFence(ub_reliability::AttemptToken token,
-                      const ub_reliability::Lease& lease) override;
+    void abandonAttempt(const ub_reliability::Request& request) override;
 
    private:
     enum class SettleCause : uint8_t { kNormal = 0, kFenceProof, kShutdown };
@@ -184,6 +171,7 @@ class TentPooledPlane final : public ub_reliability::PooledHost {
     void reportFaultOnce(UbWorkers::BusinessRecord& record, FaultKind kind);
 
     UbWorkers& workers_;
+    JettyLaneService lane_service_;
     ub_reliability::PooledReliability core_;
     std::atomic<uint64_t> next_host_attempt_id_{1};
     // Serializes evidence_epoch allocation with publication so two posting
