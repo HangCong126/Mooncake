@@ -47,6 +47,7 @@ namespace mooncake::tent::ub {
 
 class UbEndpoint;
 class AsyncColdResolveScheduler;
+class TentPooledPlane;
 
 struct EndpointResolveRequest {
     UbContextPtr local_context;
@@ -297,6 +298,7 @@ class UbWorkers final : public gate::Sink {
    private:
     friend class UbWorkersTestPeer;
     friend class UbProbeWorkersTestPeer;
+    friend class TentPooledPlane;
     // Scoped to the submitting thread so transport tests can exercise the
     // real workers without changing their lifecycle or racing posting lanes.
     static thread_local bool fail_second_enqueue_for_test_;
@@ -782,6 +784,11 @@ class UbWorkers final : public gate::Sink {
     std::atomic<bool> polling_{false};
     std::atomic<bool> timeout_scans_enabled_{false};
     std::atomic<uint64_t> next_token_{1};
+
+    // TENT host adapter for ub_reliability::PooledReliability. Declared last
+    // so every worker member it reads (contexts, pools, registries, stats)
+    // is already constructed.
+    std::unique_ptr<TentPooledPlane> pooled_plane_;
 
     // Completion gate plumbing. Declared last so every member it touches during
     // construction is already initialized.

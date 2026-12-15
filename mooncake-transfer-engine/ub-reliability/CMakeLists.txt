@@ -4,6 +4,22 @@ target_include_directories(
   INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(ub_reliability_headers INTERFACE cxx_std_20)
 
+# The host-facing contract is a separate, TENT-free target. YLT and SPDK can
+# link it without pulling in TENT's RPC, runtime, topology or config types.
+add_library(ub_reliability_portable STATIC src/pooled_host_api.cpp)
+target_link_libraries(ub_reliability_portable PUBLIC ub_reliability_headers)
+set_target_properties(ub_reliability_portable
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_UNIT_TESTS)
+  add_executable(ub_reliability_host_api_test
+                 tests/pooled_host_api_test.cpp)
+  target_link_libraries(ub_reliability_host_api_test
+                        PRIVATE ub_reliability_portable)
+  add_test(NAME ub_reliability_host_api_test
+           COMMAND ub_reliability_host_api_test)
+endif()
+
 if(NOT USE_UB)
   return()
 endif()
@@ -49,9 +65,15 @@ add_library(ub_reliability STATIC
   src/tombstone.cpp
   src/urma_adapter.cpp
   src/workers.cpp
+  # TENT host adapter for the portable pooled reliability core. It is built
+  # into this library because UbWorkers owns and drives it, while the source
+  # lives next to the TENT UB transport it adapts.
+  ${CMAKE_CURRENT_SOURCE_DIR}/../tent/src/transport/ub/pooled/tent_pooled_plane.cpp
 )
+target_include_directories(ub_reliability PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../tent/src/transport/ub/pooled)
 target_link_libraries(ub_reliability
-                      PUBLIC ub_reliability_headers tent_common Urma::urma)
+                      PUBLIC ub_reliability_portable tent_common Urma::urma)
 set_target_properties(ub_reliability PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(TARGET mooncake_common)
   target_link_libraries(ub_reliability PRIVATE mooncake_common)

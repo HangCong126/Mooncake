@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ub_reliability/workers.h"
+#include "ub_reliability/workers_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@
 #include "ub_reliability/endpoint.h"
 #include "ub_reliability/device_selection.h"
 #include "ub_reliability/task_trace.h"
+#include "tent_pooled_plane.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -103,111 +105,6 @@ inline void cpuRelax() {
 
 }  // namespace
 
-struct UbWorkers::ReadyPath {
-    std::weak_ptr<UbEndpoint> endpoint;
-    UbPostPath path;
-    UbPathVersion version;
-    ProbePathKey probe_key;
-    size_t topology_rank;
-    size_t rail_index;
-    size_t rail_count;
-};
-
-struct UbWorkers::ReliableRoute
-    : ub_reliability::ReadyPaths<ReadyPath>::Graph {};
-
-struct UbWorkers::RouteMetadata {
-    struct AdjacencySnapshot {
-        uint64_t publication_revision;
-        AdjacencyView view;
-    };
-
-    UbBufferMetadata buffer;
-    mutable std::atomic<std::shared_ptr<const AdjacencySnapshot>> adjacency;
-    uint64_t probe_peer_id{LOCAL_SEGMENT_ID};
-    std::unordered_map<Topology::NicID, std::string> remote_eids;
-    std::vector<Topology::NicID> remote_devices;
-    std::unique_ptr<ub_reliability::ReadyPaths<ReadyPath>> ready_paths;
-    // All buffer and locality graphs for one peer share its endpoint epoch.
-    std::shared_ptr<const std::atomic<uint64_t>> peer_ready_epoch;
-};
-
-struct UbWorkers::Route {
-    SegmentDescRef pin;
-    BufferDesc* remote_buffer{nullptr};
-    // Shared only while the immutable segment snapshot is pinned.
-    std::shared_ptr<const RouteMetadata> metadata;
-    // Match the declared port inventory once per remote snapshot and peer
-    // publication. Each slice holds the immutable view while selecting a path.
-    std::shared_ptr<const RouteMetadata::AdjacencySnapshot> adjacency_snapshot;
-    const AdjacencyView& adjacency() const {
-        static const AdjacencyView unrestricted;
-        return adjacency_snapshot ? adjacency_snapshot->view : unrestricted;
-    }
-    // Synthetic peer id for the probe graph; 0 when the peer is not declared.
-    uint64_t probe_peer_id{LOCAL_SEGMENT_ID};
-    // Local buffer location, resolved once per slice (yuanhao-1113). A buffer
-    // whose registration resolved to one concrete location makes this a cached
-    // string, so the posting path issues no NUMA probe per slice.
-    std::string local_location{kWildcardLocation};
-};
-
-// Owner-side half of a completion record (design §5.3). The shared kernel
-// holds identity and one-shot facts; everything below belongs to the business
-// data path and never leaks into the gate.
-struct UbWorkers::BusinessRecord {
-    CompletionRecord core;
-    PendingSlice pending;
-    // Full business identity: slice settlement needs it, and the gate's
-    // attempt_key is only an observability/claiming scalar.
-    UbAttemptToken attempt;
-    UbPostPath path;
-    ProbePathKey probe_key;
-    std::shared_ptr<UbEndpoint> endpoint;
-    LocalSegmentPtr local_segment;
-    RemoteSegmentPtr remote_segment;
-    QuotaReservation quota;
-    uint64_t posted_ns{0};
-    uint64_t deadline_ns{0};
-    // F6c: the deadline above came from Request::deadline_ns (it was earlier
-    // than posted + slice_timeout), so the fence is executing the request
-    // deadline rather than a WR budget overrun.
-    bool deadline_from_request{false};
-
-    // ---- W3 pooled ownership (design §5.1) --------------------------------
-    // nullptr means the W2 legacy path: nothing below is touched, and the
-    // member-return code never runs (D-2 mode gate).
-    std::shared_ptr<SendJettyPool> pool;
-    // Handed over exactly once to returnOnce()/retireFaulted() from
-    // onOwners(). A lease still valid at destruction is a responsibility leak
-    // and the pool quarantines the member (diagnostic, not a release path).
-    SliceJettyLease lease;
-    // Identity of the leased member for the lane-scoped drain query. The lease
-    // itself is handed over on the finalize path, so the lane is snapshotted
-    // here while the lease is still valid.
-    PoolLaneKey pooled_lane{};
-    // S1-1: immutable identity snapshot of the leased member, saved before
-    // the record is published. The timeout scan uses it to start the
-    // two-phase retirement (beginAsyncRetire) without touching the lease,
-    // which the completion path may hand over concurrently.
-    PooledLeaseIdentity pooled_identity{};
-    // Context incarnation of the leased member. The lane ledger spans all
-    // Contexts, so pooled_lane.lane_generation alone is ambiguous (INV-ID-3).
-    uint64_t context_incarnation{0};
-    size_t credit_jfc_index{0};
-    uint64_t credit_token{0};
-    // The claim anchor: snapshotted before the lease, compared after it, and
-    // written into core.fault_epoch so business evidence is generation-mapped
-    // (design §5.1/§10.4).
-    uint64_t fault_epoch_snapshot{0};
-    // True while this record owns one task-level K slot (D-6).
-    bool attempt_slot_held{false};
-    // C04: the path-registry load charge this WR holds. Move-only and released
-    // on destruction, i.e. at the same point as the quota release in
-    // onOwners(). Invalid on RC / unpooled RM, where PathLoadLedger is used.
-    UbPathLoadCharge path_charge;
-};
-
 UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
                      std::vector<UbContextPtr> contexts,
                      std::shared_ptr<Topology> local_topology,
@@ -245,7 +142,8 @@ UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
       tombstones_(std::move(tombstones)),
       path_registry_(std::move(path_registry)),
       cached_endpoint_resolver_(std::move(cached_resolver)),
-      cold_resolver_(std::move(cold_resolver)) {
+      cold_resolver_(std::move(cold_resolver)),
+      pooled_plane_(std::make_unique<TentPooledPlane>(*this)) {
     gate_ctx_.retry_timeout_write = params_.retry_timeout_write;
     for (const auto& context : contexts_) {
         if (!context) continue;
@@ -414,6 +312,9 @@ Status UbWorkers::stop() {
         if (!context) continue;
         if (auto pool = context->pooledSendPool()) pool->beginStop();
     }
+    // Core stop closes path publication and makes every later attempt
+    // ineligible; leases still in flight settle as retirements.
+    if (pooled_plane_) pooled_plane_->beginStop();
 
     // Wait for a timeout scan that began before the flag change. scanTimeouts
     // rechecks under this mutex, so no new endpoint can enter the drain set
@@ -511,8 +412,12 @@ Status UbWorkers::stop() {
     for (const auto& record : still_inflight) {
         if (!record || !record->pool || !record->pool->asyncRetireAvailable())
             continue;
-        (void)gate::onTimeout(record->core);
-        registerPooledTimeoutRetire(record);
+        if (record->pooled_core_token != 0 && pooled_plane_) {
+            pooled_plane_->markTimeout(record, true);
+        } else {
+            (void)gate::onTimeout(record->core);
+            registerPooledTimeoutRetire(record);
+        }
     }
     for (const auto& context : contexts_) {
         if (context && context->pooledSendPool() &&
@@ -600,8 +505,13 @@ Status UbWorkers::stop() {
         // (design §6.9). In pooled mode this also settles the lease: an
         // unposted record finalizes, retires its member and releases its
         // credit exactly once.
-        gate::onUnposted(record->core, RecordDropReason::kShutdown, *this,
-                         gate_ctx_);
+        if (record && record->pool && record->pooled_core_token != 0 &&
+            pooled_plane_) {
+            pooled_plane_->settleShutdown(record);
+        } else if (record) {
+            gate::onUnposted(record->core, RecordDropReason::kShutdown, *this,
+                             gate_ctx_);
+        }
     }
     inflight_cv_.notify_all();
 
@@ -1582,6 +1492,10 @@ bool UbWorkers::dispatchCompletion(const Completion& completion, int local_nic,
         // flips a contradicting SUCCESS completion to kLengthMismatch); the
         // counter keeps the W3 D-15 observability seam so a broken provider
         // contract stays visible in the stats snapshot.
+        if (record->pool && record->pooled_core_token != 0 && pooled_plane_) {
+            pooled_plane_->handleCompletion(record, completion, cqe_seen_ns);
+            return true;
+        }
         gate::HandlerRef handler(record->core, *this, gate_ctx_);
         const WrFacts facts = makeWrFacts(completion, record.get());
         if (facts.outcome == CompletionOutcome::kLengthMismatch) {
@@ -3405,314 +3319,16 @@ void UbWorkers::processPendingPooled(
     const ProbePathKey& probe_key, const QuotaReservation& reservation,
     const LocalSegmentRef& local, const ImportedSegmentRef& remote,
     const UbAttemptToken& attempt, const UbPathVersion& path_version) {
-    const size_t length = pending.slice->spec().length;
-    auto pool = pooledPoolFor(endpoint);
-    if (!pool) {
-        // The gate above only calls this with a pool; defensive rollback.
-        endpoint->releaseOutstanding(length);
-        (void)quota_->release(reservation);
+    if (pooled_plane_) {
+        pooled_plane_->submitPooled(pending, worker_index, route, endpoint,
+                                    path, probe_key, reservation, local, remote,
+                                    attempt, path_version);
         return;
     }
-    const DeferEpochs epochs = readDeferEpochs();
-
-    // ④ K (D-6): the task-level concurrency ticket. K exhausted is capacity
-    // pressure, never a failure: no retry is consumed, no path fault is
-    // recorded and no slice is marked failed (W3-IN-3).
-    if (!pending.task->tryAcquireAttemptSlot()) {
-        task_K_wait_.fetch_add(1, std::memory_order_relaxed);
-        endpoint->releaseOutstanding(length);
-        (void)quota_->release(reservation);
-        (void)pending.slice->deferAttempt(attempt);
-        deferPending(pending, DeferReason::kTaskPermit, epochs.task_permit);
-        return;
-    }
-
-    // ⑤ The claim anchor is sampled *before* the lease. Comparing it after the
-    // lease covers the longest window in the attempt (selection -> lease), see
-    // design §8.1 note 2.
-    const uint64_t fault_epoch_snapshot =
-        probe_manager_ == nullptr
-            ? 0
-            : (probe_key.valid() ? probe_manager_->businessFaultEpoch(probe_key)
-                                 : probe_manager_->businessFaultEpoch(path));
-
-    // ⑥ Lease (+ JFC credit). tryLease is non-blocking and already performs the
-    // LIFO scan, the credit reservation and the budget gate, so this side never
-    // keeps a second credit ledger.
-    const PoolKey pool_key = path_version.key.pool.valid()
-                                 ? path_version.key.pool
-                                 : poolKeyFor(endpoint);
-    const AttemptKey attempt_key{reinterpret_cast<uint64_t>(pending.task.get()),
-                                 attempt.slice_id, attempt.attempt};
-    LeaseWithCredit leased;
-    pool_lease_attempts_.fetch_add(1, std::memory_order_relaxed);
-    SpDiag::PerfPoint lease_point(PerfKey::SD_TENT_POOL_LEASE,
-                                 SpDiag::PerfLevel::MODULE);
-    lease_point.Start();
-    const Status lease_status = pool->tryLease(pool_key, attempt_key, leased);
-    lease_point.End(lease_status.ok() ? 0 : -1);
-    if (!lease_status.ok()) {
-        // Quota, endpoint counter and the K slot are already held: undo them in
-        // reverse order before deciding what the attempt becomes.
-        endpoint->releaseOutstanding(length);
-        (void)quota_->release(reservation);
-        pending.task->releaseAttemptSlot();
-        if (lease_status.IsTooManyRequests()) {
-            // D-5: the pooling side returns the same status for "stopping" and
-            // "no capacity", so the verdict is re-read here. A stopped pool
-            // must cancel instead of parking, otherwise the slice would wait
-            // for a wake-up that can never come (RK2).
-            if (pool->stopping()) {
-                pool_stop_rejections_.fetch_add(1, std::memory_order_relaxed);
-                pending.slice->requestCancellation();
-                return;
-            }
-            pool_lease_misses_.fetch_add(1, std::memory_order_relaxed);
-            (void)pending.slice->deferAttempt(attempt);
-            // A return/retire normally bumps this bucket, but a pool whose
-            // member creation keeps failing has no release site at all, so the
-            // wait is bounded as well.
-            deferPending(pending, DeferReason::kPoolIdle, epochs.pool_idle,
-                         deadlineAfter(steadyNowNs(), kTimedDeferNs));
-            return;
-        }
-        // A hard lease error is a real failure: it consumes retry budget like
-        // every other native error.
-        pool_hard_errors_.fetch_add(1, std::memory_order_relaxed);
-        const auto resolution = pending.slice->resolveAttempt(
-            attempt, FAILED, 0, retryableStatus(lease_status));
-        if (resolution == UbAttemptResolution::kRetryScheduled) {
-            enqueueRetry(pending);
-        }
-        return;
-    }
-
-    // ⑦ W3g claim (R-1). The pool synchronizes the verdict with retirement and
-    // stop; the PLM fault epoch remains a separate scalar input.
-    const ClaimDecision claim =
-        claimPost(pool, pool_key, attempt_key, leased, path, probe_key,
-                  fault_epoch_snapshot);
-    if (!claim.claimed()) {
-        switch (claim.closed) {
-            case ClaimClosed::kPoolStopping:
-                claim_rejected_stopping_.fetch_add(1,
-                                                   std::memory_order_relaxed);
-                break;
-            case ClaimClosed::kMemberRetired:
-                claim_rejected_member_.fetch_add(1, std::memory_order_relaxed);
-                break;
-            case ClaimClosed::kGenerationMoved:
-                claim_rejected_generation_.fetch_add(1,
-                                                     std::memory_order_relaxed);
-                break;
-            case ClaimClosed::kErrorEpochMoved:
-                claim_rejected_error_epoch_.fetch_add(
-                    1, std::memory_order_relaxed);
-                break;
-            case ClaimClosed::kNone:
-                break;
-        }
-        if (claim.path_epoch_changed) {
-            claim_after_isolation_.fetch_add(1, std::memory_order_relaxed);
-        }
-        // Reverse order again: credit (bound to the member's JFC) after the
-        // member, then quota, outstanding counter and the K slot. No WR was
-        // posted, so the member is clean and goes straight back to the LIFO
-        // head (design §8.4).
-        if (auto credits = pool->creditLedger()) {
-            credits->release(leased.jfc_index, leased.jfc_credit_token);
-        }
-        (void)pool->returnOnce(std::move(leased.lease), /*gate_passed=*/true);
-        pooled_return_.fetch_add(1, std::memory_order_relaxed);
-        endpoint->releaseOutstanding(length);
-        (void)quota_->release(reservation);
-        pending.task->releaseAttemptSlot();
-        (void)pending.slice->deferAttempt(attempt);
-        // Bounded re-evaluation, see the health-screen comment above: the PLM
-        // cannot bump this bucket without a second wake seam (R-1 territory).
-        deferPending(pending, DeferReason::kPathUnavailable, epochs.path,
-                     deadlineAfter(steadyNowNs(), kTimedDeferNs));
-        return;
-    }
-
-    // ⑧ Record + commit. The record owns the lease and the credit token from
-    // here on, so every exit below (including a late CQE, a timeout fence and
-    // shutdown) releases them through onOwners() exactly once.
-    auto record = makeRecord(pending, endpoint, path, probe_key, reservation,
-                             local, remote, attempt);
-    record->pool = pool;
-    record->pooled_lane = leased.lease.lane();
-    // S1-1: save the immutable identity before the record is published, so
-    // the timeout scan never has to read the lease itself.
-    record->pooled_identity = leased.identity;
-    record->lease = std::move(leased.lease);
-    record->credit_jfc_index = leased.jfc_index;
-    record->credit_token = leased.jfc_credit_token;
-    record->fault_epoch_snapshot = fault_epoch_snapshot;
-    record->attempt_slot_held = true;
-    // Business evidence becomes generation-mapped, which is what removes
-    // probe_evidence_unmapped (design §10.4).
-    record->core.fault_epoch = fault_epoch_snapshot;
-
-    // C04: take the path-layer load charge before the commit linearization
-    // point, so a path that paused or faulted between selection and here never
-    // produces a posted WR. The charge is move-only and its destructor
-    // releases the counters, so every rollback below is automatically balanced.
-    if (path_registry_ != nullptr && path_version.key.pool.valid()) {
-        UbPathLoadCharge charge;
-        UbPathChargeDisposition charge_disposition =
-            UbPathChargeDisposition::kNotEligible;
-        const Status charge_status = path_registry_->tryCharge(
-            path_version, length, 1, charge, charge_disposition);
-        if (!charge_status.ok() ||
-            charge_disposition != UbPathChargeDisposition::kCharged) {
-            SliceJettyLease lease = std::move(record->lease);
-            if (auto credits = pool->creditLedger()) {
-                credits->release(record->credit_jfc_index,
-                                 record->credit_token);
-            }
-            (void)pool->returnOnce(std::move(lease), /*gate_passed=*/true);
-            pooled_return_.fetch_add(1, std::memory_order_relaxed);
-            endpoint->releaseOutstanding(length);
-            (void)quota_->release(reservation);
-            pending.task->releaseAttemptSlot();
-            if (!charge_status.ok()) {
-                const auto resolution = pending.slice->resolveAttempt(
-                    attempt, FAILED, 0, retryableStatus(charge_status));
-                if (resolution == UbAttemptResolution::kRetryScheduled) {
-                    enqueueRetry(pending);
-                }
-                return;
-            }
-            // kDeferred (cold target) / kNotEligible (paused, faulted,
-            // superseded): the attempt never crossed the boundary, so the
-            // slice is re-planned rather than failed.
-            (void)pending.slice->deferAttempt(attempt);
-            deferPending(pending, DeferReason::kPathUnavailable, epochs.path,
-                         deadlineAfter(steadyNowNs(), kTimedDeferNs));
-            return;
-        }
-        record->path_charge = std::move(charge);
-    }
-
-    if (!pending.slice->tryCommitPost(attempt, record->posted_ns)) {
-        // Cancellation won the linearization point: no WR crossed, so every
-        // owner is released and the slice is already terminal. No defer here.
-        SliceJettyLease lease = std::move(record->lease);
-        if (auto credits = pool->creditLedger()) {
-            credits->release(record->credit_jfc_index, record->credit_token);
-        }
-        (void)pool->returnOnce(std::move(lease), /*gate_passed=*/true);
-        pooled_return_.fetch_add(1, std::memory_order_relaxed);
-        endpoint->releaseOutstanding(length);
-        (void)quota_->release(reservation);
-        pending.task->releaseAttemptSlot();
-        return;
-    }
-    record->core.post_claimed.store(true, std::memory_order_release);
-
-    // ⑨ publish + ⑩ post. The record is visible before the native call because
-    // a completion may legally arrive first.
-    WorkRequest work =
-        makeWorkRequest(pending, route, record->core.token, local, remote);
-    {
-        gate::HandlerRef post_handler(record->core, *this, gate_ctx_);
-        {
-            std::lock_guard<std::mutex> lock(records_mutex_);
-            records_.emplace(record->core.token, record);
-            if (record->pool && record->pooled_lane.lane_generation != 0) {
-                // D5: a zero incarnation would create a key shared by every
-                // Context. It is unreachable for a pooled record (the endpoint
-                // always owns a Context), so count it rather than alias it.
-                if (record->context_incarnation == 0) {
-                    pooled_lane_ref_unmapped_.fetch_add(
-                        1, std::memory_order_relaxed);
-                } else {
-                    ++pooled_lane_refs_[LaneRefKey{
-                        record->context_incarnation,
-                        record->pooled_lane.lane_generation}];
-                }
-            }
-        }
-        gate_ctx_.stats.record_published.fetch_add(1,
-                                                   std::memory_order_relaxed);
-        // The registry charge already accounts for this WR; only the legacy
-        // ledger paths (RC / unpooled RM / pool-less) double-entry here.
-        if (!record->path_charge.valid()) path_load_.onPublish(path, length);
-
-        const auto member = record->lease.member();
-        JettyPtr jetty = member ? member->jetty : nullptr;
-        size_t posted_count = 0;
-        PostAcceptance acceptance = PostAcceptance::kNotAccepted;
-        Status status;
-        // Anchor the pollers' idle-spin window (yuanhao-1113).
-        last_post_ns_.store(record->posted_ns, std::memory_order_relaxed);
-        if (!jetty) {
-            status = Status::InternalError(
-                "UB pooled send Jetty is unavailable" LOC_MARK);
-        } else if (endpoint->rmMode()) {
-            // RM: the WR carries the peer target explicitly; the leased member
-            // is never bound to a remote Jetty. The target slot follows the
-            // posting lane, not the member's JFC rotation index - the rotation
-            // index is a pool-internal detail unrelated to the peer's Jetty
-            // topology (review M6).
-            const size_t target_slot =
-                worker_index % std::max<size_t>(1, endpoint->jettyCount());
-            work.target = endpoint->rmTarget(target_slot);
-            if (!work.target) {
-                // Never post an RM WR without a valid target: the adapter would
-                // otherwise build a WR with no remote Jetty.
-                status = Status::InternalError(
-                    "UB RM endpoint has no imported target for this "
-                    "slot" LOC_MARK);
-            }
-        }
-        if (status.ok() && jetty) {
-            // C02 / T-10: one pooled attempt is exactly one single-WR post.
-            // postOne never splits it into multiple posts and never
-            // substitutes a second target; legacy keeps the vector post.
-            const PostResult posted = adapter_->postOne(jetty, work);
-            status = posted.status;
-            posted_count = posted.posted_count;
-            acceptance = posted.acceptance;
-        }
-        if (record->pending.task && record->pending.task->traceEnabled()) {
-            record->pending.slice->notePostReturned(steadyNowNs());
-        }
-        logChipBinding(pending, route, worker_index, path, work, jetty,
-                       posted_count, status);
-        if (posted_count > 1) {
-            LOG_EVERY_N(WARNING, 100)
-                << "UB adapter reported an impossible posted_count "
-                << posted_count << " for one WR; token " << record->core.token
-                << " drains until a fence proves responsibility";
-        }
-        if (acceptance == PostAcceptance::kAccepted) {
-            rail_monitor_->registerPath(path);
-            if (!status.ok()) {
-                LOG_EVERY_N(WARNING, 1000)
-                    << "UB post returned an error after accepting the WR: "
-                    << status.ToString();
-            }
-        }
-        // Observation only: how often the claim window actually leaked a post
-        // onto a path that had just been isolated (design §8.2, RK1 urgency).
-        if (probe_manager_ != nullptr) {
-            const uint64_t current =
-                probe_key.valid()
-                    ? probe_manager_->businessFaultEpoch(probe_key)
-                    : probe_manager_->businessFaultEpoch(path);
-            if (current != fault_epoch_snapshot) {
-                post_on_isolated_path_.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        gate::onPostReturn(
-            record->core,
-            PostReturn{acceptance,
-                       acceptance == PostAcceptance::kAccepted ? length : 0,
-                       retryableStatus(status)},
-            gate_ctx_);
-    }
+    // Defensive fallback when the adapter was not constructed.
+    const size_t length = pending.slice ? pending.slice->spec().length : 0;
+    endpoint->releaseOutstanding(length);
+    (void)quota_->release(reservation);
 }
 
 void UbWorkers::setControlExecutor(std::shared_ptr<ControlExecutor> executor) {
@@ -4380,18 +3996,26 @@ void UbWorkers::scanTimeouts() {
                 1, std::memory_order_relaxed);
             continue;
         }
-        if (record->pool) {
-            // S1-2 pooled branch: only the claim + registration section is
-            // covered by the short registration lock; it never covers a
-            // provider call (there is none) and never waits on hardware.
+        if (record->pool && record->pooled_core_token != 0 && pooled_plane_) {
+            // S1-2 pooled branch: the adapter marks the deadline evidence and
+            // asks the core to schedule the provider-verifiable drain. Only
+            // the short registration lock is held; no provider call happens
+            // on the scan thread.
             {
                 std::lock_guard<std::mutex> retire_lock(pooled_retire_mutex_);
                 if (!timeout_scans_enabled_.load(std::memory_order_acquire)) {
                     return;
                 }
-                // One-shot mark. The fault side effects stay unclaimed until
-                // there is evidence: a revoked timeout must not swallow the
-                // real fault (IN-11).
+                pooled_plane_->markTimeout(record, false);
+            }
+            continue;
+        }
+        if (record->pool) {
+            {
+                std::lock_guard<std::mutex> retire_lock(pooled_retire_mutex_);
+                if (!timeout_scans_enabled_.load(std::memory_order_acquire)) {
+                    return;
+                }
                 if (!gate::onTimeout(record->core)) continue;
                 registerPooledTimeoutRetire(record);
             }
@@ -4487,6 +4111,10 @@ void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
     // critical section: if a drained completion already claimed and disposed
     // of the record, this proof must not release the owners again (IN-4).
     // onOwners erases only after handler and resource settlement.
+    if (record->pool && record->pooled_core_token != 0 && pooled_plane_) {
+        pooled_plane_->onFenceProven(record);
+        return;
+    }
     gate::onFenceProven(record->core, *this, gate_ctx_);
 }
 
@@ -4580,6 +4208,10 @@ bool UbWorkers::settleDrainedWr(const Completion& completion,
     if (probe_manager_ != nullptr && isProbeToken(completion.token)) {
         // Namespace first, exactly like dispatchCompletion().
         (void)probe_manager_->onProbeCompletion(completion);
+        return true;
+    }
+    if (record->pool && record->pooled_core_token != 0 && pooled_plane_) {
+        (void)pooled_plane_->handleCompletion(record, completion, 0);
         return true;
     }
     gate::HandlerRef handler(record->core, *this, gate_ctx_);

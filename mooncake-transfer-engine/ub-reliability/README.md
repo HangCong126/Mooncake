@@ -1,0 +1,101 @@
+# Physical pooled UB host interface
+
+`include/ub_reliability/pooled_host_api.h` is the common C++ entry for a
+physical, non-bonding, pooled **send** path. `ub_reliability_portable` builds it
+without TENT, YLT, SPDK, JSON, RPC or native URMA headers. The interface is
+usable by the three hosts through their own `PooledHost` implementations.
+
+The current `ub_reliability` target still contains the TENT device, workers,
+native pool and active probe implementation. It links the portable target and
+routes its TENT pooled data path through `PooledReliability` via
+`tent/src/transport/ub/pooled/tent_pooled_plane.{h,cpp}`. RC and unpooled RM
+records keep the legacy completion gate. YLT and SPDK are not integrated
+today.
+
+## Boundary
+
+| Owner | Responsibilities |
+| --- | --- |
+| Host adapter | Verify physical device and peer identity; publish legal candidate paths; exchange full native descriptors; own business quotas, WR layout, native post/poll, buffers and business retry. |
+| Native pool adapter | Acquire a send Jetty and JFC credit, perform the pool's final `claimPost` gate, maintain native drain evidence and apply `LeaseDisposition`. It stays pinned in `Lease::pin` until settlement. |
+| Portable core | Reject unverified and stale path publications, rank healthy host-approved candidates, assign a token before post, retain acceptance/CQE/fence evidence, and decide once whether a lease may return or must retire. |
+
+`PooledHost::tryLease` and `claimPost` are separate because the latter must
+re-read the pool's error epoch immediately before native post. A fault arriving
+after the final gate marks the attempt faulted; it cannot return to the pool.
+Host callbacks run outside core locks. A host implementation must not throw
+from `tryLease`, `claimPost`, `releaseUnused` or `requestFence`. If `post` throws,
+the core records unknown acceptance and requires a verified fence.
+
+## Call sequence
+
+1. The adapter validates the provider's physical identity and publishes each
+   path with a stable `PathId`, nonzero generation and monotonically increasing
+   evidence epoch. An unverified physical path is rejected. Probe recovery may
+   publish a healthy state with a newer evidence epoch; changing the resource
+   generation faults older in-flight attempts.
+2. The host creates one `Request` per native send WR. It supplies only paths
+   that its control plane, topology, memory registration and peer access rules
+   allow. `rankPaths` filters faulted/stale paths and applies the existing
+   `PathScore` order. `submit` attempts leases in that order.
+3. `submit` obtains a lease, calls the pool's `claimPost`, registers an
+   `AttemptToken`, then calls `post`. A CQE may arrive during `post`; it is
+   attributed to the already registered token. `post` reports one of
+   `kAccepted`, `kNotAccepted` or `kUnknown`. The adapter may use
+   `kNotAccepted` only with proof of zero native acceptance.
+4. The host poller calls `onHandlerEnter`, `onCompletion` and `onHandlerExit`
+   for a real business CQE. Control markers are never passed as business
+   completions. A reported completion length must equal `Request::length`.
+   An unreported length succeeds only when the adapter set
+   `LengthPolicy::kSuccessImpliesFullLength` from a verified native contract;
+   otherwise it is a failed attempt and the lane retires.
+5. After the poll batch, the host calls `tryFinalize`. The returned
+   `Settlement` transfers the pinned lease to the host. It applies return or
+   permanent retire, releases its quota and credit once, then delivers the
+   logical result. A missing settlement means the host retains all resources.
+   A `kReturn` verdict is conditional: the native pool rechecks its current
+   stop/error epoch while applying it and retires a stale member.
+6. If `needsFence` is true, the host calls `requestFence`. The callback starts
+   its native flush/drain operation. Only a provider-proven end of DMA and
+   completion responsibility permits `onFence`. A failed request can be
+   retried. `beginStop` closes new submissions; the host advances fences and
+   settlements until `openAttempts` is empty before destroying contexts,
+   pollers, callbacks or borrowed buffers.
+
+| Evidence at finalization | Execution | Lease action |
+| --- | --- | --- |
+| Proven zero acceptance, no real CQE | Not executed | Return if pool remains open and path unfaulted; otherwise retire |
+| Accepted, one successful CQE with valid length evidence | Succeeded | Return if pool remains open and path unfaulted; otherwise retire |
+| Accepted, one failed or wrong-length CQE | Failed | Retire |
+| Unknown acceptance, contradictory or duplicate CQE, or accepted WR without CQE during drain | Unknown after fence | Retire |
+
+The host must finish dispatching the current poll batch before calling
+`tryFinalize`; otherwise a duplicate CQE from that batch could arrive after a
+lease has already returned. A later CQE is counted by `lateCompletions` and
+must also be routed through the native pool's tombstone/quarantine path.
+
+## Adapters
+
+| Host | `Request` and `post` | Required adapter work |
+| --- | --- | --- |
+| TENT | One UB slice WR; `UrmaAdapter` posts READ/WRITE and `UbWorkers` dispatches CQEs. | `TentPooledPlane` maps the existing `SendJettyPool` lease/claim, quota/credit/K-slot accounting and `JettyDrainController` fence to this contract. Move `Device`, `UbWorkers`, TENT configuration and bootstrap RPC into `tent_xport_ub` so the full reusable pool target can drop `tent_common`. |
+| YLT URMA RPC | One SEND WR; its socket/coroutine remains the owner of request completion. | Supply a SEND-capable pool profile, receive credit and peer bootstrap, map provider post acceptance and CQEs, and keep coroutine/buffers alive through settlement. Its transport is fetched in `FindYLT.cmake`, so adapter code belongs with that transport. |
+| SPDK NVMe/URMA | One NVMe command on a qpair; qpair/poll group owns callback threading. | Integrate at the SPDK URMA transport boundary, expose a verified per-command acceptance and fence contract, and map the qpair's native resources to `Lease`. The Store's `SpdkInitiator` wrapper cannot infer Jetty ownership or safe retirement from a command return code alone. |
+
+An adapter whose provider cannot prove a required drain fence must retain the
+lease and fail closed on unknown acceptance or shutdown. SEND receive-side
+resources remain host-owned; this interface pools the sending Jetty only.
+
+## Build and verification
+
+The standalone test target `ub_reliability_host_api_test` compiles and links
+only `ub_reliability_portable`. It covers physical-path rejection, ranking,
+inline CQE, zero-acceptance rollback, duplicate and contradictory CQEs,
+faulted generations, unknown acceptance, fence and stop. The target can also
+be compiled directly with a C++20 compiler and the module's `include` path.
+
+The TENT pooled submit/poll path now routes through this interface and the
+TENT integration tests cover its behavior. Remaining migration work is the
+separate YLT and SPDK adapters and their native integration tests. The current
+target split keeps the portable API independently consumable while those
+migrations proceed.
