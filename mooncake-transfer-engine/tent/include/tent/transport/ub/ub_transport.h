@@ -24,7 +24,6 @@ class Device;
 namespace mooncake::tent {
 
 namespace ub {
-class UrmaAdapter;
 class ProbePeerDescriptorSource;
 }  // namespace ub
 

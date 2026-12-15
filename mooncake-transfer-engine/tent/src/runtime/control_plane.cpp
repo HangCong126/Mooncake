@@ -413,7 +413,8 @@ inline void from_json(const json& j, Request& r) {
 Status ControlClient::delegate(const std::string& server_addr,
                                const Request& request) {
     std::string request_raw, response_raw;
-    json j = request;
+    json j;
+    to_json(j, request);
     request_raw = j.dump();
     CHECK_STATUS(
         tl_rpc_agent.call(server_addr, Delegate, request_raw, response_raw));
@@ -424,7 +425,8 @@ Status ControlClient::delegate(const std::string& server_addr,
 void ControlClient::delegateAsync(const std::string& server_addr,
                                   const Request& request,
                                   DelegateCallback callback) {
-    json j = request;
+    json j;
+    to_json(j, request);
     std::string request_raw = j.dump();
     tl_rpc_agent.callAsync(
         server_addr, Delegate, request_raw,
@@ -1080,7 +1082,8 @@ void ControlService::onProbe(const std::string_view& request,
 
 void ControlService::onDelegate(const std::string_view& request,
                                 std::string& response) {
-    Request user_request = json::parse(std::string(request)).get<Request>();
+    Request user_request;
+    from_json(json::parse(std::string(request)), user_request);
     auto status = impl_->transferSync({user_request});
     if (!status.ok()) response = status.ToString();
 }

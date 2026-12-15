@@ -37,12 +37,18 @@
 #include "ub_reliability/native_budget.h"
 #include "ub_reliability/pool_key.h"
 #include "ub_reliability/tombstone.h"
-#include "ub_reliability/urma_adapter.h"
+#include "ub_reliability/provider_adapter.h"
 
 // Regression-test friendship for the double-return guard (INV04).
 class UbSendJettyPoolTest_DoubleReturnRejected_Test;
 
 namespace mooncake::tent::ub {
+
+using mooncake::ub_reliability::provider::ContextPtr;
+using mooncake::ub_reliability::provider::DeleteOutcome;
+using mooncake::ub_reliability::provider::JettyOptions;
+using mooncake::ub_reliability::provider::JettyPtr;
+using mooncake::ub_reliability::provider::UrmaAdapter;
 
 // PoolKey / AttemptKey / PoolLaneKey live in pool_key.h so the asynchronous
 // drain controller can share the exact identities without including this

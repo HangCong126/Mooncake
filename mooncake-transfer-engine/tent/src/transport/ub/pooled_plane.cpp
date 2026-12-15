@@ -293,9 +293,17 @@ void PooledPlane::submitPooled(
             << status.ToString();
     };
 
-    // Publish the verified physical path before entering the core so its own
-    // eligibility and generation checks see the current endpoint incarnation.
-    publishEligible(path);
+    // Mirror the current probe gate at the final pooled admission point.
+    // Selection may have happened before a fault isolated this path.
+    const bool path_usable = workers_.probe_manager_ == nullptr ||
+        (probe_key.valid()
+             ? workers_.probe_manager_->businessPathUsable(probe_key)
+             : workers_.probe_manager_->businessPathUsable(path));
+    if (path_usable) {
+        publishEligible(path);
+    } else {
+        publishFaulted(path);
+    }
     ub_reliability::Candidate candidate;
     if (pathIdFor(path, candidate.id)) {
         candidate.generation = path.endpoint_generation;

@@ -8,22 +8,29 @@ the pooled send lane itself (Jetty pool lease, shared-JFC credit, post-right
 claim and provider-verifiable async drain) is a module capability exposed via
 `PooledLanePool` and implemented by `JettyLaneService`.
 
-The module owns three build layers. `ub_reliability_portable` holds the
+The build has a portable contract and a pooled implementation. `ub_reliability_portable` holds the
 `PooledReliability` host contract plus `Status` (`ub_reliability/status.h`,
 with `mooncake::tent::Status` kept as a compatibility alias). The reusable
 `ub_reliability_pool` target holds `SendJettyPool`, `JfcCreditLedger`,
-`JettyDrainController`, `JettyLaneService` and the URMA provider adapter; its
-public headers include no `tent/*` header and it does not link `tent_common`,
-so YLT and SPDK hosts can link it directly. The full `ub_reliability` target
-adds the device, workers, pooled plane (`pooled_plane.{h,cpp}`), probe and
-bootstrap implementation; it includes no `tent/*` header and links only the
-two targets above plus generic logging/diagnostics libraries, not
-`tent_common`. A host (TENT, YLT, SPDK) adapts its own topology, segment
+`JettyDrainController` and `JettyLaneService`; it does not link `tent_common`.
+Its headers consume the provider-neutral adapter contract in
+`ub_reliability/provider_adapter.h` (`mooncake::ub_reliability::provider::
+UrmaAdapter` and its request/handle vocabulary), with no bonding policy
+declarations in that include closure. TENT's bonding extension stays in the
+legacy `ub_reliability/urma_adapter.h` compatibility header. YLT and SPDK
+still need their own provider adapters before they can reuse this target.
+TENT's `tent_ub_native_adapter`
+owns the real URMA implementation, including the existing BONDP branches.
+`tent_ub_runtime` compiles the current device, workers, pooled plane
+(`pooled_plane.{h,cpp}`), probe and bootstrap sources from TENT's transport
+directory. Those mixed legacy sources still contain RC, unpooled RM and
+bonding behavior and are not part of the reusable pool target. A host
+(TENT, YLT, SPDK) adapts its own topology, segment
 directory and config store to `UbTopologyView`/`UbSegmentView`/
 `UbSegmentLookup`/`UbConfigView` and publishes its local segment through
 `UbSegmentEditor`; TENT's adapters live in
 `tent/include/tent/transport/ub/ub_probe_views.h`. TENT's pooled data path
-enters `PooledReliability` through the module-owned `PooledPlane`. RC and
+enters `PooledReliability` through TENT's `PooledPlane`. RC and
 unpooled RM records keep the legacy completion gate. YLT and SPDK are not
 integrated today.
 
@@ -112,21 +119,23 @@ faulted generations, unknown acceptance, fence and stop. The target can also
 be compiled directly with a C++20 compiler and the module's `include` path
 (`src/pooled_host_api.cpp` + `src/status.cpp`).
 
-`ub_reliability_pool` depends only on `ub_reliability_portable`, the URMA
-provider headers/library and generic logging/diagnostics libraries. Its
-headers were checked to compile without any `tent/include` path, and the pool
-sources can be partially linked without unresolved TENT symbols. The probe
+`ub_reliability_pool` depends on `ub_reliability_portable` and generic
+logging/diagnostics libraries. The pool sources compile without TENT runtime
+or BONDP implementation symbols, and the pool headers use the provider-neutral
+adapter contract rather than TENT's bonding extension header. The probe
 topology layer (`probe_types.h`, `probe_peer_registry.h`, `probe_topology.h`)
 likewise includes no TENT header: `types.h` defines the module-owned `NicId`,
 `SegmentID` and host-neutral `UbTopologyView` / `UbSegmentView` interfaces.
-`ub_reliability` builds the device, workers, pooled plane, probe and bootstrap
-sources without any `tent/include` path and without `tent_common`; TENT's
+`tent_ub_runtime` builds the device, workers, pooled plane, probe and bootstrap
+sources; TENT's
 host-only pieces (`DeviceHost` over `ControlService`, `Topology`/`SegmentDesc`/
-`Config` adapters and bootstrap RPC) live in `tent_xport_ub`. Bonding/BONDP
-code is deliberately untouched and remains a parallel path; the reliability
-module neither modifies nor relies on it. The TENT pooled submit/poll path
-routes through this interface and the TENT integration tests cover its
-behavior. Remaining migration work is the separate YLT and SPDK adapters and
-their native integration tests. The current target split keeps the portable
-API, pooled lane core and full device/worker implementation independently
-usable without TENT headers or libraries while those migrations proceed.
+`Config` adapters and bootstrap RPC) live in `tent_xport_ub`. The native
+BONDP implementation is compiled by TENT's adapter target with no logic
+changes. Legacy TENT-facing headers (including the `urma_adapter.h`
+compatibility header with bonding policy declarations and the pool headers'
+own `mooncake::tent::ub` namespace) remain physically under `ub-reliability`
+for later naming/layout cleanup. The TENT pooled submit/poll path routes
+through this interface and the TENT integration tests cover its behavior.
+Remaining migration work is the separate YLT and SPDK adapters with their
+native integration tests. The portable API and provider-neutral pool contract
+are independently usable today.

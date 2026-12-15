@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ub_reliability/post_acceptance.h"
 #include "ub_reliability/reliable_device.h"
 
 namespace mooncake::ub_reliability {
@@ -24,7 +25,6 @@ using AttemptToken = uint64_t;
 
 enum class PathHealth : uint8_t { kEligible, kFaulted };
 enum class Operation : uint8_t { kRead, kWrite, kSend };
-enum class PostAcceptance : uint8_t { kNotAccepted, kAccepted, kUnknown };
 enum class Execution : uint8_t { kNotExecuted, kSucceeded, kFailed, kUnknown };
 enum class LeaseDisposition : uint8_t { kReturn, kRetire };
 enum class LengthPolicy : uint8_t {
@@ -122,6 +122,8 @@ class PooledHost {
                                 const Lease& lease) = 0;
     // Undo host-side business reservations (task permit/outstanding/quota,
     // business defer/retry) after the lane service returned an unused lease.
+    // submit stops trying candidates after this callback; those request-level
+    // reservations are no longer valid for a later native post.
     // Must not release the pooled lane itself: the core already called
     // PooledLanePool::releaseUnused().
     virtual void abandonAttempt(const Request& request) = 0;

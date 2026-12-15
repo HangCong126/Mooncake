@@ -511,7 +511,7 @@ struct Device::Impl {
         // The bonding policy must be in place before the first Context opens.
         // Business and probe contexts share this adapter, so one application
         // point covers both.
-        adapter->setBondingOptions(params.bonding);
+        ub::configureBonding(adapter, params.bonding);
 
         if (!adapter_initialized) {
             auto init_status = adapter->initialize();

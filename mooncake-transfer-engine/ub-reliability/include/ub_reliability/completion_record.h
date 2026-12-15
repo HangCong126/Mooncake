@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <string>
 
+#include "ub_reliability/post_acceptance.h"
 #include "ub_reliability/types.h"
 
 namespace mooncake::tent::ub {
@@ -58,17 +59,14 @@ enum class RecordKind : uint8_t {
     kProbe = 1,
 };
 
-// Three-state post acceptance (interface 5). W3 sources it from the adapter's
-// real tristate result through classifyPostAcceptance() (urma_adapter.h, D-12);
-// the W2 heuristic that inferred it from posted_count is gone. kUnknown is
-// produced by a self-contradictory adapter; such a record is never released on
-// a guess - it drains until a fence proves that responsibility ended
-// (upstream §1.2.4 "Unknown 交排空").
-enum class PostAcceptance : uint8_t {
-    kNotAccepted = 0,
-    kAccepted = 1,
-    kUnknown = 2,
-};
+// Three-state post acceptance (interface 5), shared with the provider adapter
+// through the host-neutral contract. W3 sources it from the adapter's real
+// tristate result through classifyPostAcceptance() (urma_adapter.h, D-12); the
+// W2 heuristic that inferred it from posted_count is gone. kUnknown is produced
+// by a self-contradictory adapter; such a record is never released on a guess -
+// it drains until a fence proves that responsibility ended (upstream §1.2.4
+// "Unknown 交排空").
+using ub_reliability::PostAcceptance;
 
 // Result category carried by a real completion. Mirrors the adapter's
 // CompletionCategory so the shared kernel does not depend on urma_adapter.h;

@@ -284,6 +284,23 @@ void testUnreportedLengthNeedsProviderProof() {
            settled->lease_disposition == rel::LeaseDisposition::kReturn);
 }
 
+void testAbandonStopsCandidateFallback() {
+    rel::PooledReliability core;
+    expect(core.publishPath({13, 1, 1, true,
+                             rel::PathHealth::kEligible}));
+    expect(core.publishPath({14, 1, 1, true,
+                             rel::PathHealth::kEligible}));
+    FakeHost host(core);
+    host.claim_ok = false;
+    std::vector<rel::Candidate> paths{candidate(13, 1, 0),
+                                       candidate(14, 1, 1)};
+    const auto result = core.submit(paths,
+                                    {22, 64, rel::Operation::kWrite}, host);
+    expect(result.code == rel::SubmitCode::kUnavailable);
+    expect(host.lease_calls == 1 && host.posts == 0 &&
+           host.unused_releases == 1 && host.abandoned_attempts == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -294,4 +311,5 @@ int main() {
     testFaultBetweenSelectionAndPost();
     testFenceRetryAndHandlerLifetime();
     testUnreportedLengthNeedsProviderProof();
+    testAbandonStopsCandidateFallback();
 }

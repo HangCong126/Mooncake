@@ -21,7 +21,6 @@
 #include "ub_reliability/types.h"
 
 namespace mooncake::tent::ub {
-class UrmaAdapter;
 class ProbePeerDescriptorSource;
 class ProbeResourceProvider;
 class ProbePoster;

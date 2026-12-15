@@ -44,9 +44,13 @@
 #include "ub_reliability/control_executor.h"
 #include "ub_reliability/pool_key.h"
 #include "ub_reliability/tombstone.h"
-#include "ub_reliability/urma_adapter.h"
+#include "ub_reliability/provider_adapter.h"
 
 namespace mooncake::tent::ub {
+
+using mooncake::ub_reliability::provider::Completion;
+using mooncake::ub_reliability::provider::JettyPtr;
+using mooncake::ub_reliability::provider::UrmaAdapter;
 
 // Observable stage of one drain entry (design §5.1). kFlushing means "waiting
 // for the current epoch's flush-done marker"; kDraining means "marker seen,

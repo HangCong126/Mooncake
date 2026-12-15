@@ -11,6 +11,8 @@
 #include <glog/logging.h>
 
 namespace mooncake::tent::ub {
+
+using mooncake::ub_reliability::provider::EntityMarkerKind;
 namespace {
 
 uint64_t steadyNowNs() {

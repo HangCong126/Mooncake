@@ -400,7 +400,8 @@ Status MpcommTransport::ensurePeerConnected(SegmentID target_id,
 
     // The segment name serves as the remote host_id
     const std::string remote_host_id = desc->name;
-    const auto &mem_desc = desc->getMemory();
+    const auto& mem_desc =
+        static_cast<const MemorySegmentDesc&>(desc->getMemory());
 
     std::string advertised_addr;
     int advertised_port = 0;

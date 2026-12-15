@@ -88,7 +88,7 @@ SubmitResult PooledReliability::submit(std::span<const Candidate> candidates,
         if (!leased->valid()) {
             lane_pool->releaseUnused(std::move(*leased));
             host.abandonAttempt(request);
-            continue;
+            return {SubmitCode::kUnavailable, 0, 0};
         }
         bool still_eligible = false;
         {
@@ -98,12 +98,12 @@ SubmitResult PooledReliability::submit(std::span<const Candidate> candidates,
         if (!still_eligible) {
             lane_pool->releaseUnused(std::move(*leased));
             host.abandonAttempt(request);
-            continue;
+            return {SubmitCode::kUnavailable, 0, 0};
         }
         if (!lane_pool->claimPost(path, *leased)) {
             lane_pool->releaseUnused(std::move(*leased));
             host.abandonAttempt(request);
-            continue;
+            return {SubmitCode::kUnavailable, 0, 0};
         }
         AttemptToken token = 0;
         Lease post_lease;
@@ -124,7 +124,7 @@ SubmitResult PooledReliability::submit(std::span<const Candidate> candidates,
         if (token == 0) {
             lane_pool->releaseUnused(std::move(*leased));
             host.abandonAttempt(request);
-            continue;
+            return {SubmitCode::kUnavailable, 0, 0};
         }
         // Registration precedes native post, so an inline CQE finds its token.
         PostAcceptance acceptance = PostAcceptance::kUnknown;

@@ -2047,7 +2047,9 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
                 if (hp_tcp_config.enabled && idxs.size() > 1 &&
                     target_desc->type == SegmentType::Memory) {
                     const auto* encoded =
-                        target_desc->getMemory().getTransportAttrs(HP_TCP);
+                        static_cast<const MemorySegmentDesc&>(
+                            target_desc->getMemory())
+                            .getTransportAttrs(HP_TCP);
                     HighPerformanceTcpEndpointAttr endpoint;
                     if (encoded && DecodeHighPerformanceTcpEndpointAttr(
                                        *encoded, &endpoint)

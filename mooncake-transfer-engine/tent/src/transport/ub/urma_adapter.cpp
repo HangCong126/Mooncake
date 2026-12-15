@@ -1468,7 +1468,7 @@ Status releaseTypedHandle(std::shared_ptr<Base>& handle, const char* name) {
     return Status::OK();
 }
 
-class RealUrmaAdapter final : public UrmaAdapter {
+class RealUrmaAdapter final : public BondingUrmaAdapter {
    public:
     bool available() const noexcept override { return true; }
     uint32_t nativeApiVersion() const noexcept override {

@@ -9,14 +9,17 @@
 #include <string>
 #include <unordered_map>
 
+#include "ub_reliability/post_acceptance.h"
 #include "ub_reliability/status.h"
 #include "ub_reliability/send_jetty_pool.h"
 
 namespace mooncake::tent::ub {
 
-// PostAcceptance comes from urma_adapter.h (kAccepted / kNotAccepted /
-// kUnknown). The gate consumes the classification normalized at the post
-// boundary (D04) and maps it onto resource responsibility.
+using ub_reliability::PostAcceptance;
+
+// PostAcceptance comes from the shared post-acceptance contract (kAccepted /
+// kNotAccepted / kUnknown). The gate consumes the classification normalized at
+// the post boundary (D04) and maps it onto resource responsibility.
 
 // Execution verdict produced by the gate (C07).
 enum class ExecutionOutcome : uint8_t {

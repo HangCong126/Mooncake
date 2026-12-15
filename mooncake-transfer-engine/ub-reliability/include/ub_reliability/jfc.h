@@ -11,9 +11,13 @@
 #include <vector>
 
 #include "ub_reliability/status.h"
-#include "ub_reliability/urma_adapter.h"
+#include "ub_reliability/provider_adapter.h"
 
 namespace mooncake::tent::ub {
+
+using mooncake::ub_reliability::provider::Completion;
+using mooncake::ub_reliability::provider::JfcPtr;
+using mooncake::ub_reliability::provider::UrmaAdapter;
 
 // TENT-facing completion queue.  Native JFC handles stay behind the adapter;
 // this object only adds stable ownership and transport telemetry.

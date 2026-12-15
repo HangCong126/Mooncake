@@ -5,7 +5,7 @@
 
 #include "ub_reliability/status.h"
 
-namespace mooncake::tent::ub {
+namespace mooncake::ub_reliability::provider {
 
 // T-13 / C02: a version-isolated statement of what the provider build
 // actually guarantees. The contract binds the native stack identity
@@ -103,4 +103,4 @@ struct ProviderContract {
     return Status::OK();
 }
 
-}  // namespace mooncake::tent::ub
+}  // namespace mooncake::ub_reliability::provider
