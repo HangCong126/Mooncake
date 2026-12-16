@@ -142,15 +142,28 @@ TEST_P(ReliableTransport, TransportSplitsReadWriteAndAggregatesShortTail) {
     EXPECT_TRUE(transport.uninstall().ok());
     control.reset();
     const size_t skipped = GetParam() ? 1 : 0;
-    ASSERT_EQ(fake::state.calls.size(), 6u + skipped);
-    ASSERT_EQ(fake::state.lengths.size(), 6u);
+    // The probe uses a dedicated one-byte WRITE. Count it separately from
+    // the six application slices, which may use different physical rails.
+    ASSERT_EQ(fake::state.calls.size(), 6u + 2 * skipped);
+    ASSERT_EQ(fake::state.lengths.size(), 6u + skipped);
     EXPECT_EQ(fake::state.calls.front().rail, 1u);
-    for (size_t i = 0; i < 6; ++i) {
-        EXPECT_EQ(fake::state.calls[i + skipped].rail, GetParam() ? 2u : 1u);
-        EXPECT_EQ(fake::state.calls[i + skipped].tx.opcode,
-                  i < 3 ? URMA_OPC_WRITE : URMA_OPC_READ);
-        EXPECT_EQ(fake::state.lengths[i], i % 3 == 2 ? 8 : 16);
+    if (skipped) EXPECT_EQ(fake::state.calls[1].rail, 2u);
+    size_t business = 0;
+    for (size_t i = 0; i < fake::state.lengths.size(); ++i) {
+        const auto& call = fake::state.calls[i + skipped];
+        if (fake::state.lengths[i] == 1) {
+            EXPECT_TRUE(GetParam());
+            EXPECT_EQ(call.rail, 1u);
+            EXPECT_EQ(call.tx.opcode, URMA_OPC_WRITE);
+            EXPECT_NE(call.jfc, fake::state.calls.front().jfc);
+            continue;
+        }
+        EXPECT_EQ(call.tx.opcode,
+                  business < 3 ? URMA_OPC_WRITE : URMA_OPC_READ);
+        EXPECT_EQ(fake::state.lengths[i], business % 3 == 2 ? 8 : 16);
+        ++business;
     }
+    EXPECT_EQ(business, 6u);
     EXPECT_EQ(fake::state.live, 0);
 }
 
@@ -164,7 +177,10 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
     bool fenced = false;
     ub_reliability::Options options;
     options.drained = [&](auto, auto*, auto*, auto*) { return fenced; };
-    if (GetParam()) fake::state.unknown = EIO;
+    if (GetParam()) {
+        fake::state.unknown = EIO;
+        fake::state.hold_marker = true;
+    }
     auto a = reliableAdapter(std::move(options));
     ASSERT_TRUE(a->initialize().ok());
     ContextPtr ctx;
@@ -198,6 +214,39 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
         a->importRemoteSegment(ctx, wrong, {}, wr.remote_segment).ok());
     ASSERT_TRUE(a->importRemoteSegment(ctx, desc, {}, wr.remote_segment).ok());
     size_t accepted{};
+    if (!GetParam()) {
+        // Provider pressure is not evidence of a faulty link. A deferred
+        // WR must remain pinned, resume on poll and be delivered once.
+        auto deferred = wr;
+        deferred.token = 80;
+        fake::state.reject = EAGAIN;
+        ASSERT_TRUE(a->post(j, {deferred}, accepted).ok());
+        ASSERT_EQ(accepted, 1u);
+        EXPECT_FALSE(a->unregisterLocalSegment(wr.local_segment).ok());
+        std::vector<Completion> early;
+        ASSERT_TRUE(a->poll(q, 1, early).ok());
+        ASSERT_TRUE(early.empty());
+        ASSERT_EQ(fake::state.calls.size(), 2u);
+        fake::state.finish(1, 32);
+        ASSERT_TRUE(a->poll(q, 1, early).ok());
+        ASSERT_EQ(early.size(), 1u);
+        EXPECT_EQ(early[0].token, deferred.token);
+        EXPECT_EQ(early[0].category, CompletionCategory::SUCCESS);
+        // CQE 4 is retryable in the 1113 worker. A successful probe
+        // completes only on its private JFC.
+        deferred.token = 79;
+        ASSERT_TRUE(a->post(j, {deferred}, accepted).ok());
+        fake::state.finish(2, 0, URMA_CR_LOC_ACCESS_ERR);
+        ASSERT_TRUE(a->poll(q, 1, early).ok());
+        ASSERT_EQ(early.size(), 1u);
+        EXPECT_EQ(early[0].native_status, 4);
+        EXPECT_EQ(early[0].category, CompletionCategory::REMOTE_PATH_ERROR);
+        ASSERT_EQ(fake::state.calls.size(), 4u);
+        fake::state.finish(3, 1);
+        ASSERT_TRUE(a->poll(q, 1, early).ok());
+        EXPECT_TRUE(early.empty());
+        fake::state.calls.clear();
+    }
     // The second WR repeats a live TENT token.
     EXPECT_FALSE(a->post(j, {wr, wr}, accepted).ok());
     EXPECT_EQ(accepted, 1u);
@@ -208,8 +257,12 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
     EXPECT_FALSE(a->unregisterLocalSegment(wr.local_segment).ok());
     EXPECT_FALSE(a->post(j, {wr}, accepted).ok());
     EXPECT_EQ(accepted, 0u);
-    ASSERT_EQ(fake::state.calls.size(), 1u);
+    const size_t expected_calls = GetParam() ? 2 : 1;
+    ASSERT_EQ(fake::state.calls.size(), expected_calls);
     if (GetParam()) {
+        EXPECT_EQ(fake::state.calls[1].tx.opcode, URMA_OPC_WRITE);
+        EXPECT_NE(fake::state.calls[1].jfc, fake::state.calls[0].jfc);
+        fake::state.finish(1, 1);
         fenced = true;
     } else {
         fake::state.finish(0, 32);
@@ -222,7 +275,7 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
     EXPECT_EQ(out[0].local_jetty_id, j->id());
     EXPECT_EQ(out[0].category, GetParam() ? CompletionCategory::ENDPOINT_ERROR
                                           : CompletionCategory::SUCCESS);
-    EXPECT_EQ(fake::state.calls.size(), 1u);
+    EXPECT_EQ(fake::state.calls.size(), expected_calls);
     ASSERT_TRUE(a->poll(q, 1, out).ok());
     EXPECT_TRUE(out.empty());
     EXPECT_TRUE(a->unimportRemoteSegment(wr.remote_segment).ok());

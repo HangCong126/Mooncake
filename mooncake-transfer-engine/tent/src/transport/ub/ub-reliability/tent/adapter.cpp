@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "adapter.h"
+#include "tent/transport/ub/params.h"
 
 #include <array>
 #include <deque>
@@ -80,7 +81,12 @@ bool decode(const std::vector<Rail>& rails, const std::string& hex,
     }
     return true;
 }
-constexpr uint32_t kJettyV1 = 0x55424a01;
+// Probe writes use a separate registered page, never a user's data segment.
+struct RailDescriptor {
+    urma_jetty_id_t id{};
+    urma_seg_t probe{};
+};
+constexpr uint32_t kJettyV2 = 0x55424a02;
 constexpr uint32_t kSegmentV1 = 0x55425301;
 
 struct Context final : ub::Context {
@@ -102,7 +108,7 @@ struct Jetty final : ub::Jetty {
     std::shared_ptr<Queue> queue;
     uint32_t number{};
     urma_target_jetty_t* target{};
-    size_t pending{};
+    size_t pending{}, depth{};
     bool stopped{};
     bool valid() const noexcept override { return queue != nullptr; }
     uint32_t id() const noexcept override { return number; }
@@ -141,7 +147,10 @@ ub::CompletionCategory classify(urma_cr_status_t status) {
             return C::SUCCESS;
         case URMA_CR_ACK_TIMEOUT_ERR:
             return C::TIMEOUT;
+        // A link-down can surface as local access error. Preserve native
+        // status 4 while allowing TENT to use its bounded retry policy.
         case URMA_CR_LOC_ACCESS_ERR:
+            return C::REMOTE_PATH_ERROR;
         case URMA_CR_LOC_DATA_POISON:
         case URMA_CR_LOC_LEN_ERR:
             return C::MEMORY_ERROR;
@@ -170,6 +179,9 @@ class Adapter final : public ub::UrmaAdapter {
     std::mutex mutex_;
     uint32_t next_id_{};
     std::unordered_map<uint64_t, std::shared_ptr<Jetty>> pending_;
+    // Only already formed WRs that could not acquire physical credits.
+    // The logical Jetty depth bounds this queue. No accepted WR is retried.
+    std::deque<ub::WorkRequest> waiting_;
 
     std::shared_ptr<Jetty> lookup(const ub::JettyPtr& ptr) const {
         auto j = std::dynamic_pointer_cast<Jetty>(ptr);
@@ -208,6 +220,12 @@ class Adapter final : public ub::UrmaAdapter {
             return invalid();
         auto ctx = std::make_shared<Context>();
         ctx->info = info_;
+        options_.native_probe = !options_.probe;
+        // 1113 WorkRequest has no deadline field. Start the physical
+        // deadline only when the WR actually reaches the provider.
+        if (!options_.send_timeout.count())
+            options_.send_timeout =
+                std::chrono::milliseconds(ub::UbParams{}.slice_timeout_ms);
         ctx->device = Device::create(rails_, options_);
         if (!ctx->device) return Status::RdmaError("Cannot create RM device");
         out = context_ = std::move(ctx);
@@ -301,8 +319,15 @@ class Adapter final : public ub::UrmaAdapter {
     }
     template <class Base>
     Status release(std::shared_ptr<Base>& ptr) {
+        std::lock_guard lock(mutex_);
         auto s = std::dynamic_pointer_cast<Segment<Base>>(ptr);
         if (!s || !s->handle || s->owner != context_) return invalid();
+        for (const auto& w : waiting_)
+            if (w.local_segment.get() ==
+                    static_cast<ub::OpaqueHandle*>(s.get()) ||
+                w.remote_segment.get() ==
+                    static_cast<ub::OpaqueHandle*>(s.get()))
+                return busy();
         if (context_->device->releaseSegment(s->handle)) return busy();
         s->handle = nullptr;
         s->owner.reset();
@@ -316,7 +341,8 @@ class Adapter final : public ub::UrmaAdapter {
         return release(ptr);
     }
     Status createJetty(const ub::ContextPtr& ctx, const ub::JfcPtr& ptr,
-                       const ub::JettyOptions&, ub::JettyPtr& out) override {
+                       const ub::JettyOptions& opts,
+                       ub::JettyPtr& out) override {
         std::lock_guard lock(mutex_);
         auto q = std::dynamic_pointer_cast<Queue>(ptr);
         if (!context_ || ctx != context_ || !q || q->owner != context_ ||
@@ -325,6 +351,7 @@ class Adapter final : public ub::UrmaAdapter {
         auto j = std::make_shared<Jetty>();
         j->queue = std::move(q);
         j->number = ++next_id_;
+        j->depth = opts.depth;
         out = std::move(j);
         return Status::OK();
     }
@@ -332,24 +359,35 @@ class Adapter final : public ub::UrmaAdapter {
                               std::string& out) override {
         std::lock_guard lock(mutex_);
         if (!lookup(ptr)) return invalid();
-        out = encode(rails_, context_->device->jettyIds(), kJettyV1);
+        const auto ids = context_->device->jettyIds();
+        const auto areas = context_->device->probeSegments();
+        if (ids.size() != rails_.size() ||
+            (options_.native_probe && areas.size() != ids.size()))
+            return invalid();
+        std::vector<RailDescriptor> desc(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            desc[i].id = ids[i];
+            if (options_.native_probe) desc[i].probe = areas[i];
+        }
+        out = encode(rails_, desc, kJettyV2);
         return out.empty() ? invalid() : Status::OK();
     }
     Status bindJetty(const ub::JettyPtr& ptr,
                      const ub::RemoteJettyInfo& remote) override {
         std::lock_guard lock(mutex_);
         auto j = lookup(ptr);
-        std::vector<urma_jetty_id_t> ids;
+        std::vector<RailDescriptor> ids;
         if (!j || j->target ||
             remote.transport_mode != ub::TransportMode::kRm ||
-            !decode(rails_, remote.context, kJettyV1, ids))
+            !decode(rails_, remote.context, kJettyV2, ids))
             return invalid();
         std::vector<Peer> peers(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
-            if (!ids[i].id) return invalid();
+            if (!ids[i].id.id) return invalid();
             peers[i].jetty.type = URMA_JETTY;
             peers[i].jetty.trans_mode = URMA_TM_RM;
-            peers[i].jetty.jetty_id = ids[i];
+            peers[i].jetty.jetty_id = ids[i].id;
+            peers[i].probe_segment = ids[i].probe;
             peers[i].token.token = remote.token;
         }
         j->target = context_->device->importJetty(std::move(peers));
@@ -399,19 +437,17 @@ class Adapter final : public ub::UrmaAdapter {
                 (w.operation != ub::Operation::READ &&
                  w.operation != ub::Operation::WRITE))
                 return invalid();
-            uint32_t length = static_cast<uint32_t>(w.length);
-            urma_sge_t local{w.local_address, length, l->handle, nullptr};
-            urma_sge_t remote{w.remote_address, length, r->handle, nullptr};
-            bool read = w.operation == ub::Operation::READ;
-            urma_jfs_wr_t wr{}, *bad{};
-            wr.opcode = read ? URMA_OPC_READ : URMA_OPC_WRITE;
-            wr.rw.src = {read ? &remote : &local, 1};
-            wr.rw.dst = {read ? &local : &remote, 1};
-            wr.user_ctx = w.token;
-            wr.flag.bs.complete_enable = 1;
-            wr.tjetty = j->target;
+            if (j->pending >= j->depth) return busy();
             if (!pending_.emplace(w.token, j).second) return invalid();
-            if (context_->device->postJettySendWr(&wr, &bad)) {
+            int rc = submitOne(*j, w, l->handle, r->handle);
+            if (rc == EAGAIN) {
+                try {
+                    waiting_.push_back(w);
+                } catch (const std::bad_alloc&) {
+                    pending_.erase(w.token);
+                    return busy();
+                }
+            } else if (rc) {
                 pending_.erase(w.token);
                 return Status::RdmaError("RM work request rejected");
             }
@@ -419,6 +455,50 @@ class Adapter final : public ub::UrmaAdapter {
             ++posted;
         }
         return Status::OK();
+    }
+
+    int submitOne(const Jetty& j, const ub::WorkRequest& w,
+                  urma_target_seg_t* local_handle,
+                  urma_target_seg_t* remote_handle) {
+        uint32_t length = static_cast<uint32_t>(w.length);
+        urma_sge_t local{w.local_address, length, local_handle, nullptr};
+        urma_sge_t remote{w.remote_address, length, remote_handle, nullptr};
+        bool read = w.operation == ub::Operation::READ;
+        urma_jfs_wr_t wr{}, *bad{};
+        wr.opcode = read ? URMA_OPC_READ : URMA_OPC_WRITE;
+        wr.rw.src = {read ? &remote : &local, 1};
+        wr.rw.dst = {read ? &local : &remote, 1};
+        wr.user_ctx = w.token;
+        wr.flag.bs.complete_enable = 1;
+        wr.tjetty = j.target;
+        return context_->device->postJettySendWr(&wr, &bad);
+    }
+
+    // Retry only proven zero-acceptance pressure, and only once per poll.
+    // A quiescing Jetty must never post work that was waiting for credit.
+    void progressWaiting() {
+        for (size_t i = waiting_.size(); i; --i) {
+            const auto& w = waiting_.front();
+            auto it = pending_.find(w.token);
+            auto& j = *it->second;
+            auto* local =
+                static_cast<Segment<ub::LocalSegment>*>(w.local_segment.get());
+            auto* remote = static_cast<Segment<ub::RemoteSegment>*>(
+                w.remote_segment.get());
+            const int rc = j.stopped
+                               ? ECANCELED
+                               : submitOne(j, w, local->handle, remote->handle);
+            if (rc == EAGAIN) {
+                waiting_.push_back(w);
+            } else if (rc) {
+                j.queue->ready.push_back(
+                    {ub::CompletionCategory::ENDPOINT_ERROR, rc, w.token, 0,
+                     j.id()});
+                --j.pending;
+                pending_.erase(it);
+            }
+            waiting_.pop_front();
+        }
     }
 
     // A single device fans in the physical CQEs. Deliver each logical
@@ -437,6 +517,7 @@ class Adapter final : public ub::UrmaAdapter {
             --j.pending;
             pending_.erase(it);
         }
+        progressWaiting();
         return Status::OK();
     }
     Status poll(const ub::JfcPtr& ptr, size_t limit,

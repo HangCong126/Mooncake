@@ -16,7 +16,27 @@ struct SendSlot {
     urma_jetty_t* jetty{};
     size_t outstanding{};
     bool flushing{};
+    bool retired{}, flush_done{}, fenced{}, reset{};
+    void beginFlush();
+    bool drainSq();
+    bool destroyRetired();
+    Clock::time_point refill_at{};
 };
+
+// Shared by logical Jettys bound to the same remote path. A failed local
+// send slot and a failed path have separate lifetimes.
+struct Edge {
+    Peer peer;
+    bool verify{}, isolated{};
+    uint64_t failures{};
+    Clock::time_point next{}, forget_after{};
+    uint64_t wrs{}, bytes{};
+    double bandwidth{-1};
+    void observe(urma_cr_status_t status, Clock::time_point now,
+                 const Options& options);
+};
+
+struct ProbeChannel;
 
 struct Lane {
     Rail rail;
@@ -24,6 +44,12 @@ struct Lane {
     urma_jfr_t* jfr{};
     std::vector<SendSlot> slots;
     size_t cursor{};
+    size_t idle{}, retired{};
+    bool service_edges{};
+    std::vector<std::shared_ptr<Edge>> edges;
+    std::unique_ptr<ProbeChannel> probe;
+    std::shared_ptr<Edge> edgeFor(const Peer& peer);
+    void refill(Clock::time_point now, std::chrono::milliseconds interval);
     bool eligible{true};
     bool draining{};
     bool awaiting_peer{};
@@ -35,6 +61,30 @@ struct Lane {
     bool create(size_t count);
     int release();
     void flush();
+    void marker(const urma_cr_t& cr);
+};
+
+// Independent JFC and receive resources. No probe consumes a business
+// credit, uses an application address, or appears in the user's CQ.
+struct ProbeChannel {
+    Lane port;
+    alignas(4096) unsigned char memory[4096]{};
+    urma_target_seg_t* local{};
+    urma_target_seg_t* remote{};
+    urma_target_jetty_t* target{};
+    std::shared_ptr<Edge> edge;
+    uint64_t token{};
+    bool in_flight{}, reset{}, ambiguous{};
+    Clock::time_point deadline{};
+    urma_sge_t src{}, dst{};
+    urma_jfs_wr_t wr{};
+
+    bool init(const Rail& rail);
+    bool start(const std::shared_ptr<Edge>& path, Clock::time_point now,
+               const Options& options);
+    void poll(Clock::time_point now, const Options& options, bool stopping);
+    int releaseRemote();
+    int release();
 };
 
 template <class T>
@@ -56,10 +106,12 @@ struct Mapping {
 };
 
 using Segment = Mapping<urma_target_seg_t>;
-using Target = Mapping<urma_target_jetty_t>;
+struct Target : Mapping<urma_target_jetty_t> {
+    std::vector<std::shared_ptr<Edge>> edges;
+};
 
 struct Pending : std::enable_shared_from_this<Pending> {
-    bool receive{}, via_jfr{}, notify{}, done{}, pooled{};
+    bool receive{}, via_jfr{}, notify{}, done{}, pooled{}, failed{};
     size_t slot{};
     size_t index{};
     AttemptToken token{};
@@ -83,7 +135,9 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     bool needs_peer_confirmation{};
     bool ordered{}, stopping{}, closed{};
     uint64_t peer_epoch{}, sequence{};
-    Clock::time_point next_probe{};
+    size_t rotation{};
+    size_t send_capacity{};
+    size_t pooled_pending{}, failed_pending{};
     PooledReliability engine;
 
     std::unordered_map<urma_target_seg_t*, std::shared_ptr<Segment>> segments;
@@ -97,6 +151,11 @@ struct Device::Impl final : PooledHost, PooledLanePool {
                bool remote, uint64_t& total);
     int prepare(Pending& p, const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx);
     std::optional<size_t> selectPath(bool peer_handshake) const;
+    int choosePoolPath(const Target& target, size_t start,
+                       const std::vector<size_t>& rejected,
+                       size_t& index) const;
+    void failAttempt(Pending& p, bool verify);
+    void servicePaths(Clock::time_point now);
     int submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx, bool via_jfr);
     template <class Wr>
     int chain(Wr* wr, Wr** bad, bool via_jfr);

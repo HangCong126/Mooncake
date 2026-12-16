@@ -28,17 +28,25 @@ struct Rail {
 
 struct Options {
     uint32_t logical_id{1};
-    // Additional pooled Jettys are used only for unordered READ/WRITE.
-    // Ordered traffic uses the advertised Jetty on both sides of a connection.
-    uint16_t send_jettys_per_rail{1};
+    // Per rail, in addition to the stable advertised Jetty for ordered I/O.
+    uint16_t send_jettys_per_rail{6};
     std::chrono::milliseconds send_timeout{0};
     std::chrono::milliseconds probe_interval{1000};
-    // Non-blocking, non-reentrant callbacks, invoked by pollJfc.
-    std::function<bool(PathId)> probe;
+    // Optional host probe, called only on verification/recovery. Return the
+    // native probe CQE, never a business CQE or a boolean health snapshot.
+    std::function<urma_cr_status_t(PathId)> probe;
     // True ONLY after provider proof that no DMA or CQE can follow on either
     // queue. A timer or a successful modify-to-error is not such proof.
     std::function<bool(PathId, urma_jetty_t*, urma_jfr_t*, urma_jfc_t*)>
         drained;
+    // Publish a dedicated remote-write probe area. TENT enables this when no
+    // host probe is supplied. Native callers exchange probeSegments() in
+    // the same rail order as jettyIds().
+    bool native_probe{false};
+    std::chrono::milliseconds probe_timeout{1000};
+    std::chrono::milliseconds probe_backoff_max{30000};
+    uint32_t probe_retire_interval{8};  // Repeated local access failures.
+    std::chrono::milliseconds refill_interval{50};
 };
 
 enum class PathState {
@@ -53,6 +61,7 @@ enum class PathState {
 struct Peer {
     urma_rjetty_t jetty{};
     urma_token_t token{};
+    urma_seg_t probe_segment{};
 };
 
 struct RemoteSegment {
@@ -74,6 +83,7 @@ class Device final {
     Device& operator=(const Device&) = delete;
 
     std::vector<urma_jetty_id_t> jettyIds() const;
+    std::vector<urma_seg_t> probeSegments() const;
     urma_target_jetty_t* importJetty(std::vector<Peer> peers);
     int unimportJetty(urma_target_jetty_t* target);
     urma_target_seg_t* registerSegment(std::vector<urma_seg_cfg_t> configs);
@@ -90,7 +100,12 @@ class Device final {
 
     PathId activePath() const;
     PathState pathState(PathId id) const;
+    // Peer-scoped availability is independent of local queue health.
+    PathState pathState(PathId id, urma_target_jetty_t* target) const;
     int reportFault(PathId id);
+    // Explicit local availability notifications are distinct from remote
+    // path probes. A drained or retired queue requires rebuild/activation.
+    int reportRecovery(PathId id);
     // Once drained, release old target handles, rebuild the local queues,
     // exchange jettyIds again and import fresh peer descriptors before
     // activate.

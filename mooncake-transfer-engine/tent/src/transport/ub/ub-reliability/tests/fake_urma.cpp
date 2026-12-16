@@ -17,7 +17,7 @@ void State::finish(size_t i, uint32_t bytes, urma_cr_status_t status) {
     cr.flag.bs.jetty = !c.jfr;
     cr.remote_id.id = 100 + c.rail;
     cr.imm_data = 123;
-    cq[c.rail].push_back(cr);
+    cq[c.jfc].push_back(cr);
 }
 }  // namespace fake
 
@@ -51,15 +51,18 @@ extern "C" {
 urma_jfc_t* urma_create_jfc(urma_context_t* ctx, urma_jfc_cfg_t*) {
     return make<urma_jfc_t>(ctx);
 }
-urma_jfr_t* urma_create_jfr(urma_context_t* ctx, urma_jfr_cfg_t*) {
-    return make<urma_jfr_t>(ctx);
+urma_jfr_t* urma_create_jfr(urma_context_t* ctx, urma_jfr_cfg_t* cfg) {
+    auto* p = make<urma_jfr_t>(ctx);
+    state.recv_cq[p] = cfg->jfc;
+    return p;
 }
 urma_jetty_t* urma_create_jetty(urma_context_t* ctx, urma_jetty_cfg_t* cfg) {
     if (state.fail_create == int(ctx->eid_index) || !cfg->shared.jfr ||
         !cfg->shared.jfc || cfg->shared.jfc != cfg->jfs_cfg.jfc)
         return nullptr;
     auto* p = make<urma_jetty_t>(ctx);
-    p->jetty_id.id = 10 + ctx->eid_index;
+    p->jetty_id.id = ++state.next_id;
+    state.send_cq[p] = cfg->jfs_cfg.jfc;
     return p;
 }
 int urma_modify_jfr(urma_jfr_t*, urma_jfr_attr_t* attr) {
@@ -67,14 +70,36 @@ int urma_modify_jfr(urma_jfr_t*, urma_jfr_attr_t* attr) {
     ++state.flushes;
     return 0;
 }
-int urma_modify_jetty(urma_jetty_t*, urma_jetty_attr_t* attr) {
+int urma_flush_jetty(urma_jetty_t*, int, urma_cr_t*) {
+    return std::exchange(state.sq_busy, 0);
+}
+int urma_modify_jetty(urma_jetty_t* j, urma_jetty_attr_t* attr) {
+    if (attr->state == URMA_JETTY_STATE_RESET) {
+        ++state.resets;
+        return 0;
+    }
     if (attr->state != URMA_JETTY_STATE_ERROR) return EINVAL;
+    if (!state.hold_marker) {
+        urma_cr_t marker{};
+        marker.local_id = j->jetty_id.id;
+        marker.status = URMA_CR_WR_FLUSH_ERR_DONE;
+        state.cq[state.send_cq.at(j)].push_back(marker);
+    }
     ++state.flushes;
     return 0;
 }
-int urma_delete_jfc(urma_jfc_t* p) { return drop(p); }
-int urma_delete_jfr(urma_jfr_t* p) { return drop(p); }
-int urma_delete_jetty(urma_jetty_t* p) { return drop(p); }
+int urma_delete_jfc(urma_jfc_t* p) {
+    state.cq.erase(p);
+    return drop(p);
+}
+int urma_delete_jfr(urma_jfr_t* p) {
+    state.recv_cq.erase(p);
+    return drop(p);
+}
+int urma_delete_jetty(urma_jetty_t* p) {
+    state.send_cq.erase(p);
+    return drop(p);
+}
 
 urma_target_jetty_t* urma_import_jetty(urma_context_t* ctx, urma_rjetty_t* peer,
                                        urma_token_t*) {
@@ -103,8 +128,14 @@ int urma_unimport_seg(urma_target_seg_t* p) { return drop(p); }
 
 int urma_post_jetty_send_wr(urma_jetty_t* q, urma_jfs_wr_t* wr,
                             urma_jfs_wr_t** bad) {
-    state.calls.push_back(
-        {q->urma_ctx->eid_index, wr->user_ctx, *wr, {}, false, false, q});
+    state.calls.push_back({q->urma_ctx->eid_index,
+                           wr->user_ctx,
+                           *wr,
+                           {},
+                           false,
+                           false,
+                           q,
+                           state.send_cq.at(q)});
     int rc = submit(wr, bad);
     if (!rc && state.loopback &&
         (wr->opcode == URMA_OPC_READ || wr->opcode == URMA_OPC_WRITE)) {
@@ -119,18 +150,30 @@ int urma_post_jetty_send_wr(urma_jetty_t* q, urma_jfs_wr_t* wr,
 }
 int urma_post_jetty_recv_wr(urma_jetty_t* q, urma_jfr_wr_t* wr,
                             urma_jfr_wr_t** bad) {
-    state.calls.push_back(
-        {q->urma_ctx->eid_index, wr->user_ctx, {}, *wr, true, false});
+    state.calls.push_back({q->urma_ctx->eid_index,
+                           wr->user_ctx,
+                           {},
+                           *wr,
+                           true,
+                           false,
+                           q,
+                           state.send_cq.at(q)});
     return submit(wr, bad);
 }
 int urma_post_jfr_wr(urma_jfr_t* q, urma_jfr_wr_t* wr, urma_jfr_wr_t** bad) {
-    state.calls.push_back(
-        {q->urma_ctx->eid_index, wr->user_ctx, {}, *wr, true, true});
+    state.calls.push_back({q->urma_ctx->eid_index,
+                           wr->user_ctx,
+                           {},
+                           *wr,
+                           true,
+                           true,
+                           nullptr,
+                           state.recv_cq.at(q)});
     return submit(wr, bad);
 }
 int urma_poll_jfc(urma_jfc_t* jfc, int count, urma_cr_t* cr) {
     if (state.poll_error) return std::exchange(state.poll_error, 0);
-    auto& cq = state.cq[jfc->urma_ctx->eid_index];
+    auto& cq = state.cq[jfc];
     int n = 0;
     while (n < count && !cq.empty()) {
         cr[n++] = cq.front();

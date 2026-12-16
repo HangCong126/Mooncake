@@ -19,14 +19,19 @@ struct Call {
     bool receive;
     bool jfr;
     urma_jetty_t* jetty{};
+    urma_jfc_t* jfc{};
 };
 struct State {
-    bool loopback{};
+    bool loopback{}, hold_marker{};
+    uint32_t next_id{10};
+    int resets{}, sq_busy{};
     std::vector<uint32_t> lengths;
     int live{}, flushes{}, fail_registration{}, fail_create{};
     int reject{}, unknown{}, poll_error{};
     std::vector<Call> calls;
-    std::map<uint32_t, std::deque<urma_cr_t>> cq;
+    std::map<urma_jetty_t*, urma_jfc_t*> send_cq;
+    std::map<urma_jfr_t*, urma_jfc_t*> recv_cq;
+    std::map<urma_jfc_t*, std::deque<urma_cr_t>> cq;
     void finish(size_t i, uint32_t bytes = 0,
                 urma_cr_status_t status = URMA_CR_SUCCESS);
 };

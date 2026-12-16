@@ -42,7 +42,9 @@ RM queue settings and any health or drain callbacks. Use `transports/ub/trans_mo
 on both peers. The physical queue depths come from the rail configuration.
 The adapter supports polling, one logical context, and one-sided READ/WRITE.
 The peers must use the same adapter, SDK ABI, byte order and ordered path IDs.
-It carries per-rail descriptors in the existing opaque bootstrap fields.
+The V2 Jetty bootstrap contains the stable Jetty ID and the probe segment
+for each rail in the existing opaque field. Upgrade both peers together.
+The adapter enables native verification unless a host probe is supplied.
 
 ## Build
 
@@ -78,7 +80,11 @@ SDK-independent attempt state machine alone, set
 2. Exchange `jettyIds()` using the existing authenticated bootstrap channel.
    Match physical paths by ID before passing the ordered peer descriptors
    to `importJetty`. All vector arguments follow the local rail order.
-   Confirm that both peers agree on `activePath()` before enabling messages.
+   For native verification, set `Options::native_probe` on both ends and
+   exchange `probeSegments()` in the same order. Put each remote descriptor
+   into `Peer::probe_segment`. Keep the dedicated probe areas registered
+   until the peer has stopped probing. Confirm that both peers agree on
+   `activePath()` before enabling messages.
 3. Register the same memory range in each context with `registerSegment`.
    Exchange `descriptors(local)` and call `importSegment` for one-sided
    traffic. Use the logical handle's first-rail address plus byte offset.
@@ -129,21 +135,67 @@ settles transport ownership. The NVMe command still needs its response.
 The tests exercise these WR layouts with a fake provider. They do not
 exercise a live YLT peer or SPDK controller.
 
-## Scheduling, failure and shutdown
+## Routing and send pools
 
-* Set `send_jettys_per_rail` to pool multiple send Jettys for unordered
-  READ/WRITE. Each has its own depth and shares the JFC budget with
-  receives. A transition to ordered traffic can return `EAGAIN` until
-  the pool is idle. Messaging and ordering flags pin the advertised Jetty.
-* A definite rejection can switch idle, one-sided traffic to a healthy
-  rail. Lower `Rail::topology_rank` wins among available alternatives, with
-  cyclic order breaking ties. Until the peer confirms that switch, SEND,
-  WRITE_IMM and receive posting return `ENOTCONN`. Backpressure returns to
-  the caller. A fault, timeout, ambiguous acceptance or contradictory
-  completion never causes blind replay.
-  Use `reportFault` for external events. Optional peer health checks and
-  send deadlines run during polling. Callbacks must be nonblocking,
-  nonthrowing and must not reenter this device.
+Each rail has one stable advertised Jetty for ordered traffic and a separate
+pool of `send_jettys_per_rail` send Jettys (default 6). An unordered READ or
+WRITE leases one member exclusively until completion or a proven fence.
+All business queues share the rail's JFC budget. A retired member loses its
+credit until polling successfully replaces it. A failed replacement is
+retried after `refill_interval`. The advertised Jetty ID stays stable.
+Retirement moves the faulty member to ERROR and waits for its own flush-done
+marker and an empty software send queue, or equivalent provider proof.
+Only then may it enter RESET and be deleted. The replacement has to be
+created successfully before the pool returns its credit.
+
+For every unordered WR, `choosePoolPath` passes the peer's usable paths to
+the core router. A candidate needs a healthy local rail, a non-isolated
+peer path, JFC space and a free member. Lower topology rank wins. Ties use
+JFC and pool occupancy, in-flight WRs and bytes on the path, then smoothed
+bandwidth from completed transfers. Equivalent candidates rotate.
+
+A link rejection with proven zero acceptance can try each other rail once.
+Pool pressure returns `EAGAIN`. TENT retains that unposted WR against the
+logical Jetty depth and retries it during polling. Quiescence cancels
+unposted work. Ambiguous acceptance never triggers immediate replay.
+For TENT, a zero `send_timeout` selects the default `UbParams` slice timeout
+(5 seconds). Set it explicitly when tuning the worker deadline. Standalone
+callers use zero to disable the send deadline.
+Ordered operations wait for pooled work to settle. If routing changed the
+active rail, confirm it with the peer before posting messages or receives.
+
+## Fault verification and recovery
+
+A failed pooled Jetty retires independently. A business transport error,
+ambiguous post or configured send timeout requests verification of the
+affected peer on that rail. Business CQE 4 retains its native status and
+maps to TENT's retryable remote path error. A local device operation error
+takes the physical rail out of service. Invalid lengths, local data poison,
+unsupported opcodes and queue pressure do not start verification. Multiple failures on the same path
+share one outstanding check. Healthy paths have no periodic probe traffic.
+
+Native probing uses a one-byte WRITE to the peer's dedicated probe area.
+The probe Jetty, JFR and JFC are created on demand. Probe CQEs never reach
+the business completion queue. A host supplying `Options::probe` instead
+returns a native `urma_cr_status_t` for the requested path. Callbacks must
+be nonblocking, nonthrowing and must not reenter the device.
+
+| Probe CQE | Effect on this peer and rail |
+| --- | --- |
+| Success | Restore eligibility if the local rail is available and stop probing. |
+| 4 (`URMA_CR_LOC_ACCESS_ERR`) | Isolate and retry at `probe_interval`. Replace the probe Jetty on the first failure and every `probe_retire_interval` failures by default. |
+| 9 (`URMA_CR_ACK_TIMEOUT_ERR`) | Isolate, replace the probe Jetty and exponentially back off up to `probe_backoff_max`. |
+| Any other error | Preserve current health. Continue recovery only if already isolated. |
+
+`pathState(id, target)` includes peer isolation. `pathState(id)` reports
+local rail health. A software timeout or stale probe result cannot establish
+a path fault or recovery. An expired probe retains ownership until a terminal
+CQE or drain proof. Poll regularly to drive verification, recovery and refill.
+Use `reportFault` and `reportRecovery` for external local rail events. A
+drained queue generation requires a rebuild before it can be used again.
+
+## Ordered recovery and shutdown
+
 * Polling starts asynchronous error flush. A terminal CQE settles a known
   accepted request. Ambiguous posts and duplicate completions require
   `Options::drained` to prove the end of DMA and completion responsibility

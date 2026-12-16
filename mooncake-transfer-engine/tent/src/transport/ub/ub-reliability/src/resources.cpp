@@ -9,7 +9,10 @@
 namespace mooncake::ub_reliability {
 
 bool Lane::create(size_t count) {
-    slots.reserve(count);
+    slots.reserve(count + 1);
+    idle = count;
+    retired = 0;
+    service_edges = false;
     cursor = 0;
     auto* ctx = rail.context.get();
     jfc = urma_create_jfc(ctx, &rail.jfc);
@@ -22,7 +25,7 @@ bool Lane::create(size_t count) {
     cfg.shared.jfr = jfr;
     cfg.shared.jfc = jfc;
     cfg.jfs_cfg.jfc = jfc;
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i <= count; ++i) {
         auto physical = cfg;
         if (i) physical.id = 0;
         auto* jetty = urma_create_jetty(ctx, &physical);
@@ -32,16 +35,52 @@ bool Lane::create(size_t count) {
     return true;
 }
 
-void Lane::flush() {
-    // This initiates asynchronous flush. Only terminal CQEs or a verified
-    // fence release ownership, even if both modify calls succeed.
-    for (auto& slot : slots) {
-        if (!slot.outstanding || slot.flushing) continue;
+void SendSlot::beginFlush() {
+    if (!jetty || flushing) return;
+    urma_jetty_attr_t attr{};
+    attr.mask = JETTY_STATE;
+    attr.state = URMA_JETTY_STATE_ERROR;
+    flushing = urma_modify_jetty(jetty, &attr) == URMA_SUCCESS;
+}
+
+// Only a retired exclusive member or probe uses this fence. Its sole
+// owner has already failed. A software flush record cannot prove success.
+bool SendSlot::drainSq() {
+    if (fenced) return true;
+    if (!flushing || !flush_done) return false;
+    urma_cr_t record{};
+    if (urma_flush_jetty(jetty, 1, &record) != 0) return false;
+    fenced = true;
+    return true;
+}
+
+bool SendSlot::destroyRetired() {
+    if (!jetty) return true;
+    beginFlush();
+    if (outstanding || !flushing || !drainSq()) return false;
+    if (!reset) {
         urma_jetty_attr_t attr{};
         attr.mask = JETTY_STATE;
-        attr.state = URMA_JETTY_STATE_ERROR;
-        slot.flushing = urma_modify_jetty(slot.jetty, &attr) == URMA_SUCCESS;
+        attr.state = URMA_JETTY_STATE_RESET;
+        if (urma_modify_jetty(jetty, &attr)) return false;
+        reset = true;
     }
+    if (urma_delete_jetty(jetty)) return false;
+    jetty = nullptr;
+    return true;
+}
+
+void Lane::marker(const urma_cr_t& cr) {
+    if (cr.status != URMA_CR_WR_FLUSH_ERR_DONE || cr.flag.bs.s_r) return;
+    for (auto& slot : slots)
+        if (slot.jetty && slot.flushing &&
+            slot.jetty->jetty_id.id == cr.local_id)
+            slot.flush_done = true;
+}
+
+void Lane::flush() {
+    for (auto& slot : slots)
+        if (slot.outstanding) slot.beginFlush();
     if (receives && !rx_error) {
         urma_jfr_attr_t attr{};
         attr.mask = JFR_STATE;
@@ -51,8 +90,25 @@ void Lane::flush() {
 }
 
 int Lane::release() {
+    // Release runs only with no business or probe WR remaining. There is
+    // no external poller to consume the final retirement markers here.
+    if (sends || receives) return EBUSY;
+    bool pending_flush = false;
+    for (auto& slot : slots) {
+        if (!slot.retired || !slot.jetty || slot.fenced) continue;
+        slot.beginFlush();
+        pending_flush = true;
+    }
+    if (pending_flush) {
+        urma_cr_t records[32]{};
+        int n = urma_poll_jfc(jfc, 32, records);
+        for (int i = 0; i < n; ++i) marker(records[i]);
+    }
     while (!slots.empty()) {
-        if (urma_delete_jetty(slots.back().jetty)) return EBUSY;
+        if (slots.back().retired && !slots.back().destroyRetired())
+            return EBUSY;
+        if (slots.back().jetty && urma_delete_jetty(slots.back().jetty))
+            return EBUSY;
         slots.pop_back();
     }
     if (jfr && urma_delete_jfr(jfr)) return EBUSY;
@@ -63,8 +119,10 @@ int Lane::release() {
 }
 
 int Device::Impl::release() {
-    for (auto& lane : lanes)
+    for (auto& lane : lanes) {
+        if (lane.probe && lane.probe->release()) return EBUSY;
         if (lane.release()) return EBUSY;
+    }
     for (auto& [key, target] : targets)
         if (target->release()) return EBUSY;
     for (auto& [key, seg] : segments)
@@ -82,6 +140,11 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails,
                                        Options options) {
     if (rails.empty() || !options.logical_id || !options.send_jettys_per_rail)
         return {};
+    if (options.probe_interval.count() < 0 ||
+        options.probe_timeout.count() <= 0 ||
+        options.probe_backoff_max < options.probe_interval ||
+        options.refill_interval.count() < 0)
+        return {};
     auto impl = std::make_unique<Impl>();
     impl->options = std::move(options);
     impl->lanes.reserve(rails.size());
@@ -97,7 +160,12 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails,
         }
         impl->lanes.emplace_back();
         impl->lanes.back().rail = std::move(rail);
-        if (!impl->lanes.back().create(impl->options.send_jettys_per_rail)) {
+        auto& lane = impl->lanes.back();
+        if (impl->options.native_probe)
+            lane.probe = std::make_unique<ProbeChannel>();
+        impl->send_capacity += impl->options.send_jettys_per_rail;
+        if (!lane.create(impl->options.send_jettys_per_rail) ||
+            (lane.probe && !lane.probe->init(lane.rail))) {
             impl->release();
             return {};
         }
@@ -159,6 +227,11 @@ int drop(Table& table, typename Table::key_type key) {
 urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers) {
     std::lock_guard guard(impl_->lock);
     if (impl_->stopping || peers.size() != impl_->lanes.size()) return nullptr;
+    if (impl_->options.native_probe) {
+        for (const auto& peer : peers)
+            if (!peer.probe_segment.ubva.va || peer.probe_segment.len < 1)
+                return nullptr;
+    }
     auto* handle =
         acquire(impl_->targets, peers.size(), urma_unimport_jetty,
                 [&](size_t i) -> urma_target_jetty_t* {
@@ -170,6 +243,9 @@ urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers) {
                                              &peer.jetty, &peer.token);
                 });
     if (handle) {
+        auto& target = *impl_->targets.at(handle);
+        for (size_t i = 0; i < peers.size(); ++i)
+            target.edges.push_back(impl_->lanes[i].edgeFor(peers[i]));
         handle->id = peers.front().jetty.jetty_id;
         handle->trans_mode = URMA_TM_RM;
         handle->type = URMA_JETTY;
@@ -179,7 +255,10 @@ urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers) {
 
 int Device::unimportJetty(urma_target_jetty_t* target) {
     std::lock_guard guard(impl_->lock);
-    return drop(impl_->targets, target);
+    int rc = drop(impl_->targets, target);
+    if (!rc)
+        for (auto& lane : impl_->lanes) lane.service_edges = true;
+    return rc;
 }
 
 urma_target_seg_t* Device::registerSegment(
