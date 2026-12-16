@@ -22,6 +22,8 @@ struct Rail {
     urma_jfc_cfg_t jfc{};
     urma_jfr_cfg_t jfr{};
     urma_jetty_cfg_t jetty{};
+    // Lower ranks are preferred at bootstrap and during failover.
+    size_t topology_rank{};
 };
 
 struct Options {
@@ -93,8 +95,11 @@ class Device final {
     // exchange jettyIds again and import fresh peer descriptors before
     // activate.
     int rebuildPath(PathId id);
-    // Call only after the peer has quiesced the old epoch and agreed on the
-    // replacement rail. Previously posted receives are never silently cloned.
+    // Zero while draining or if no path can be proposed. Exchange the
+    // module's proposal with the peer before moving an ordered connection.
+    PathId proposedPath() const;
+    // Confirm the agreed proposal after both sides quiesce the old epoch.
+    // Any other healthy ID is rejected with ESTALE. Repost receives once.
     int activate(PathId id, uint64_t peer_epoch);
     void beginStop();
     // EBUSY while completions remain. Continue polling, then retry close.

@@ -317,18 +317,19 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
             in_use_before = bucket.in_use;
             // LIFO scan: newest returned member first; JFC credit matching
             // happens inside the LIFO order (non-blocking reservation).
-            for (auto it = bucket.idle.begin();
-                 !bucket.prefilling && it != bucket.idle.end(); ++it) {
-                auto token = credits_->tryReserve((*it)->jfc_index, 1);
-                if (!token.has_value()) continue;
-                chosen = std::move(*it);
+            auto slot = ub_core::reserveLane(
+                bucket.prefilling ? 0 : bucket.idle.size(), 0, [&](size_t i) {
+                    auto token =
+                        credits_->tryReserve(bucket.idle[i]->jfc_index, 1);
+                    if (!token) return false;
+                    credit_token = *token;
+                    return true;
+                });
+            if (slot) {
+                chosen = std::move(bucket.idle[*slot]);
                 chosen_jfc = chosen->jfc_index;
-                credit_token = *token;
-                // Copied under the pool mutex: a claim compares this snapshot
-                // after the lease without re-reading the member.
                 chosen_error_epoch = chosen->error_epoch;
-                bucket.idle.erase(it);
-                break;
+                bucket.idle.erase(bucket.idle.begin() + *slot);
             }
             if (chosen != nullptr) {
                 chosen->state = PoolMemberState::kInUse;
@@ -1500,17 +1501,11 @@ ClaimVerdict SendJettyPool::tryClaimPost(
         return ClaimVerdict{ClaimClosed::kMemberRetired};
     }
     const PoolMember& member = *request.member;
-    if (member.pool_key != pool_key ||
-        member.state != PoolMemberState::kInUse) {
-        return ClaimVerdict{ClaimClosed::kMemberRetired};
-    }
-    if (member.lane.lane_generation != request.lane_generation) {
-        return ClaimVerdict{ClaimClosed::kGenerationMoved};
-    }
-    if (member.error_epoch != request.error_epoch_snapshot) {
-        return ClaimVerdict{ClaimClosed::kErrorEpochMoved};
-    }
-    return ClaimVerdict{ClaimClosed::kNone};
+    return ClaimVerdict{ub_core::checkClaim(
+        stopping_,
+        member.pool_key == pool_key && member.state == PoolMemberState::kInUse,
+        member.lane.lane_generation, request.lane_generation,
+        member.error_epoch, request.error_epoch_snapshot)};
 }
 
 void SendJettyPool::beginStop() {

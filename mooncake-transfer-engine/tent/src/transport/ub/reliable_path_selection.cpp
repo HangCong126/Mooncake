@@ -21,13 +21,11 @@ uint64_t deadlineAfter(uint64_t now_ns, uint64_t timeout_ns) {
 constexpr uint64_t kTimedDeferNs = 10'000'000ULL;
 }  // namespace
 
-Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
-                                     std::shared_ptr<UbEndpoint>& endpoint,
-                                     UbPostPath& path,
-                                     QuotaReservation& reservation,
-                                     DeferPlan& plan,
-                                     UbPathVersion& path_version,
-                                     bool& table_only) {
+Status UbWorkers::routeTransfer(const PendingSlice& pending, Route& route,
+                                std::shared_ptr<UbEndpoint>& endpoint,
+                                UbPostPath& path, QuotaReservation& reservation,
+                                DeferPlan& plan, UbPathVersion& path_version,
+                                bool& table_only) {
     const auto& table = route.metadata->ready_paths;
     const uint64_t endpoint_epoch =
         ready_path_epoch_.load(std::memory_order_acquire);
@@ -38,154 +36,110 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
     const uint64_t now = steadyNowNs();
     const auto length = pending.slice->spec().length;
     const auto publication_revision =
-        route.adjacency_snapshot ? route.adjacency_snapshot->publication_revision
-                                 : 0;
-    const auto graph = table->find(route.local_location, pending.device_mask,
-                                   pending.target_id, endpoint_epoch,
-                                   health_epoch, now, publication_revision,
-                                   peer_endpoint_epoch);
+        route.adjacency_snapshot
+            ? route.adjacency_snapshot->publication_revision
+            : 0;
+    const auto graph =
+        table->find(route.local_location, pending.device_mask,
+                    pending.target_id, endpoint_epoch, health_epoch, now,
+                    publication_revision, peer_endpoint_epoch);
     if (graph && !route.adjacency().peer_eid_unmatched) {
-        struct Choice {
-            const ReadyPath* edge;
-            std::shared_ptr<UbEndpoint> endpoint;
-            UbPathSelectionScore score;
-        };
+        const auto inspect = [&](size_t begin, size_t count,
+                                 ub_core::PathFacts* out) {
+            constexpr auto batch = ub_core::PathRouter::kBatch;
+            std::array<UbPostPath, batch> paths;
+            std::array<QuotaAvailability, batch> capacity;
+            std::array<double, batch> bandwidth;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& edge = graph->edges[begin + i];
+                paths[i] = edge.path;
+                auto& facts = out[i];
+                const auto owner = edge.endpoint.lock();
+                facts.stale =
+                    !owner || !owner->ready() || !owner->context()->active();
+                if (facts.stale) continue;
 
-        const auto retry = pending.slice->snapshot().retry_count;
-        bool stale = false;
-        bool pool_busy = false;
-        bool quota_busy = false;
-        bool path_busy = false;
-        const auto evaluate = [&](const ReadyPath& edge) -> std::optional<Choice> {
-            auto candidate = edge.endpoint.lock();
-            if (!candidate || !candidate->ready() ||
-                !candidate->context()->active()) {
-                stale = true;
-                return std::nullopt;
-            }
-            const auto& key = edge.probe_key;
-            if (route.adjacency().enforced &&
-                (param_error_edges_.invalid(key) ||
-                 route.adjacency().check(edge.path.local_topology_id,
-                                       edge.path.remote_device_id) !=
-                     AdjacencyDecision::kAllowed)) {
-                return std::nullopt;
-            }
-            if (probe_manager_ &&
-                !(key.valid() ? probe_manager_->businessPathUsable(key)
-                              : probe_manager_->businessPathUsable(edge.path))) {
-                path_busy = true;
-                return std::nullopt;
-            }
-            UbPathLoad load{};
-            const auto current =
-                path_registry_->readReadyLoad(edge.version, load);
-            if (current != UbPathReadResult::kReady) {
-                stale |= current == UbPathReadResult::kStale;
-                path_busy |= current == UbPathReadResult::kBlocked;
-                return std::nullopt;
-            }
-            const auto pool = candidate->context()->pooledSendPool();
-            if (pool && !pool->mayLease(edge.version.key.pool)) {
-                pool_busy = true;
-                return std::nullopt;
-            }
-            return Choice{
-                &edge, std::move(candidate),
-                UbPathSelectionScore{
-                    .quota_available = true,
+                const auto& key = edge.probe_key;
+                facts.reachable =
+                    !route.adjacency().enforced ||
+                    (!param_error_edges_.invalid(key) &&
+                     route.adjacency().check(edge.path.local_topology_id,
+                                             edge.path.remote_device_id) ==
+                         AdjacencyDecision::kAllowed);
+                if (!facts.reachable) {
+                    facts.stale = true;
+                    continue;
+                }
+                UbPathLoad load{};
+                const auto state =
+                    path_registry_->readReadyLoad(edge.version, load);
+                facts.stale = state == UbPathReadResult::kStale;
+                facts.healthy =
+                    state == UbPathReadResult::kReady &&
+                    (!probe_manager_ ||
+                     (key.valid()
+                          ? probe_manager_->businessPathUsable(key)
+                          : probe_manager_->businessPathUsable(edge.path)));
+                const auto pool = owner->context()->pooledSendPool();
+                facts.leaseable =
+                    !pool || pool->mayLease(edge.version.key.pool);
+                facts.ordinal = edge.rail_index;
+                facts.period = edge.rail_count;
+                facts.score = UbPathSelectionScore{
                     .topology_rank = edge.topology_rank,
                     .path_inflight_wrs = load.path_wrs,
                     .path_inflight_bytes = load.path_bytes,
-                    .retry_order =
-                        (edge.rail_index + edge.rail_count -
-                         retry % edge.rail_count) % edge.rail_count,
                     .local_topology_id = edge.path.local_topology_id,
                     .remote_device_id = edge.path.remote_device_id,
                     .target_inflight_wrs = load.target_wrs,
-                    .target_inflight_bytes = load.target_bytes}};
-        };
-        const auto pick = [&]() {
-            // Bound the work under each shared lock. Larger graphs are read
-            // in chunks and compared with the same best-so-far score.
-            constexpr size_t kReadBatch = 8;
-            std::array<Choice, kReadBatch> choices;
-            std::array<UbPostPath, kReadBatch> paths;
-            std::array<QuotaAvailability, kReadBatch> capacity;
-            std::array<double, kReadBatch> bandwidth;
-            std::optional<Choice> best;
-            size_t count = 0;
-            const auto rank = [&] {
-                if (count == 0) return;
-                quota_->readAvailability(std::span(paths).first(count), length,
-                                         std::span(capacity).first(count));
-                size_t eligible = 0;
-                for (size_t index = 0; index < count; ++index) {
-                    if (!capacity[index].can_acquire) {
-                        quota_busy = true;
-                        continue;
-                    }
-                    auto& choice = choices[index];
-                    choice.score.normalized_inflight =
-                        capacity[index].normalized_inflight;
-                    choice.score.normalized_quota_wrs =
-                        capacity[index].normalized_outstanding_wrs;
-                    paths[eligible] = choice.edge->path;
-                    if (eligible != index) choices[eligible] = std::move(choice);
-                    ++eligible;
-                }
-                if (eligible == 0) return;
-                rail_monitor_->readBandwidth(
-                    std::span(paths).first(eligible), now,
-                    std::span(bandwidth).first(eligible));
-                for (size_t index = 0; index < eligible; ++index) {
-                    auto& choice = choices[index];
-                    choice.score.has_bandwidth_sample = bandwidth[index] >= 0.0;
-                    choice.score.ewma_bandwidth_bytes_per_second =
-                        bandwidth[index];
-                    if (!best || betterUbPathScore(choice.score, best->score)) {
-                        best = std::move(choice);
-                    }
-                }
-            };
-            for (const auto& edge : graph->edges) {
-                auto choice = evaluate(edge);
-                if (!choice) continue;
-                paths[count] = edge.path;
-                choices[count] = std::move(*choice);
-                if (++count == kReadBatch) {
-                    rank();
-                    count = 0;
-                }
+                    .target_inflight_bytes = load.target_bytes};
             }
-            rank();
-            return best;
-        };
-        // Retry the table once if another posting lane wins the reservation
-        // after scoring. A single raced edge must not stall a free alternate.
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto best = pick();
-            if (!best) break;
-            if (auto acquired = quota_->tryAcquire(best->edge->path, length)) {
-                endpoint = best->endpoint;
-                path = best->edge->path;
-                path_version = best->edge->version;
-                reservation = *acquired;
-                if (stale) table->invalidate(graph);
-                ready_path_selections_.fetch_add(1, std::memory_order_relaxed);
-                table_only = true;
-                return Status::OK();
+            quota_->readAvailability(std::span(paths).first(count), length,
+                                     std::span(capacity).first(count));
+            rail_monitor_->readBandwidth(std::span(paths).first(count), now,
+                                         std::span(bandwidth).first(count));
+            for (size_t i = 0; i < count; ++i) {
+                auto& score = out[i].score;
+                score.quota_available = capacity[i].can_acquire;
+                score.normalized_inflight = capacity[i].normalized_inflight;
+                score.normalized_quota_wrs =
+                    capacity[i].normalized_outstanding_wrs;
+                score.has_bandwidth_sample = bandwidth[i] >= 0.0;
+                score.ewma_bandwidth_bytes_per_second = bandwidth[i];
             }
-            quota_busy = true;
+        };
+        bool expired = false;
+        const auto decision = ub_core::PathRouter::select(
+            graph->edges.size(), pending.slice->snapshot().retry_count, inspect,
+            [&](size_t index) {
+                const auto& edge = graph->edges[index];
+                auto owner = edge.endpoint.lock();
+                if (!owner || !owner->ready() || !owner->context()->active()) {
+                    expired = true;
+                    return false;
+                }
+                auto ticket = quota_->tryAcquire(edge.path, length);
+                if (!ticket) return false;
+                endpoint = std::move(owner);
+                reservation = *ticket;
+                return true;
+            });
+        if (decision.stale || expired) table->invalidate(graph);
+        if (decision.index) {
+            const auto& edge = graph->edges[*decision.index];
+            path = edge.path;
+            path_version = edge.version;
+            ready_path_selections_.fetch_add(1, std::memory_order_relaxed);
+            table_only = true;
+            return Status::OK();
         }
-        if (stale) {
-            table->invalidate(graph);
-        } else if (pool_busy || quota_busy || path_busy) {
-            // Capacity and health changes leave this version of the table
-            // intact. Timed deferral covers mixed misses and cooldowns.
-            plan.reason = quota_busy ? DeferReason::kQuota
-                          : pool_busy ? DeferReason::kPoolIdle
-                                      : DeferReason::kPathUnavailable;
+        using ub_core::Blocked;
+        if (!expired && !decision.stale && decision.blocked != Blocked::kNone) {
+            plan.reason = decision.blocked == Blocked::kQuota
+                              ? DeferReason::kQuota
+                          : decision.blocked == Blocked::kPool
+                              ? DeferReason::kPoolIdle
+                              : DeferReason::kPathUnavailable;
             plan.expire_ns = deadlineAfter(now, kTimedDeferNs);
             table_only = true;
             return Status::TooManyRequests(
@@ -194,9 +148,8 @@ Status UbWorkers::selectReliablePath(const PendingSlice& pending, Route& route,
     }
 
     ReliableRoute prepared;
-    auto status = chooseAndResolveEndpoint(pending, route, endpoint, path,
-                                           reservation, &plan, &path_version,
-                                           &prepared);
+    auto status = resolveRoute(pending, route, endpoint, path, reservation,
+                               &plan, &path_version, &prepared);
     if (!prepared.edges.empty()) {
         prepared.locality = route.local_location;
         prepared.device_mask = pending.device_mask;

@@ -27,7 +27,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -171,10 +170,6 @@ class PooledPlane final : public pooled::PooledHost {
     JettyLaneService lane_service_;
     pooled::PooledReliability core_;
     std::atomic<uint64_t> next_host_attempt_id_{1};
-    // Serializes evidence_epoch allocation with publication so two posting
-    // threads cannot publish the same PathId out of epoch order.
-    std::mutex publish_mutex_;
-    uint64_t next_evidence_epoch_{1};
 };
 
 }  // namespace mooncake::tent::ub

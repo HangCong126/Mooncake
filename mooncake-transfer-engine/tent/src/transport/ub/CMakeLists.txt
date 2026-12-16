@@ -2,13 +2,25 @@ if(NOT USE_UB)
   return()
 endif()
 
-# UB owns the device and the pooled send path. Keep the provider separate
-# so a host can supply its own adapter without linking the native SDK.
-add_library(tent_ub_portable STATIC pooled_host_api.cpp)
+# The existing PooledPlane and JettyLaneService adapt TENT resources to
+# the same portable engine as the standalone URMA device. Do not link the
+# device itself: its queues and poller would duplicate TENT's resources.
+if(USE_UB_RELIABILITY)
+  if(NOT TARGET ub_reliability_portable)
+    add_subdirectory(ub-reliability)
+  endif()
+  add_library(tent_ub_portable INTERFACE)
+  target_link_libraries(tent_ub_portable INTERFACE ub_reliability_portable)
+else()
+  set(UB_CORE_TARGET tent_ub_portable)
+  include(ub-core/portable.cmake)
+endif()
+
 target_include_directories(
   tent_ub_portable
-  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../../include>)
-target_compile_features(tent_ub_portable PUBLIC cxx_std_20)
+  INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../../include>)
+target_compile_features(tent_ub_portable INTERFACE cxx_std_20)
+target_link_libraries(tent_interface INTERFACE ub_core_headers)
 
 add_library(
   tent_ub_pool STATIC
@@ -30,6 +42,7 @@ endif()
 add_library(
   tent_ub_runtime STATIC
   path_registry.cpp
+  pooled_host_api.cpp
   pooled_plane.cpp
   probe_link_manager.cpp
   reliable_path_selection.cpp
@@ -68,7 +81,8 @@ endif()
 
 # Both builds of urma_adapter.cpp include the inline SpDiag instrumentation.
 add_library(tent_ub_adapter_deps INTERFACE)
-target_link_libraries(tent_ub_adapter_deps INTERFACE tent_status Urma::urma)
+target_link_libraries(tent_ub_adapter_deps INTERFACE tent_status
+                                                     ub_core_headers Urma::urma)
 if(TARGET SpDiag::spdiag_lib)
   target_link_libraries(tent_ub_adapter_deps INTERFACE SpDiag::spdiag_lib)
 endif()

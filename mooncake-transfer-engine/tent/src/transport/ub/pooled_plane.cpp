@@ -46,30 +46,6 @@ bool retryablePostStatus(const Status& status) {
            status.IsRdmaError();
 }
 
-pooled::PostAcceptance toCoreAcceptance(PostAcceptance acceptance) {
-    switch (acceptance) {
-        case PostAcceptance::kNotAccepted:
-            return pooled::PostAcceptance::kNotAccepted;
-        case PostAcceptance::kAccepted:
-            return pooled::PostAcceptance::kAccepted;
-        case PostAcceptance::kUnknown:
-            return pooled::PostAcceptance::kUnknown;
-    }
-    return pooled::PostAcceptance::kUnknown;
-}
-
-PostAcceptance fromCoreAcceptance(pooled::PostAcceptance acceptance) {
-    switch (acceptance) {
-        case pooled::PostAcceptance::kNotAccepted:
-            return PostAcceptance::kNotAccepted;
-        case pooled::PostAcceptance::kAccepted:
-            return PostAcceptance::kAccepted;
-        case pooled::PostAcceptance::kUnknown:
-            return PostAcceptance::kUnknown;
-    }
-    return PostAcceptance::kUnknown;
-}
-
 // Brackets a native post with the core handler reference plus the legacy
 // CompletionRecord handler_refs bit, so a timeout scan defers a record whose
 // post has not returned yet (D-7) and settlement waits for the post stack.
@@ -99,52 +75,6 @@ class CoreHandlerScope {
 PooledPlane::PooledPlane(UbWorkers& workers) : workers_(workers) {}
 
 PooledPlane::~PooledPlane() = default;
-
-bool PooledPlane::pathIdFor(const UbPostPath& path,
-                                pooled::PathId& out) {
-    if (path.local_topology_id < 0 || path.remote_device_id < 0 ||
-        path.endpoint_generation == 0) {
-        return false;
-    }
-    uint64_t id = 0xcbf29ce484222325ULL;
-    const auto mix = [&id](uint64_t value) {
-        id ^= value;
-        id *= 0x100000001b3ULL;
-    };
-    mix(static_cast<uint64_t>(
-        static_cast<uint32_t>(path.local_topology_id)));
-    mix(static_cast<uint64_t>(path.remote_segment_id));
-    mix(static_cast<uint64_t>(static_cast<uint32_t>(path.remote_device_id)));
-    if (id == 0) id = 1;
-    out = id;
-    return true;
-}
-
-void PooledPlane::publishEligible(const UbPostPath& path) {
-    pooled::PathId id = 0;
-    if (!pathIdFor(path, id)) return;
-    std::lock_guard<std::mutex> lock(publish_mutex_);
-    pooled::PathPublication publication;
-    publication.id = id;
-    publication.generation = path.endpoint_generation;
-    publication.evidence_epoch = next_evidence_epoch_++;
-    publication.verified_physical = true;
-    publication.health = pooled::PathHealth::kEligible;
-    (void)core_.publishPath(publication);
-}
-
-void PooledPlane::publishFaulted(const UbPostPath& path) {
-    pooled::PathId id = 0;
-    if (!pathIdFor(path, id)) return;
-    std::lock_guard<std::mutex> lock(publish_mutex_);
-    pooled::PathPublication publication;
-    publication.id = id;
-    publication.generation = path.endpoint_generation;
-    publication.evidence_epoch = next_evidence_epoch_++;
-    publication.verified_physical = true;
-    publication.health = pooled::PathHealth::kFaulted;
-    (void)core_.publishPath(publication);
-}
 
 PooledPlane::Attempt* PooledPlane::attemptOf(
     const pooled::Lease& lease) const {
@@ -415,24 +345,21 @@ void PooledPlane::abandonAttempt(
         deadlineAfter(steadyNowNs(), kTimedDeferNs));
 }
 
-pooled::PostAcceptance PooledPlane::post(
-    pooled::AttemptToken token, const pooled::Candidate& path,
-    const pooled::Request& request,
-    const pooled::Lease& lease) {
-    (void)request;
+pooled::PostAcceptance PooledPlane::post(pooled::AttemptToken token,
+                                         const pooled::Candidate& path,
+                                         const pooled::Request& request,
+                                         const pooled::Lease& lease) {
     auto* a = attemptOf(lease);
-    if (a != nullptr &&
-        (a->lane.pool == nullptr ||
-         a->pre_post != Attempt::PrePostFailure::kNone)) {
+    // The lease and the router's reservation must describe the same
+    // attempt and endpoint generation, including after a cache refresh.
+    pooled::PathId id{};
+    if (!a || request.host_cookie != a || request.lane_context != &a->lane ||
+        !a->endpoint || !a->pending.slice || !a->lane.pool ||
+        a->pre_post != Attempt::PrePostFailure::kNone ||
+        !pathIdFor(a->path, id) || id != path.id ||
+        a->path.endpoint_generation != path.generation) {
         return pooled::PostAcceptance::kNotAccepted;
     }
-    // The request path is the one selected by TENT; verify identity against
-    // the leased context so a stale callback can never borrow another
-    // attempt's record.
-    if (a == nullptr || !a->endpoint || !a->pending.slice) {
-        return pooled::PostAcceptance::kNotAccepted;
-    }
-    (void)path;
 
     const size_t length = a->length;
     auto record = workers_.makeRecord(a->pending, a->endpoint, a->path,
@@ -571,14 +498,12 @@ pooled::PostAcceptance PooledPlane::post(
         }
         // Post-side facts for diagnostics and the retry policy. The core
         // records its own acceptance when post() returns.
-        record->core.acceptance.store(
-            fromCoreAcceptance(toCoreAcceptance(acceptance)),
-            std::memory_order_relaxed);
+        record->core.acceptance.store(acceptance, std::memory_order_relaxed);
         record->core.posted_bytes =
             acceptance == PostAcceptance::kAccepted ? length : 0;
         record->core.post_retryable = retryablePostStatus(status);
         record->core.post_returned.store(true, std::memory_order_release);
-        return toCoreAcceptance(acceptance);
+        return acceptance;
     }
 }
 
@@ -651,13 +576,14 @@ bool PooledPlane::handleCompletion(
         }
         core_.onCompletion(token, success, completed_length);
     } else {
-        // The legacy gate ignores a duplicate CQE (cr_claimed already won) and
-        // settles on the first one. Do not feed it into the core: a second
-        // completion would turn a normal attempt into a fence-required one.
+        // Preserve the first diagnostic record, but feed both CQEs to the
+        // common engine. A contradictory attempt must drain before reuse.
+        core_.onCompletion(token, success, std::nullopt);
         workers_.gate_ctx_.stats.duplicate_cr.fetch_add(
             1, std::memory_order_relaxed);
         LOG_EVERY_N(WARNING, 1000)
-            << "UB duplicate completion ignored: token=" << record->core.token
+            << "UB duplicate completion requires fence: token="
+            << record->core.token
             << " path=" << recordPathText(record->core.path)
             << " generation=" << record->core.jetty_generation;
     }
@@ -724,7 +650,10 @@ void PooledPlane::finalizeRecord(
 
     const uint64_t token = record->pooled_core_token;
     const bool pool_open = record->pool && !record->pool->stopping();
-    auto settlement = core_.tryFinalize(token, pool_open);
+    // The provider may still produce a CQE for an ambiguous post before
+    // its deadline. The shared engine fences contradictions immediately.
+    auto settlement =
+        core_.progress(token, pool_open, pooled::FencePolicy::kWaitForDeadline);
     if (settlement) {
         applySettlement(record, std::move(*settlement), cause);
         return;
@@ -739,25 +668,6 @@ void PooledPlane::finalizeRecord(
         // The WR ended but acceptance is not proven: only a fence may release.
         workers_.gate_ctx_.stats.gate_blocked_by_acceptance.fetch_add(
             1, std::memory_order_relaxed);
-    }
-    // Fence scheduling: a deadline marked while the native post was still in
-    // flight could not request the fence yet (the core only fences a returned
-    // post), and the scan never revisits a record already marked timed out.
-    // Retry here once the post is back. A contradictory CQE after a definite
-    // zero acceptance settles fail-closed through the fence as well. Plain
-    // unknown acceptance still keeps the legacy "drains until deadline scan"
-    // timing.
-    const bool timed_out =
-        record->core.timed_out.load(std::memory_order_acquire) ||
-        record->pooled_timeout_marked.load(std::memory_order_acquire);
-    const bool contradictory_not_accepted =
-        record->pooled_terminal_seen.load(std::memory_order_acquire) &&
-        record->core.post_returned.load(std::memory_order_acquire) &&
-        record->core.acceptance.load(std::memory_order_relaxed) ==
-            PostAcceptance::kNotAccepted;
-    if ((timed_out || contradictory_not_accepted) &&
-        core_.needsFence(token)) {
-        (void)core_.requestFence(token);
     }
 }
 

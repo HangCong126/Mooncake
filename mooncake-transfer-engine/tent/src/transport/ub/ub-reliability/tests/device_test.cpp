@@ -47,7 +47,8 @@ struct Fixture {
     urma_jfr_wr_t recv{}, *bad_rx{};
     urma_cr_t out[8]{};
 
-    Fixture(int timeout_ms = 0, int slots = 1) {
+    Fixture(int timeout_ms = 0, int slots = 1,
+            std::vector<Rail> paths = rails()) {
         CHECK(!state.live);
         state = {};
         Options options;
@@ -57,11 +58,12 @@ struct Fixture {
         options.probe_interval = std::chrono::milliseconds(0);
         options.probe = [&](PathId id) { return id != 1 || healthy; };
         options.drained = [&](auto, auto*, auto*, auto*) { return fenced; };
-        d = Device::create(rails(), options);
+        const auto count = paths.size();
+        d = Device::create(std::move(paths), options);
         CHECK(d && d->jettyIds().at(1).id == 12);
-        std::vector<Peer> peers(2);
-        std::vector<RemoteSegment> segments(2);
-        for (int i = 0; i < 2; ++i) {
+        std::vector<Peer> peers(count);
+        std::vector<RemoteSegment> segments(count);
+        for (size_t i = 0; i < count; ++i) {
             peers[i].jetty.type = URMA_JETTY;
             peers[i].jetty.trans_mode = URMA_TM_RM;
             peers[i].jetty.jetty_id.id = 101 + i;
@@ -73,7 +75,7 @@ struct Fixture {
         urma_seg_cfg_t cfg{};
         cfg.va = 1024;
         cfg.len = 256;
-        local = d->registerSegment({cfg, cfg});
+        local = d->registerSegment(std::vector<urma_seg_cfg_t>(count, cfg));
         CHECK(local && remote && target &&
               d->descriptors(local).at(1).token_id == 2);
         buffer[0] = {1024, 16, local, nullptr};
@@ -113,8 +115,11 @@ void testYltFifo() {
 }
 
 void testCapsuleAndReceive() {
-    Fixture f;
-    CHECK(!f.d->activate(2, 1));
+    auto paths = rails();
+    paths.front().topology_rank = 5;
+    Fixture f(0, 1, std::move(paths));
+    CHECK(f.d->activePath() == 2);
+    CHECK(f.d->activate(1, 1) == ESTALE);
     f.send.opcode = URMA_OPC_SEND_IMM;
     f.send.send.imm_data = 456;
     f.send.user_ctx = 0x12345678;
@@ -169,6 +174,28 @@ void testPool() {
     CHECK(f.poll() == 1);
 }
 
+void testFailoverRanking() {
+    auto paths = rails();
+    paths[1].topology_rank = 10;
+    paths.push_back(paths.front());
+    paths.back().id = 3;
+    paths.back().context = std::make_shared<urma_context_t>();
+    paths.back().context->eid_index = 3;
+    Fixture f(0, 1, std::move(paths));
+    CHECK(!f.d->reportFault(1));
+    CHECK(f.post() == ENETDOWN && state.calls.empty());
+    CHECK(f.d->proposedPath() == 3);
+    CHECK(f.d->activate(2, 1) == ESTALE);
+    f.send.opcode = URMA_OPC_WRITE;
+    f.send.rw = {};
+    f.send.rw.src = {f.buffer, 2};
+    f.send.rw.dst = {&f.peer, 1};
+    CHECK(!f.post() && f.d->activePath() == 3);
+    CHECK(state.calls.front().rail == 3);
+    state.finish(0, 48);
+    CHECK(f.poll() == 1 && !f.out[0].status);
+}
+
 void testOneSided() {
     Fixture f;
     f.send.opcode = URMA_OPC_WRITE;
@@ -184,6 +211,10 @@ void testOneSided() {
     CHECK(f.poll() == 1 && !f.out[0].status);
     f.send.opcode = URMA_OPC_WRITE_IMM;
     f.send.rw.notify_data = 321;
+    CHECK(f.post() == ENOTCONN && f.bad == &f.send);
+    CHECK(f.d->postJfrWr(&f.recv, &f.bad_rx) == ENOTCONN);
+    CHECK(state.calls.size() == 2);
+    CHECK(!f.d->activate(f.d->proposedPath(), 1));
     CHECK(!f.post() && state.calls[2].tx.rw.notify_data == 321);
     state.finish(2);
     CHECK(f.poll() == 1);
@@ -225,15 +256,35 @@ void testFaultAndFence() {
     CHECK(f.post() == ENETDOWN && f.bad == &f.send);
     CHECK(!f.poll() && state.flushes == 1);
     CHECK(f.d->releaseSegment(f.local) == EBUSY);
+    CHECK(!f.d->proposedPath());
     CHECK(f.d->activate(2, 1) == EBUSY && state.calls.size() == 1);
     f.fenced = true;
     CHECK(f.poll() == 1 && f.out[0].status == URMA_CR_WR_FLUSH_ERR);
     CHECK(f.d->activate(1, 1) == ENETDOWN);
-    CHECK(!f.d->activate(2, 1) && f.d->activate(2, 1) == ESTALE);
+    const auto proposal = f.d->proposedPath();
+    CHECK(proposal == 2);
+    CHECK(!f.d->activate(proposal, 1) && f.d->activate(proposal, 1) == ESTALE);
     CHECK(!f.post());
     state.finish(1);
     CHECK(f.poll() == 1 && f.out[0].status == URMA_CR_SUCCESS);
     CHECK(state.calls.size() == 2);
+}
+
+void testStaleProposal() {
+    Fixture f;
+    CHECK(!f.post());
+    state.finish(0);
+    CHECK(f.poll() == 1);
+    CHECK(!f.d->reportFault(1));
+    const auto old = f.d->proposedPath();
+    CHECK(old == 2 && f.post() == ENETDOWN);
+    CHECK(!f.poll());  // A successful probe recovers the idle original path.
+    CHECK(f.d->proposedPath() == 1);
+    CHECK(f.d->activate(old, 1) == ESTALE);
+    CHECK(!f.d->activate(f.d->proposedPath(), 1));
+    CHECK(!f.post() && state.calls.size() == 2 && state.calls.back().rail == 1);
+    state.finish(1);
+    CHECK(f.poll() == 1);
 }
 
 void testRebuild() {
@@ -325,6 +376,7 @@ int main() {
     testRollback();
     testYltFifo();
     testCapsuleAndReceive();
+    testFailoverRanking();
     testOneSided();
     testPool();
     testPrefixAndCredits();
@@ -332,5 +384,6 @@ int main() {
     testStop();
     testHealth();
     testDuplicate();
+    testStaleProposal();
     testRebuild();
 }

@@ -1,23 +1,10 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
-//
-// Shared post-acceptance tristate (interface 5). The provider adapter and the
-// host-neutral pooled reliability core agree on this enum identity without
-// either side depending on the other's headers.
 
-#ifndef UB_RELIABILITY_POST_ACCEPTANCE_H_
-#define UB_RELIABILITY_POST_ACCEPTANCE_H_
+#pragma once
 
-#include <cstdint>
+#include "ub_core/post_acceptance.h"
 
 namespace mooncake::ub_reliability {
-
-enum class PostAcceptance : uint8_t {
-    kNotAccepted = 0,
-    kAccepted = 1,
-    kUnknown = 2,
-};
-
+using ub_core::PostAcceptance;
 }  // namespace mooncake::ub_reliability
-
-#endif  // UB_RELIABILITY_POST_ACCEPTANCE_H_

@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ub_core/path_router.h"
 #include "tent/common/status.h"
 #include "tent/transport/ub/buffers.h"
 #include "tent/transport/ub/completion_record.h"
@@ -66,42 +67,6 @@ using LocalDeviceFailureHandler =
     std::function<Status(NicId local_topology_id)>;
 
 using UbPathSelectionScore = ub::PathScore;
-inline constexpr auto betterUbPathScore = ub::betterPathScore;
-
-// Orders pre-scored rails for lazy endpoint resolution. `local_topology_ids`
-// holds each rail's local device in pre-score order, and the returned values
-// are indices into it.
-//
-// Pass one takes the highest-scoring rail of every local device, so the
-// candidates that actually get resolved span devices instead of piling onto
-// whichever device ranks best. Pass two appends the remaining rails, so a
-// caller that still needs candidates - a single-device topology, or a rail that
-// failed to resolve - can fill its floor without attempting a rail twice.
-[[nodiscard]] inline std::vector<size_t> ubResolutionAttemptOrder(
-    const std::vector<NicId>& local_topology_ids) {
-    const size_t count = local_topology_ids.size();
-    std::vector<bool> taken(count, false);
-    std::vector<size_t> order;
-    order.reserve(count);
-    for (size_t index = 0; index < count; ++index) {
-        const auto id = local_topology_ids[index];
-        bool known_device = false;
-        for (size_t earlier : order) {
-            if (local_topology_ids[earlier] == id) {
-                known_device = true;
-                break;
-            }
-        }
-        if (known_device) continue;
-        order.push_back(index);
-        taken[index] = true;
-    }
-    for (size_t index = 0; index < count; ++index) {
-        if (!taken[index]) order.push_back(index);
-    }
-    return order;
-}
-
 // W3 business-path counters (design §13). The values are cumulative except
 // queue_depth/parked_depth, which are sampled at snapshot() time.
 struct UbBusinessStatsSnapshot {
@@ -342,14 +307,7 @@ class UbWorkers final : public gate::Sink {
         // recovery cooldown). Every other reason is bumped by its release site.
         uint64_t expire_ns{0};
     };
-    struct LocalDeviceCandidate {
-        NicId id{-1};
-        size_t topology_rank{kUbDevicePriorityRanks};
-        // Snapshot of the context's inflight bytes taken once before sorting.
-        // The live counter is updated by other posting/polling threads, so
-        // reading it inside the comparator would break strict weak ordering.
-        uint64_t inflight_bytes{0};
-    };
+    using LocalDeviceCandidate = ub_core::LocalPort;
 
     // popPending distinguishes "took an item", "the deferred set has wake-ups
     // to reflow" and "posting stopped" so the posting loop never sleeps on a
@@ -468,18 +426,17 @@ class UbWorkers final : public gate::Sink {
     void storeRouteMetadata(const UbSegmentRef& pin, const BufferDesc& buffer,
                             SegmentID peer,
                             const std::shared_ptr<RouteMetadata>& metadata);
-    Status chooseAndResolveEndpoint(const PendingSlice& pending, Route& route,
-                                    std::shared_ptr<UbEndpoint>& endpoint,
-                                    UbPostPath& path,
-                                    QuotaReservation& reservation,
-                                    DeferPlan* plan = nullptr,
-                                    UbPathVersion* path_version = nullptr,
-                                    ReliableRoute* prepared = nullptr);
-    Status selectReliablePath(const PendingSlice& pending, Route& route,
-                              std::shared_ptr<UbEndpoint>& endpoint,
-                              UbPostPath& path, QuotaReservation& reservation,
-                              DeferPlan& plan, UbPathVersion& path_version,
-                              bool& table_only);
+    Status resolveRoute(const PendingSlice& pending, Route& route,
+                        std::shared_ptr<UbEndpoint>& endpoint, UbPostPath& path,
+                        QuotaReservation& reservation,
+                        DeferPlan* plan = nullptr,
+                        UbPathVersion* path_version = nullptr,
+                        ReliableRoute* prepared = nullptr);
+    Status routeTransfer(const PendingSlice& pending, Route& route,
+                         std::shared_ptr<UbEndpoint>& endpoint,
+                         UbPostPath& path, QuotaReservation& reservation,
+                         DeferPlan& plan, UbPathVersion& path_version,
+                         bool& table_only);
     // Namespace first: probe tokens are routed to the PLM before the business
     // table can silently drop them (design §11.2). `local_nic`/`jfc_index`
     // identify the polling slot for the interface-8 reports; the fence/stop

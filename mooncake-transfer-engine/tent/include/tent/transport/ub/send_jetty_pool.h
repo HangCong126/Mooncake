@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "tent/common/status.h"
+#include "ub_core/lane.h"
 #include "tent/transport/ub/admission.h"
 #include "tent/transport/ub/jfc.h"
 #include "tent/transport/ub/native_budget.h"
@@ -271,13 +272,7 @@ struct LeaseWithCredit {
 // check total for a future multi-owner / background-retirement model and pin
 // the intended verdicts in unit tests. They must not be read as evidence of a
 // current race, and no extra lock is needed on their account.
-enum class ClaimClosed : uint8_t {
-    kNone = 0,
-    kPoolStopping,     // beginStop() happened after the lease was taken
-    kMemberRetired,    // member is no longer kInUse (retired/quarantined)
-    kGenerationMoved,  // lane_generation no longer matches the lease snapshot
-    kErrorEpochMoved,  // the member was retired after the lease was taken
-};
+using ub_core::ClaimClosed;
 
 inline const char* claimClosedName(ClaimClosed closed) noexcept {
     switch (closed) {

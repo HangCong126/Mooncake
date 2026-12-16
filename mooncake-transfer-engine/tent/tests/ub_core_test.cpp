@@ -1749,14 +1749,20 @@ TEST(UbReliableDeviceTest, ScansPublishedEdgesAndRejectsStaleGraphs) {
     device.publish(std::move(graph));
     const auto live = device.find("cpu:0", 3, 4, 5, 6, 99, 8, 2);
     ASSERT_NE(live, nullptr);
-    const auto selected = Paths::select<int>(
-        *live,
-        [](int edge) -> std::optional<int> {
-            if (edge == 1) return std::nullopt;  // Isolated path.
-            return edge;
+    const auto selected = ub_core::PathRouter::select(
+        live->edges.size(), 0,
+        [&](size_t begin, size_t count, ub_core::PathFacts* out) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto edge = live->edges[begin + i];
+                out[i].reachable = true;
+                out[i].healthy = edge != 1;
+                out[i].score.quota_available = true;
+                out[i].score.topology_rank = edge;
+            }
         },
-        std::less<int>{});
-    EXPECT_EQ(selected, 2);
+        [](size_t) { return true; });
+    ASSERT_TRUE(selected.index);
+    EXPECT_EQ(live->edges[*selected.index], 2);
     EXPECT_FALSE(device.find("cpu:0", 1, 4, 5, 6, 99, 8, 2));
     EXPECT_FALSE(device.find("cpu:0", 3, 4, 7, 6, 99, 8, 2));
     EXPECT_FALSE(device.find("cpu:0", 3, 4, 5, 7, 99, 8, 2));
@@ -1788,26 +1794,26 @@ TEST(UbPathSelectionScoreTest, AppliesCapacityLocalityPressureAndBandwidth) {
     saturated.quota_available = false;
     saturated.topology_rank = 0;
     saturated.normalized_inflight = 0.0;
-    EXPECT_TRUE(betterUbPathScore(base, saturated));
+    EXPECT_TRUE(ub_core::betterPathScore(base, saturated));
 
     auto farther = base;
     farther.topology_rank = 1;
     farther.normalized_inflight = 0.0;
-    EXPECT_TRUE(betterUbPathScore(base, farther));
+    EXPECT_TRUE(ub_core::betterPathScore(base, farther));
 
     auto busier = base;
     busier.normalized_inflight = 0.75;
-    EXPECT_TRUE(betterUbPathScore(base, busier));
+    EXPECT_TRUE(ub_core::betterPathScore(base, busier));
 
     // W3 D-11: the tie-break is the per-path in-flight ledger, not the
     // endpoint counter.
     auto path_busier = base;
     path_busier.path_inflight_wrs = 3;
-    EXPECT_TRUE(betterUbPathScore(base, path_busier));
+    EXPECT_TRUE(ub_core::betterPathScore(base, path_busier));
 
     auto slower = base;
     slower.ewma_bandwidth_bytes_per_second = 50.0;
-    EXPECT_TRUE(betterUbPathScore(base, slower));
+    EXPECT_TRUE(ub_core::betterPathScore(base, slower));
 }
 
 TEST(UbRailMonitorTest, PausesOnErrorWindowAndRecoversAfterCooldown) {
@@ -2158,7 +2164,7 @@ TEST(UbRailSelectionTest, AttemptOrderTakesOneRailPerLocalDevice) {
     // Pre-score order puts both rails of device 0 above device 1's, which is
     // what a cold peer with no quota pressure looks like.
     const std::vector<Topology::NicID> ids{0, 0, 1, 1};
-    const auto order = ubResolutionAttemptOrder(ids);
+    const auto order = ub_core::PathRouter::resolutionOrder(ids);
     ASSERT_EQ(order.size(), 4U);
     // Device 0's best rail first, then device 1's, before device 0's second
     // rail: the first two attempts must not share a device.
@@ -2170,7 +2176,7 @@ TEST(UbRailSelectionTest, AttemptOrderTakesOneRailPerLocalDevice) {
 
 TEST(UbRailSelectionTest, AttemptOrderCoversEveryLocalDevice) {
     const std::vector<Topology::NicID> ids{0, 0, 1, 1, 2, 2, 3, 3};
-    const auto order = ubResolutionAttemptOrder(ids);
+    const auto order = ub_core::PathRouter::resolutionOrder(ids);
     ASSERT_EQ(order.size(), 8U);
     EXPECT_EQ(order[0], 0U);
     EXPECT_EQ(order[1], 2U);
@@ -2188,12 +2194,13 @@ TEST(UbRailSelectionTest, SingleDeviceKeepsPreScoreOrder) {
     // With one device there is nothing to spread across, so the attempt order
     // is the pre-score order and the caller's floor of two candidates takes two
     // rails on that device.
-    EXPECT_EQ(ubResolutionAttemptOrder(ids), (std::vector<size_t>{0, 1, 2}));
+    EXPECT_EQ(ub_core::PathRouter::resolutionOrder(ids),
+              (std::vector<size_t>{0, 1, 2}));
 }
 
 TEST(UbRailSelectionTest, AttemptOrderVisitsEveryRailExactlyOnce) {
     const std::vector<Topology::NicID> ids{3, 1, 3, 2, 1};
-    const auto order = ubResolutionAttemptOrder(ids);
+    const auto order = ub_core::PathRouter::resolutionOrder(ids);
     ASSERT_EQ(order.size(), ids.size());
     for (size_t index = 0; index < ids.size(); ++index) {
         EXPECT_EQ(std::count(order.begin(), order.end(), index), 1);

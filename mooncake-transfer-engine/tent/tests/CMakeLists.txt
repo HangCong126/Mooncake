@@ -604,7 +604,8 @@ if(USE_UB)
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/quota.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/node_target_quota.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/rail_monitor.cpp")
-  target_link_libraries(tent_ub_core_test PRIVATE tent_common gtest gtest_main)
+  target_link_libraries(tent_ub_core_test PRIVATE tent_ub_portable tent_common
+                                                  gtest gtest_main)
   target_include_directories(tent_ub_core_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_core_test COMMAND tent_ub_core_test)
@@ -883,6 +884,10 @@ if(USE_UB)
   # into the build; the cross-Context lane ledger (INV-ID-3) is only observable
   # here, so it is registered again.
   add_executable(tent_ub_pool_integration_test ub_pool_integration_test.cpp)
+  if(USE_UB_RELIABILITY)
+    target_sources(tent_ub_pool_integration_test
+                   PRIVATE ub_shared_reliability_test.cpp)
+  endif()
   target_link_libraries(tent_ub_pool_integration_test PRIVATE gtest gtest_main
                                                                  tent_link_group)
   target_include_directories(tent_ub_pool_integration_test

@@ -102,6 +102,12 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails,
             return {};
         }
     }
+    const auto initial = impl->selectPath(false);
+    if (!initial) {
+        impl->release();
+        return {};
+    }
+    impl->active = *initial;
     return std::unique_ptr<Device>(new Device(std::move(impl)));
 }
 

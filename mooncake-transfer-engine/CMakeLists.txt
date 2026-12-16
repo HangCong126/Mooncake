@@ -108,13 +108,13 @@ if (USE_UBSHMEM)
   add_subdirectory(ubshmem-allocator)
 endif()
 
-if (USE_TENT)
-  add_subdirectory(tent)
-endif()
-
 option(USE_UB_RELIABILITY "Build the standalone URMA reliability device" OFF)
 if(USE_UB_RELIABILITY)
   add_subdirectory(tent/src/transport/ub/ub-reliability)
+endif()
+
+if (USE_TENT)
+  add_subdirectory(tent)
 endif()
 
 # tebench only needs the classic Transfer Engine for its default "classic"

@@ -58,8 +58,9 @@ struct JettyLaneState {
     bool retire_requested{false};
     Status retire_status;
 
-    // Keeps the host attempt context alive through Lease::pin.
-    std::shared_ptr<void> owner_pin;
+    // The attempt embeds this state. Only the acquired lease may pin its
+    // owner, otherwise even a rejected submission would retain itself.
+    std::weak_ptr<void> owner_pin;
     // Host admission permit (for example TENT's task-level K slot).
     std::function<bool()> acquire_permit;
     std::function<void()> release_permit;

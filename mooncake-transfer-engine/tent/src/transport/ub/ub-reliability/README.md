@@ -6,7 +6,37 @@ no TENT includes, targets, initialization or control-plane dependencies.
 Existing applications opt in through their transport adapter. This library
 does not register a system provider or intercept URMA calls.
 
+## Shared engine
+
+The sibling `ub-core/` directory is the single C++17 implementation of path
+selection, lane reservation and claim checks, path generations, post acceptance,
+CQE evidence, drain requests and settlement. It has no SDK or host dependency.
+The two adapters each own their runtime state. They never share native handles.
+
+| Build | Path used for pooled RM |
+| --- | --- |
+| TENT with `USE_UB_RELIABILITY=ON` | `PooledPlane` and `JettyLaneService` link the same `ub_reliability_portable` archive as the standalone device. |
+| TENT with the option off | `tent_ub_portable` compiles the common source directly. The `ub-reliability/` directory and native SDK adapter are optional. |
+| Standalone | `ub_reliability_device` links `ub_reliability_portable` and owns the physical queues. |
+
+The module's `PathRouter` plans endpoint discovery, filters unreachable or
+unhealthy entries, ranks available paths and requests a reservation by index.
+If a reservation races, it refreshes the inventory and tries alternatives.
+The TENT cache and cold resolver use this same router. Native SEND and RECV
+callers submit logical WRs without a physical path argument.
+
+TENT supplies its topology, probe evidence, quotas, exclusive leases and
+asynchronous retirement callbacks. The standalone device supplies its peer
+epoch, shared send slots and native poller. An ambiguous post can wait for
+the TENT deadline or start draining immediately on the standalone device.
+Both require proof before releasing memory. A fault followed by recovery
+during lease acquisition still invalidates the original claim.
+
 ## Build
+
+For a source build outside Mooncake, copy `ub-core/` and `ub-reliability/`
+as siblings. A standalone installation combines their public headers under
+one include directory. Rebuild consumers after updating the shared types.
 
 From this directory, point `URMA_ROOT` at an installed SDK or the directory
 containing `urma_api.h`, `urma_types.h` and `urma_opcode.h`.
@@ -15,6 +45,7 @@ containing `urma_api.h`, `urma_types.h` and `urma_opcode.h`.
 cmake -S . -B build -DURMA_ROOT=/path/to/umdk -DBUILD_UNIT_TESTS=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
+cmake --install build --prefix "$PWD/dist"
 ```
 
 The native archive uses the SDK's C functions. If CMake cannot find
@@ -34,11 +65,13 @@ been removed. Existing TENT users keep their native headers and targets.
    entry carries a shared context, JFC/JFR/Jetty configuration, a unique
    nonzero path ID, explicit queue depths and RM transport mode. The device
    creates one JFC and shared JFR per rail and attaches its Jettys to them.
-   The first rail is initially active. Use one device per ordered socket or
-   qpair. The host retains the SDK runtime and any event channels.
+   The module chooses the initial rail by topology rank, breaking ties in
+   inventory order. Use one device per ordered socket or qpair. The host
+   retains the SDK runtime and any event channels.
 2. Exchange `jettyIds()` using the existing authenticated bootstrap channel.
    Match physical paths by ID before passing the ordered peer descriptors
    to `importJetty`. All vector arguments follow the local rail order.
+   Confirm that both peers agree on `activePath()` before enabling messages.
 3. Register the same memory range in each context with `registerSegment`.
    Exchange `descriptors(local)` and call `importSegment` for one-sided
    traffic. Use the logical handle's first-rail address plus byte offset.
@@ -96,8 +129,11 @@ exercise a live YLT peer or SPDK controller.
   receives. A transition to ordered traffic can return `EAGAIN` until
   the pool is idle. Messaging and ordering flags pin the advertised Jetty.
 * A definite rejection can switch idle, one-sided traffic to a healthy
-  rail. Backpressure returns to the caller. A fault, timeout, ambiguous
-  acceptance or contradictory completion never causes blind replay.
+  rail. Lower `Rail::topology_rank` wins among available alternatives, with
+  cyclic order breaking ties. Until the peer confirms that switch, SEND,
+  WRITE_IMM and receive posting return `ENOTCONN`. Backpressure returns to
+  the caller. A fault, timeout, ambiguous acceptance or contradictory
+  completion never causes blind replay.
   Use `reportFault` for external events. Optional peer health checks and
   send deadlines run during polling. Callbacks must be nonblocking,
   nonthrowing and must not reenter this device.
@@ -108,8 +144,11 @@ exercise a live YLT peer or SPDK controller.
   the device retains ownership. A timeout is never a fence. Unknown results
   surface as `URMA_CR_WR_FLUSH_ERR` and require protocol-level recovery.
 * Inspect `pathState` during recovery. Quiesce the old connection, drain
-  records, coordinate a fresh epoch with the peer and call `activate` on
-  both ends. Repost receive buffers before resuming messages. For a retired
+  records and exchange the module's `proposedPath()` value. Zero means no
+  proposal is ready. Only when both proposals match, confirm the ID and a
+  fresh peer epoch via `activate` on both ends. An obsolete or mismatched
+  proposal cannot redirect a queue. Keep the connection quiesced while
+  proposals differ. Repost receives before resuming messages. For a retired
   rail, release old peer handles, call `rebuildPath`, then repeat descriptor
   exchange and import before activating the new queue generation.
 * To stop, call `beginStop`, poll to dispatch outstanding records, then

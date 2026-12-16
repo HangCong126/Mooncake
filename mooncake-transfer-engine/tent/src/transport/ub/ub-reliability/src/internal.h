@@ -80,6 +80,7 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     Options options;
     std::vector<Lane> lanes;
     size_t active{};
+    bool needs_peer_confirmation{};
     bool ordered{}, stopping{}, closed{};
     uint64_t peer_epoch{}, sequence{};
     Clock::time_point next_probe{};
@@ -95,6 +96,7 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     int mapSgl(Pending& p, urma_sg_t& sg, std::vector<urma_sge_t>& copy,
                bool remote, uint64_t& total);
     int prepare(Pending& p, const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx);
+    std::optional<size_t> selectPath(bool peer_handshake) const;
     int submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx, bool via_jfr);
     template <class Wr>
     int chain(Wr* wr, Wr** bad, bool via_jfr);

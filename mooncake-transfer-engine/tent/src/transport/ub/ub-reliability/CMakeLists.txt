@@ -5,11 +5,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   option(BUILD_UNIT_TESTS "Build reliability tests" ${BUILD_TESTING})
 endif()
 
-find_package(Threads REQUIRED)
-add_library(ub_reliability_portable STATIC src/pooled_host_api.cpp)
+# A source bundle contains ub-core alongside the URMA adapter. Neither
+# directory uses the enclosing transport's headers or build targets.
+set(UB_CORE_TARGET ub_reliability_portable)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../ub-core/portable.cmake")
 target_include_directories(ub_reliability_portable PUBLIC include)
-target_compile_features(ub_reliability_portable PUBLIC cxx_std_17)
-target_link_libraries(ub_reliability_portable PUBLIC Threads::Threads)
 
 option(UB_RELIABILITY_DEVICE "Build the URMA work request interface" ON)
 if(UB_RELIABILITY_DEVICE)
@@ -51,5 +51,23 @@ if(BUILD_UNIT_TESTS)
     target_link_libraries(ub_reliability_device_test
                           PRIVATE ub_reliability_device)
     add_test(NAME ub_reliability_device_test COMMAND ub_reliability_device_test)
+  endif()
+endif()
+
+# A standalone installation is self-contained apart from Threads and the
+# native SDK. Avoid adding standalone artifacts to Mooncake's install rules.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  include(GNUInstallDirs)
+  install(TARGETS ub_reliability_portable
+          ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(DIRECTORY ../ub-core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES include/ub_reliability/pooled_host_api.h
+                include/ub_reliability/post_acceptance.h
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ub_reliability)
+  if(UB_RELIABILITY_DEVICE)
+    install(TARGETS ub_reliability_device
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(FILES include/ub_reliability/device.h
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ub_reliability)
   endif()
 endif()

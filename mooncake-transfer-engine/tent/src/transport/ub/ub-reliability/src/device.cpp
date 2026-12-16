@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "internal.h"
+#include "ub_core/lane.h"
+#include "ub_core/path_router.h"
 
 #include <algorithm>
 #include <new>
@@ -108,25 +110,24 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
         ++lane.receives;
     } else {
         const size_t count = p->pooled ? lane.slots.size() : 1;
-        size_t i = 0;
-        for (; i < count; ++i) {
-            p->slot = (lane.cursor + i) % count;
-            auto& slot = lane.slots[p->slot];
-            if (slot.outstanding >= rail.jetty.jfs_cfg.depth) continue;
-            ++slot.outstanding;
-            ++lane.sends;
-            lane.cursor = (p->slot + 1) % count;
-            break;
-        }
-        if (i == count) return {};
+        auto slot = ub_core::reserveLane(count, lane.cursor, [&](size_t i) {
+            return lane.slots[i].outstanding < rail.jetty.jfs_cfg.depth;
+        });
+        if (!slot) return {};
+        p->slot = *slot;
+        ++lane.slots[*slot].outstanding;
+        ++lane.sends;
+        lane.cursor = (*slot + 1) % count;
     }
     return Lease{p->shared_from_this(), p, path.generation, lane.epoch};
 }
 
 bool Device::Impl::claimPost(const Candidate& path, const Lease& lease) {
     const auto& lane = lanes[active];
-    return !stopping && lane.eligible && lane.rail.id == path.id &&
-           lane.epoch == lease.lane_generation;
+    return ub_core::checkClaim(
+               stopping, lane.eligible && lane.rail.id == path.id,
+               lane.generation, lease.context_incarnation, lane.epoch,
+               lease.lane_generation) == ub_core::ClaimClosed::kNone;
 }
 
 void Device::Impl::releaseUnused(Lease lease) {
@@ -178,18 +179,52 @@ PostAcceptance Device::Impl::post(AttemptToken token, const Candidate&,
     return rejected ? PostAcceptance::kNotAccepted : PostAcceptance::kUnknown;
 }
 
+// The native adapter reports queue facts. Only a peer handshake may make
+// a rebuilt queue generation eligible. An idle one-sided retry rotates ties.
+std::optional<size_t> Device::Impl::selectPath(bool peer_handshake) const {
+    const size_t start = lanes[active].eligible || lanes[active].awaiting_peer
+                             ? active
+                             : active + 1;
+    return ub_core::PathRouter::select(
+               lanes.size(), start,
+               [&](size_t begin, size_t count, ub_core::PathFacts* out) {
+                   for (size_t i = 0; i < count; ++i) {
+                       const auto& lane = lanes[begin + i];
+                       auto& facts = out[i];
+                       facts.reachable = !lane.draining;
+                       facts.healthy = lane.eligible ||
+                                       (peer_handshake && lane.awaiting_peer &&
+                                        !targets.empty());
+                       auto& score = facts.score;
+                       score.quota_available =
+                           lane.sends + lane.receives < lane.rail.jfc.depth;
+                       score.topology_rank = lane.rail.topology_rank;
+                       score.normalized_inflight =
+                           static_cast<double>(lane.sends + lane.receives) /
+                           lane.rail.jfc.depth;
+                       score.path_inflight_wrs = lane.sends;
+                   }
+               },
+               [](size_t) { return true; })  // Serialized by the device lock.
+        .index;
+}
+
 int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
                          bool via_jfr) {
     if (stopping) return ESHUTDOWN;
     bool message =
         rx || (tx->opcode != URMA_OPC_READ && tx->opcode != URMA_OPC_WRITE);
+    // A one-sided failover does not move the peer's receive queue.
+    if (message && needs_peer_confirmation) return ENOTCONN;
     // Pure one-sided traffic can switch rails only at an idle boundary.
     // Once messaging starts, both peers must agree to move the receive queue.
     for (size_t i = 0; i < lanes.size(); ++i) {
         if (!lanes[active].eligible) {
             if (ordered || message || !pending.empty()) return ENETDOWN;
-            active = (active + 1) % lanes.size();
-            if (!lanes[active].eligible) continue;
+            auto replacement = selectPath(false);
+            if (!replacement) return ENETDOWN;
+            active = *replacement;
+            needs_peer_confirmation = true;
         }
         auto& lane = lanes[active];
         auto p = std::make_shared<Pending>();
@@ -220,7 +255,7 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
         auto result =
             core.submit({lane.rail.id, lane.generation}, req, *this, *this);
         if (result.code != SubmitCode::kSubmitted) return EAGAIN;
-        if (auto rejected = core.tryFinalize(result.token, true)) {
+        if (auto rejected = core.progress(result.token, true)) {
             if (pending.erase(result.token)) queue.pop_back();
             releaseUnused(std::move(rejected->lease));
             // A retry is legal only for proven zero acceptance. Queue pressure
@@ -233,7 +268,6 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
             continue;
         }
         ordered |= needs_order;
-        if (core.needsFence(result.token)) core.requestFence(result.token);
         return 0;
     }
     return ENETDOWN;
@@ -287,8 +321,8 @@ void Device::Impl::fault(size_t index) {
     }
     if (lane.eligible) {
         lane.eligible = false;
-        core.publishPath({lane.rail.id, lane.generation, ++lane.epoch, true,
-                          PathHealth::kFaulted});
+        lane.epoch = core.observePath({lane.rail.id, lane.generation},
+                                      PathHealth::kFaulted);
     }
     if (lane.sends || lane.receives) lane.draining = true;
 }
@@ -320,7 +354,7 @@ void Device::Impl::settle(AttemptToken token) {
     if (it == pending.end()) return;
     auto& p = *it->second;
     auto& lane = lanes[p.index];
-    auto settlement = core.tryFinalize(token, lane.eligible);
+    auto settlement = core.progress(token, lane.eligible);
     if (!settlement) return;
     if (settlement->execution == Execution::kUnknown) {
         p.cr = {};
@@ -362,9 +396,9 @@ void Device::Impl::progress() {
             } else if (!lane.eligible) {
                 // Only idle soft faults recover in place. Never revive a
                 // Jetty that entered provider error or had ambiguous DMA.
-                lane.eligible = core.publishPath({lane.rail.id, lane.generation,
-                                                  ++lane.epoch, true,
-                                                  PathHealth::kEligible});
+                lane.epoch = core.observePath({lane.rail.id, lane.generation},
+                                              PathHealth::kEligible);
+                lane.eligible = lane.epoch != 0;
             }
         }
     }
@@ -482,6 +516,14 @@ int Device::reportFault(PathId id) {
     return ENOENT;
 }
 
+PathId Device::proposedPath() const {
+    auto& d = *impl_;
+    std::lock_guard guard(d.lock);
+    if (d.stopping || !d.sends.empty() || !d.receives.empty()) return 0;
+    const auto path = d.selectPath(true);
+    return path ? d.lanes[*path].rail.id : 0;
+}
+
 int Device::activate(PathId id, uint64_t peer_epoch) {
     auto& d = *impl_;
     std::lock_guard guard(d.lock);
@@ -491,16 +533,20 @@ int Device::activate(PathId id, uint64_t peer_epoch) {
     for (size_t i = 0; i < d.lanes.size(); ++i) {
         if (d.lanes[i].rail.id != id) continue;
         auto& lane = d.lanes[i];
+        if (lane.awaiting_peer && d.targets.empty()) return ENOTCONN;
+        if (!lane.eligible && !lane.awaiting_peer) return ENETDOWN;
+        // The peer echoes the proposal. Revalidate against current evidence
+        // under the lock so a stale acknowledgment cannot redirect traffic.
+        if (d.selectPath(true) != i) return ESTALE;
         if (lane.awaiting_peer) {
-            if (d.targets.empty()) return ENOTCONN;
-            if (!d.core.publishPath({id, lane.generation, ++lane.epoch, true,
-                                     PathHealth::kEligible}))
-                return EIO;
+            lane.epoch = d.core.observePath({id, lane.generation},
+                                            PathHealth::kEligible);
+            if (!lane.epoch) return EIO;
             lane.awaiting_peer = false;
             lane.eligible = true;
         }
-        if (!lane.eligible) return ENETDOWN;
         d.active = i;
+        d.needs_peer_confirmation = false;
         d.ordered = true;
         d.peer_epoch = peer_epoch;
         return 0;

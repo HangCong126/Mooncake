@@ -91,7 +91,7 @@ std::optional<pooled::Lease> JettyLaneService::tryLease(
     state->failure = JettyLaneState::Failure::kNone;
 
     pooled::Lease out;
-    out.pin = state->owner_pin;
+    out.pin = state->owner_pin.lock();
     out.lane_context = state;
     out.context_incarnation = state->context_incarnation;
     out.lane_generation = state->leased.lease.lane().lane_generation;

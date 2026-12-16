@@ -97,8 +97,8 @@ TEST(UbPathSelectionTest, LedgerDrivesTheScoreTieBreak) {
     };
     // Same topology and same quota pressure: only the ledger separates them,
     // and the loaded path must lose.
-    EXPECT_TRUE(betterUbPathScore(score_of(calm), score_of(busy)));
-    EXPECT_FALSE(betterUbPathScore(score_of(busy), score_of(calm)));
+    EXPECT_TRUE(ub_core::betterPathScore(score_of(calm), score_of(busy)));
+    EXPECT_FALSE(ub_core::betterPathScore(score_of(busy), score_of(calm)));
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +180,7 @@ TEST(UbPathSelectionTest, ContextFailureDisablesEveryPathOnThePort) {
 
 // Rail pause is no longer a selection input (§7.2): the score has no pause
 // field at all and the two `continue`s that consulted it were removed from
-// chooseAndResolveEndpoint(). A rail that keeps failing is now excluded by the
+// resolveRoute(). A rail that keeps failing is now excluded by the
 // PLM health gate (covered above) or loses on the ledger - there is no third
 // mechanism left to test here.
 

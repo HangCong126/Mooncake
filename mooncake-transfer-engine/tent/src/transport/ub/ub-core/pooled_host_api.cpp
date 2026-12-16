@@ -1,11 +1,11 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/pooled_host_api.h"
+#include "ub_core/pooled_host_api.h"
 
 #include <utility>
 
-namespace mooncake::ub_reliability {
+namespace mooncake::ub_core {
 
 bool PooledReliability::publishPath(const PathPublication& path) {
     if (path.id == 0 || path.generation == 0 || path.evidence_epoch == 0 ||
@@ -13,41 +13,59 @@ bool PooledReliability::publishPath(const PathPublication& path) {
         return false;
     }
     std::lock_guard lock(mutex_);
-    if (stopping_) return false;
-    auto existing = paths_.find(path.id);
-    if (existing != paths_.end() &&
-        (path.generation < existing->second.generation ||
-         (path.generation == existing->second.generation &&
-          path.evidence_epoch <= existing->second.evidence_epoch))) {
-        return false;
+    return publishLocked(path);
+}
+
+uint64_t PooledReliability::observePath(Candidate path, PathHealth health) {
+    if (!path.id || !path.generation) return 0;
+    std::lock_guard lock(mutex_);
+    auto it = paths_.find(path.id);
+    uint64_t epoch = 1;
+    if (it != paths_.end() &&
+        it->second.current.generation == path.generation) {
+        epoch = it->second.current.evidence_epoch + 1;
+        if (!epoch) return 0;
     }
-    const bool replaced_generation =
-        existing != paths_.end() &&
-        path.generation != existing->second.generation;
-    paths_[path.id] = path;
-    if (path.health == PathHealth::kFaulted) {
-        for (auto& [token, attempt] : attempts_) {
-            (void)token;
-            if (attempt.path == path.id) attempt.faulted = true;
-        }
-    } else if (replaced_generation) {
-        // A new target generation never rehabilitates an old in-flight WR.
+    return publishLocked({path.id, path.generation, epoch, true, health})
+               ? epoch
+               : 0;
+}
+
+bool PooledReliability::publishLocked(const PathPublication& path) {
+    if (stopping_) return false;
+    auto& entry = paths_[path.id];
+    auto& previous = entry.current;
+    if (path.generation < previous.generation ||
+        (path.generation == previous.generation &&
+         path.evidence_epoch <= previous.evidence_epoch))
+        return false;
+
+    const bool replaced =
+        previous.generation && previous.generation != path.generation;
+    if (replaced) entry.last_fault_epoch = 0;
+    const bool fault = path.health == PathHealth::kFaulted;
+    if (fault) entry.last_fault_epoch = path.evidence_epoch;
+    previous = path;
+    if (fault || replaced) {
         for (auto& [token, attempt] : attempts_) {
             (void)token;
             if (attempt.path == path.id &&
-                attempt.path_generation != path.generation) {
+                (fault || attempt.path_generation != path.generation))
                 attempt.faulted = true;
-            }
         }
     }
     return true;
 }
 
-bool PooledReliability::eligible(const Candidate& path) const {
+bool PooledReliability::eligible(const Candidate& path, uint64_t since) const {
     const auto it = paths_.find(path.id);
-    return it != paths_.end() && it->second.verified_physical &&
-           it->second.health == PathHealth::kEligible &&
-           it->second.generation == path.generation;
+    if (it == paths_.end()) return false;
+    const auto& entry = it->second;
+    // Healthy refreshes are harmless. Fault followed by recovery while
+    // leasing or claiming must still invalidate the pre-fault reservation.
+    return entry.current.health == PathHealth::kEligible &&
+           entry.current.generation == path.generation &&
+           entry.last_fault_epoch <= since;
 }
 
 SubmitResult PooledReliability::submit(const Candidate& path,
@@ -55,10 +73,12 @@ SubmitResult PooledReliability::submit(const Candidate& path,
                                        PooledLanePool& lane_pool,
                                        PooledHost& host) {
     if (request.host_attempt_id == 0) return {};
+    uint64_t since;
     {
         std::lock_guard lock(mutex_);
         if (stopping_) return {SubmitCode::kStopping, 0, 0};
-        if (!eligible(path)) return {SubmitCode::kUnavailable, 0, 0};
+        if (!eligible(path, UINT64_MAX)) return {};
+        since = paths_.at(path.id).current.evidence_epoch;
     }
     auto leased = lane_pool.tryLease(path, request);
     if (!leased) {
@@ -74,7 +94,7 @@ SubmitResult PooledReliability::submit(const Candidate& path,
     bool still_eligible = false;
     {
         std::lock_guard lock(mutex_);
-        still_eligible = !stopping_ && eligible(path);
+        still_eligible = !stopping_ && eligible(path, since);
     }
     if (!still_eligible) {
         lane_pool.releaseUnused(std::move(*leased));
@@ -90,7 +110,7 @@ SubmitResult PooledReliability::submit(const Candidate& path,
     Lease post_lease;
     {
         std::lock_guard lock(mutex_);
-        if (!stopping_ && eligible(path)) {
+        if (!stopping_ && eligible(path, since)) {
             // Allocate before transferring the lease. Exhaustion must take
             // the same rollback path as a failed claim.
             try {
@@ -191,7 +211,15 @@ bool PooledReliability::needsFenceLocked(const Attempt& a) const {
            a.faulted || stopping_;
 }
 
-bool PooledReliability::requestFence(AttemptToken token) {
+std::optional<Settlement> PooledReliability::progress(AttemptToken token,
+                                                      bool pool_open,
+                                                      FencePolicy policy) {
+    auto result = tryFinalize(token, pool_open);
+    if (!result) requestFence(token, policy);
+    return result;
+}
+
+bool PooledReliability::requestFence(AttemptToken token, FencePolicy policy) {
     Lease lease;
     PooledLanePool* lane_pool = nullptr;
     {
@@ -201,6 +229,12 @@ bool PooledReliability::requestFence(AttemptToken token) {
             !needsFenceLocked(it->second) || it->second.lane_pool == nullptr) {
             return false;
         }
+        const auto& attempt = it->second;
+        if (policy == FencePolicy::kWaitForDeadline && !stopping_ &&
+            !attempt.faulted &&
+            attempt.acceptance == PostAcceptance::kUnknown &&
+            attempt.completions <= 1)
+            return false;
         it->second.fence_requested = true;
         lease = it->second.lease;
         lane_pool = it->second.lane_pool;
@@ -285,4 +319,4 @@ uint64_t PooledReliability::lateCompletions() const {
     return late_completions_;
 }
 
-}  // namespace mooncake::ub_reliability
+}  // namespace mooncake::ub_core
