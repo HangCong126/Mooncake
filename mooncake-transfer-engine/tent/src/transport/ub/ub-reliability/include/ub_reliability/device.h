@@ -3,13 +3,107 @@
 
 #pragma once
 
-#include "tent/transport/ub/device.h"
-#include "ub_reliability/provider_adapter.h"
-#include "ub_reliability/reliable_device.h"
+#include <cerrno>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include <urma_api.h>
+#include "ub_reliability/pooled_host_api.h"
 
 namespace mooncake::ub_reliability {
-namespace ub = tent::ub;
-using tent::UbBootstrapDesc;
-using tent::ub::Device;
-using tent::ub::DeviceHost;
+
+// One verified physical rail per entry. Descriptors exchanged with the peer
+// must be in the same rail order. The context is pinned until close succeeds.
+struct Rail {
+    PathId id{};
+    std::shared_ptr<urma_context_t> context;
+    urma_jfc_cfg_t jfc{};
+    urma_jfr_cfg_t jfr{};
+    urma_jetty_cfg_t jetty{};
+};
+
+struct Options {
+    uint32_t logical_id{1};
+    // Additional pooled Jettys are used only for unordered READ/WRITE.
+    // Ordered traffic uses the advertised Jetty on both sides of a connection.
+    uint16_t send_jettys_per_rail{1};
+    std::chrono::milliseconds send_timeout{0};
+    std::chrono::milliseconds probe_interval{1000};
+    // Non-blocking, non-reentrant callbacks, invoked by pollJfc.
+    std::function<bool(PathId)> probe;
+    // True ONLY after provider proof that no DMA or CQE can follow on either
+    // queue. A timer or a successful modify-to-error is not such proof.
+    std::function<bool(PathId, urma_jetty_t*, urma_jfr_t*, urma_jfc_t*)>
+        drained;
+};
+
+enum class PathState {
+    kReady,
+    kFaulted,
+    kDraining,
+    kRetired,
+    kAwaitingPeer,
+    kMissing
+};
+
+struct Peer {
+    urma_rjetty_t jetty{};
+    urma_token_t token{};
+};
+
+struct RemoteSegment {
+    urma_seg_t segment{};
+    urma_token_t token{};
+    urma_import_seg_flag_t flag{};
+    uint64_t address{};
+};
+
+// One ordered logical RM Jetty, shared receive queue and completion queue.
+// Use one instance per independent socket/qpair. The host owns bootstrap and
+// buffers. Methods are serialized. Do not destroy before close() succeeds.
+class Device final {
+   public:
+    static std::unique_ptr<Device> create(std::vector<Rail> rails,
+                                          Options options = {});
+    ~Device();
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+
+    std::vector<urma_jetty_id_t> jettyIds() const;
+    urma_target_jetty_t* importJetty(std::vector<Peer> peers);
+    int unimportJetty(urma_target_jetty_t* target);
+    urma_target_seg_t* registerSegment(std::vector<urma_seg_cfg_t> configs);
+    std::vector<urma_seg_t> descriptors(urma_target_seg_t* local) const;
+    urma_target_seg_t* importSegment(std::vector<RemoteSegment> remote);
+    int releaseSegment(urma_target_seg_t* segment);
+
+    // bad_wr points into the caller's chain. Only the prefix before it was
+    // consumed. Ambiguous posts are owned by the device until settled.
+    int postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad_wr);
+    int postJettyRecvWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
+    int postJfrWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
+    int pollJfc(int count, urma_cr_t* records);
+
+    PathId activePath() const;
+    PathState pathState(PathId id) const;
+    int reportFault(PathId id);
+    // Once drained, release old target handles, rebuild the local queues,
+    // exchange jettyIds again and import fresh peer descriptors before
+    // activate.
+    int rebuildPath(PathId id);
+    // Call only after the peer has quiesced the old epoch and agreed on the
+    // replacement rail. Previously posted receives are never silently cloned.
+    int activate(PathId id, uint64_t peer_epoch);
+    void beginStop();
+    // EBUSY while completions remain. Continue polling, then retry close.
+    int close();
+
+   private:
+    struct Impl;
+    explicit Device(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace mooncake::ub_reliability

@@ -1,105 +1,118 @@
-# Physical pooled UB host interface
+# Standalone UB reliability device
 
-This directory exposes the UB send path to external hosts. It sits beside
-`bonding/` under `tent/src/transport/ub/`. The implementation lives in the UB
-transport, with declarations under `tent/include/tent/transport/ub/`. TENT
-compiles those files directly. It does not include or link this API.
+`ub_reliability_device` provides an explicit C++17 interface over URMA RM.
+It owns the queues and completion tracking for one logical connection. It has
+no TENT includes, targets, initialization or control-plane dependencies.
+Existing applications opt in through their transport adapter. This library
+does not register a system provider or intercept URMA calls.
 
-The parent Transfer Engine build registers the following CMake interfaces
-after TENT when `USE_TENT` and `USE_UB` are enabled.
+## Build
 
-| External target | Implementation | Entry point |
-| --- | --- | --- |
-| `ub_reliability_portable` | `tent_ub_portable` | `ub_reliability/pooled_host_api.h` for attempt tracking and settlement |
-| `ub_reliability_pool` | `tent_ub_pool` | `ub_reliability/jetty_lane_service.h` for send Jetty leases, shared-JFC credit and drain |
-| `ub_reliability_device` | `tent_ub_runtime` | `ub_reliability/device.h` for the full device, workers, path selection and probes |
+From this directory, point `URMA_ROOT` at an installed SDK or the directory
+containing `urma_api.h`, `urma_types.h` and `urma_opcode.h`.
 
-The public headers re-export TENT types. Rebuild consumers when upgrading
-from the former standalone archives. The device accepts a provider supplied
-by the host. It needs neither the TENT control plane nor the native adapter.
-TENT supplies both through `tent_xport_ub`. The BONDP policy is implemented
-in `../bonding/native_policy.h` and used by `../urma_adapter.cpp`.
-YLT and SPDK still need their own host and provider adapters.
+```sh
+cmake -S . -B build -DURMA_ROOT=/path/to/umdk -DBUILD_UNIT_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
 
-## Boundary
+The native archive uses the SDK's C functions. If CMake cannot find
+`liburma`, the final executable must supply it. The test executable implements
+those functions in process and requires only the headers. For the
+SDK-independent attempt state machine alone, set
+`-DUB_RELIABILITY_DEVICE=OFF` and link `ub_reliability_portable`.
 
-| Owner | Responsibilities |
+In Mooncake enable `-DUSE_UB_RELIABILITY=ON` alongside `WITH_TE`. Both
+`USE_TENT` and `USE_UB` can be off. Link `ub_reliability_device` from the
+adapter. The earlier TENT forwarding headers and device type aliases have
+been removed. Existing TENT users keep their native headers and targets.
+
+## Connecting
+
+1. Call `Device::create` with one verified physical `Rail` per path. Each
+   entry carries a shared context, JFC/JFR/Jetty configuration, a unique
+   nonzero path ID, explicit queue depths and RM transport mode. The device
+   creates one JFC and shared JFR per rail and attaches its Jettys to them.
+   The first rail is initially active. Use one device per ordered socket or
+   qpair. The host retains the SDK runtime and any event channels.
+2. Exchange `jettyIds()` using the existing authenticated bootstrap channel.
+   Match physical paths by ID before passing the ordered peer descriptors
+   to `importJetty`. All vector arguments follow the local rail order.
+3. Register the same memory range in each context with `registerSegment`.
+   Exchange `descriptors(local)` and call `importSegment` for one-sided
+   traffic. Use the logical handle's first-rail address plus byte offset.
+   The device translates both the address and segment for each selected
+   physical rail. Logical handles belong to this device only.
+4. Post receives before publishing readiness to the peer. Drive
+   `pollJfc` regularly, including during failure, recovery and shutdown.
+   The adapter owns buffer lifetime, control messages and protocol completion.
+
+## Posting work
+
+The following sketch assumes a connected device, a logical target and a
+registered local segment. A zero-length SEND can use an empty source SGL.
+
+```cpp
+urma_sge_t sge{address, length, local, nullptr};
+urma_jfs_wr_t wr{};
+wr.opcode = URMA_OPC_SEND;
+wr.tjetty = peer;
+wr.flag.bs.complete_enable = 1;
+wr.user_ctx = cookie;
+wr.send.src = length ? urma_sg_t{&sge, 1} : urma_sg_t{};
+urma_jfs_wr_t* bad = nullptr;
+int rc = device->postJettySendWr(&wr, &bad);
+```
+
+| Entry point | Contract |
 | --- | --- |
-| Host adapter | Verify physical device and peer identity; publish the selected path; exchange full native descriptors; own business quotas, WR layout, native post/poll, buffers and business retry. Implements `PooledHost` (`post`, `abandonAttempt`). |
-| Module lane service (`JettyLaneService`, `PooledLanePool`) | Own the `SendJettyPool` and shared-JFC credit ledger; acquire a send Jetty and JFC credit in `tryLease`, perform the pool's final `claimPost` gate, release unused reservations and schedule the async drain fence. Host attempt context stays pinned in `Lease::pin` until settlement. |
-| Portable core | Reject unverified and stale path publications, recheck the selected physical path, assign a token before post, retain acceptance/CQE/fence evidence, and decide once whether a lease may return or must retire. |
+| `postJettySendWr` | READ, WRITE, WRITE_IMM, SEND, SEND_IMM and SEND_INVALIDATE. Supply registered local SGEs and one imported remote SGE for READ/WRITE. Invalidate uses an imported segment. |
+| `postJfrWr`, `postJettyRecvWr` | Receive SGEs refer to registered local memory. Each receive is posted once on the active rail. |
+| `pollJfc` | Returns the number of logical records or a negative error. Preserves FIFO separately for sends and receives. Restores the host cookie even when several WRs share it. |
+| `releaseSegment`, `unimportJetty` | Return `EBUSY` while referenced by a queued operation. |
 
-`PooledLanePool::tryLease` and `claimPost` are separate because the latter
-must re-read the pool's error epoch immediately before native post. A fault
-arriving after the final gate marks the attempt faulted; it cannot return to
-the pool. All callbacks run outside core locks and must not throw from
-`abandonAttempt`, `tryLease`, `claimPost`, `releaseUnused` or
-`requestFence`. If `post` throws, the core records unknown acceptance and
-requires a verified fence.
+The library copies descriptors, never payloads. A linked chain is submitted
+one WR at a time. On failure `bad_wr` identifies the first unconsumed input
+WR. An ambiguous native result consumes that WR and requires a fence.
+Never replay the consumed prefix. The device requests internal completion
+even for unsignalled work and suppresses successful unsignalled records.
+Keep those buffers valid through an ordered signalled completion or drain.
+Bare user segments, driver extensions, bypass doorbells, atomics and RC
+are outside this interface.
 
-## Call sequence
+For a YLT-style socket, post the receive queue via `postJfrWr`, submit SEND
+with zero or one SGE, and dispatch callbacks in completion order. For a
+storage adapter, pass the command capsule and optional payload as SGEs.
+Keep qpair and CID ownership in the adapter. A local send completion only
+settles transport ownership. The NVMe command still needs its response.
+The tests exercise these WR layouts with a fake provider. They do not
+exercise a live YLT peer or SPDK controller.
 
-1. The adapter validates the provider's physical identity and publishes each
-   path with a stable `PathId`, nonzero generation and monotonically increasing
-   evidence epoch. An unverified physical path is rejected. Probe recovery may
-   publish a healthy state with a newer evidence epoch; changing the resource
-   generation faults older in-flight attempts.
-2. The reliability runtime selects one physical path per native send WR and
-   creates one `Request`. `submit` rechecks the selected path's health and
-   generation; path discovery and load scoring stay in the reliability runtime.
-3. The adapter passes its `PooledLanePool` directly to `submit`, which obtains a
-   lease from the module lane service, calls its `claimPost`, registers an
-   `AttemptToken`, then calls `post`. A CQE may arrive during `post`; it is
-   attributed to the already registered token. `post` reports one of
-   `kAccepted`, `kNotAccepted` or `kUnknown`. The adapter may use
-   `kNotAccepted` only with proof of zero native acceptance.
-4. The host poller calls `onHandlerEnter`, `onCompletion` and `onHandlerExit`
-   for a real business CQE. Control markers are never passed as business
-   completions. A reported completion length must equal `Request::length`.
-   An unreported length succeeds only when the adapter set
-   `LengthPolicy::kSuccessImpliesFullLength` from a verified native contract;
-   otherwise it is a failed attempt and the lane retires.
-5. After the poll batch, the host calls `tryFinalize`. The returned
-   `Settlement` transfers the pinned lease to the host. It applies return or
-   permanent retire, releases its quota and credit once, then delivers the
-   logical result. A missing settlement means the host retains all resources.
-   A `kReturn` verdict is conditional: the native pool rechecks its current
-   stop/error epoch while applying it and retires a stale member.
-6. If `needsFence` is true, the host calls `requestFence`; the core dispatches
-   it to the module lane service, which starts the native flush/drain. Only a provider-proven end of DMA and
-   completion responsibility permits `onFence`. A failed request can be
-   retried. `beginStop` closes new submissions; the host advances fences and
-   settlements until `openAttempts` is empty before destroying contexts,
-   pollers, callbacks or borrowed buffers.
+## Scheduling, failure and shutdown
 
-| Evidence at finalization | Execution | Lease action |
-| --- | --- | --- |
-| Proven zero acceptance, no real CQE | Not executed | Return if pool remains open and path unfaulted; otherwise retire |
-| Accepted, one successful CQE with valid length evidence | Succeeded | Return if pool remains open and path unfaulted; otherwise retire |
-| Accepted, one failed or wrong-length CQE | Failed | Retire |
-| Unknown acceptance, contradictory or duplicate CQE, or accepted WR without CQE during drain | Unknown after fence | Retire |
-
-The host must finish dispatching the current poll batch before calling
-`tryFinalize`; otherwise a duplicate CQE from that batch could arrive after a
-lease has already returned. A later CQE is counted by `lateCompletions` and
-must also be routed through the native pool's tombstone/quarantine path.
-
-## Adapters
-
-| Host | `Request` and `post` | Required adapter work |
-| --- | --- | --- |
-| TENT | One UB slice WR; `UrmaAdapter` posts READ/WRITE and `UbWorkers` dispatches CQEs. | `UbWorkers` inside `reliable_dev` selects one physical path. `PooledPlane` passes that path and `JettyLaneService` to the core, implements `post`/`abandonAttempt`, publishes path health and applies `Settlement`. Leases, shared-JFC credit, claim and `JettyDrainController` drain live in `JettyLaneService`. TENT host adapters (`DeviceHost`, topology/segment/config views) live in `tent_xport_ub`. |
-| YLT URMA RPC | The caller submits one SEND request to `reliable_dev`; its socket/coroutine remains the owner of request completion. | Inside the device, select one physical path and pass it with the lane service to the internal `submit`. Supply a SEND-capable pool profile, receive credit and peer bootstrap, map provider post acceptance and CQEs, and keep coroutine/buffers alive through settlement. Its transport is fetched in `FindYLT.cmake`, so adapter code belongs with that transport. This device integration is not implemented yet. |
-| SPDK NVMe/URMA | The caller submits one NVMe command to `reliable_dev`; qpair/poll group owns callback threading. | Inside the device, select one physical path and pass it with the lane service to the internal `submit`. Integrate at the SPDK URMA transport boundary, expose a verified per-command acceptance and fence contract, and map the qpair's native resources to `Lease`. The Store's `SpdkInitiator` wrapper cannot infer Jetty ownership or safe retirement from a command return code alone. This device integration is not implemented yet. |
-
-An adapter whose provider cannot prove a required drain fence must retain the
-lease and fail closed on unknown acceptance or shutdown. SEND receive-side
-resources remain host-owned; this interface pools the sending Jetty only.
-
-## Build and verification
-
-With unit tests enabled, `ub_reliability_host_api_test` links only the portable
-core. It checks path generations, inline completion, duplicate evidence,
-rollback, fencing and stop. `ub_reliability_device_link_test` verifies that an
-external host can link the device without the native provider or the TENT
-control plane. The TENT UB tests exercise the same implementation directly.
+* Set `send_jettys_per_rail` to pool multiple send Jettys for unordered
+  READ/WRITE. Each has its own depth and shares the JFC budget with
+  receives. A transition to ordered traffic can return `EAGAIN` until
+  the pool is idle. Messaging and ordering flags pin the advertised Jetty.
+* A definite rejection can switch idle, one-sided traffic to a healthy
+  rail. Backpressure returns to the caller. A fault, timeout, ambiguous
+  acceptance or contradictory completion never causes blind replay.
+  Use `reportFault` for external events. Optional peer health checks and
+  send deadlines run during polling. Callbacks must be nonblocking,
+  nonthrowing and must not reenter this device.
+* Polling starts asynchronous error flush. A terminal CQE settles a known
+  accepted request. Ambiguous posts and duplicate completions require
+  `Options::drained` to prove the end of DMA and completion responsibility
+  for every slot, including the shared receive queue. Without that proof
+  the device retains ownership. A timeout is never a fence. Unknown results
+  surface as `URMA_CR_WR_FLUSH_ERR` and require protocol-level recovery.
+* Inspect `pathState` during recovery. Quiesce the old connection, drain
+  records, coordinate a fresh epoch with the peer and call `activate` on
+  both ends. Repost receive buffers before resuming messages. For a retired
+  rail, release old peer handles, call `rebuildPath`, then repeat descriptor
+  exchange and import before activating the new queue generation.
+* To stop, call `beginStop`, poll to dispatch outstanding records, then
+  retry `close` until successful. Do not destroy an active device. Its
+  destructor terminates on failed close to prevent silently freeing memory
+  while the provider may still own DMA.

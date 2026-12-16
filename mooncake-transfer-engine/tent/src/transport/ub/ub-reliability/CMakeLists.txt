@@ -1,21 +1,43 @@
-# External host API. No TENT target consumes these compatibility names.
-add_library(ub_reliability_headers INTERFACE)
-target_include_directories(
-  ub_reliability_headers
-  INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../../../include>)
-target_compile_features(ub_reliability_headers INTERFACE cxx_std_20)
+cmake_minimum_required(VERSION 3.16)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(ub_reliability LANGUAGES CXX)
+  include(CTest)
+  option(BUILD_UNIT_TESTS "Build reliability tests" ${BUILD_TESTING})
+endif()
 
-add_library(ub_reliability_portable INTERFACE)
-target_link_libraries(ub_reliability_portable INTERFACE ub_reliability_headers
-                                                        tent_ub_portable)
-add_library(ub_reliability_pool INTERFACE)
-target_link_libraries(ub_reliability_pool INTERFACE ub_reliability_headers
-                                                    tent_ub_pool)
-add_library(ub_reliability_device INTERFACE)
-target_link_libraries(ub_reliability_device INTERFACE ub_reliability_headers
-                                                      tent_ub_runtime)
-add_library(ub_reliability_pooled_runtime ALIAS ub_reliability_device)
+find_package(Threads REQUIRED)
+add_library(ub_reliability_portable STATIC src/pooled_host_api.cpp)
+target_include_directories(ub_reliability_portable PUBLIC include)
+target_compile_features(ub_reliability_portable PUBLIC cxx_std_17)
+target_link_libraries(ub_reliability_portable PUBLIC Threads::Threads)
+
+option(UB_RELIABILITY_DEVICE "Build the URMA work request interface" ON)
+if(UB_RELIABILITY_DEVICE)
+  find_path(
+    UB_RELIABILITY_URMA_INCLUDE urma_api.h
+    HINTS ${URMA_INCLUDE_DIR} ${urma_INCLUDE_DIR} ${URMA_ROOT}
+    PATH_SUFFIXES include include/urma urma)
+  if(NOT UB_RELIABILITY_URMA_INCLUDE)
+    message(
+      FATAL_ERROR
+        "Set URMA_ROOT to the UMDK headers or disable UB_RELIABILITY_DEVICE")
+  endif()
+  add_library(ub_reliability_device STATIC src/device.cpp src/resources.cpp)
+  target_link_libraries(ub_reliability_device PUBLIC ub_reliability_portable)
+  target_include_directories(ub_reliability_device SYSTEM
+                             PUBLIC ${UB_RELIABILITY_URMA_INCLUDE})
+  find_library(
+    UB_RELIABILITY_URMA_LIBRARY urma
+    HINTS ${URMA_ROOT}
+    PATH_SUFFIXES lib lib64)
+  if(UB_RELIABILITY_URMA_LIBRARY)
+    target_link_libraries(ub_reliability_device
+                          PUBLIC ${UB_RELIABILITY_URMA_LIBRARY})
+  else()
+    message(
+      STATUS "liburma not found. Supply URMA symbols when linking the device.")
+  endif()
+endif()
 
 if(BUILD_UNIT_TESTS)
   add_executable(ub_reliability_host_api_test tests/pooled_host_api_test.cpp)
@@ -23,10 +45,11 @@ if(BUILD_UNIT_TESTS)
                         PRIVATE ub_reliability_portable)
   add_test(NAME ub_reliability_host_api_test
            COMMAND ub_reliability_host_api_test)
-
-  add_executable(ub_reliability_device_link_test tests/device_link_test.cpp)
-  target_link_libraries(ub_reliability_device_link_test
-                        PRIVATE ub_reliability_device)
-  add_test(NAME ub_reliability_device_link_test
-           COMMAND ub_reliability_device_link_test)
+  if(UB_RELIABILITY_DEVICE)
+    add_executable(ub_reliability_device_test tests/device_test.cpp
+                                              tests/fake_urma.cpp)
+    target_link_libraries(ub_reliability_device_test
+                          PRIVATE ub_reliability_device)
+    add_test(NAME ub_reliability_device_test COMMAND ub_reliability_device_test)
+  endif()
 endif()
