@@ -26,23 +26,22 @@
 namespace mooncake {
 namespace tent {
 
+using BatchID = uint64_t;
+using SegmentID = uint64_t;
+
+// QoS priority levels
+static constexpr uint8_t PRIO_HIGH = 0;
+static constexpr uint8_t PRIO_MEDIUM = 1;
+static constexpr uint8_t PRIO_LOW = 2;
+
 struct Notification {
     std::string name;
     std::string msg;
 };
 
-using SegmentID = uint64_t;
-inline constexpr SegmentID kLocalSegmentId = 0;
-
 #ifndef LOCAL_SEGMENT_ID
 #define LOCAL_SEGMENT_ID (0ull)
 #endif
-
-using BatchID = uint64_t;
-
-static constexpr uint8_t PRIO_HIGH = 0;
-static constexpr uint8_t PRIO_MEDIUM = 1;
-static constexpr uint8_t PRIO_LOW = 2;
 
 enum TransportType : int {
     UNSPEC = 0,
@@ -64,8 +63,10 @@ enum TransportType : int {
     FABRIC,
     MLU,
     MEMFABRIC,
+    // Sentinel: must remain the last enumerator.
     kNumTransportTypes,
 };
+
 const static int kSupportedTransportTypes = (int)kNumTransportTypes;
 
 inline TransportType c_to_transport_hint(int v) {
@@ -152,6 +153,38 @@ enum class IntentType : int {
     STAGING_INTERNAL,
 };
 
+// Observability-only per-slice timing snapshot for a terminal task.
+// Timestamps are steady_clock nanoseconds since epoch (the same clock the UB
+// transport stamps internally). All fields except `offset`/`length` may be 0
+// when the corresponding checkpoint was not recorded.
+struct TentSliceTiming {
+    uint64_t offset{0};          // byte offset within the task request
+    size_t length{0};            // slice length in bytes
+    uint64_t queued_ns{0};       // enqueued onto a worker queue
+    uint64_t dequeued_ns{0};     // dequeued by a posting worker
+    uint64_t route_ready_ns{0};  // route / remote metadata resolved
+    uint64_t path_selected_ns{0};  // endpoint + quota selected
+    uint64_t segments_ready_ns{0};  // local + remote segments ready
+    uint64_t posted_ns{0};       // post committed to the device
+    uint64_t post_returned_ns{0};  // post call returned
+    uint64_t done_ns{0};         // completion resolved (terminal)
+    uint32_t attempt{0};         // posting attempt ordinal
+    uint32_t defer_count{0};     // capacity-pressure deferrals
+    uint64_t remote_segment_id{LOCAL_SEGMENT_ID};
+    int remote_device_id{-1};
+    int local_topology_id{-1};
+};
+
+// Observability-only task timing snapshot. Task-level stamps are filled from
+// the runtime TaskInfo; slice-level data comes from the transport.
+struct TentTaskTiming {
+    uint64_t start_ns{0};       // request submit
+    uint64_t dispatch_ns{0};    // initial dispatch (left admission queue)
+    uint64_t first_post_ns{0};  // first slice posted
+    uint64_t terminal_ns{0};    // task reached a terminal state
+    std::vector<TentSliceTiming> slices;
+};
+
 struct Request {
     enum OpCode { READ, WRITE };
     OpCode opcode;
@@ -159,42 +192,23 @@ struct Request {
     SegmentID target_id;
     uint64_t target_offset;
     size_t length;
-    int priority = PRIO_HIGH;
-    std::optional<std::string> policy_name;
-    TransportType transport_hint = UNSPEC;
+    int priority =
+        PRIO_HIGH;  // Request priority (PRIO_HIGH, PRIO_MEDIUM, PRIO_LOW)
+    std::optional<std::string>
+        policy_name;  // Optional: bind to specific policy by name
+    TransportType transport_hint =
+        UNSPEC;  // UNSPEC = follow policy; otherwise pin this request to the
+                 // name transport.
     // Optional SLO deadline as an absolute steady_clock timestamp in
-    // nanoseconds. 0 = no deadline (default).
+    // nanoseconds. 0 = no deadline (default), behaves exactly as today.
+    // When set, the engine records the feasibility metric (MLU = actual
+    // transfer time / available window) on completion, and -- each opt-in --
+    // the admission queue orders, promotes and may cancel the request by it
+    // (runtime_queue/*) and the RDMA workers order posts by it
+    // (transports/rdma/deadline_bw_arbitration). See RFC #2519, RFC #2792
+    // and docs/source/design/tent/deadline-scheduling.md.
     uint64_t deadline_ns = 0;
     IntentType intent_type = IntentType::INTENT_UNSPEC;
-};
-
-// Observability-only timing snapshots for a terminal task. The transport
-// records slice checkpoints; the host runtime fills the task-level stamps.
-// Timestamps use steady_clock nanoseconds since epoch.
-struct TentSliceTiming {
-    uint64_t offset{0};
-    size_t length{0};
-    uint64_t queued_ns{0};
-    uint64_t dequeued_ns{0};
-    uint64_t route_ready_ns{0};
-    uint64_t path_selected_ns{0};
-    uint64_t segments_ready_ns{0};
-    uint64_t posted_ns{0};
-    uint64_t post_returned_ns{0};
-    uint64_t done_ns{0};
-    uint32_t attempt{0};
-    uint32_t defer_count{0};
-    uint64_t remote_segment_id{LOCAL_SEGMENT_ID};
-    int remote_device_id{-1};
-    int local_topology_id{-1};
-};
-
-struct TentTaskTiming {
-    uint64_t start_ns{0};
-    uint64_t dispatch_ns{0};
-    uint64_t first_post_ns{0};
-    uint64_t terminal_ns{0};
-    std::vector<TentSliceTiming> slices;
 };
 
 enum TransferStatusEnum {
@@ -233,9 +247,9 @@ struct TransferStatus {
     size_t transferred_bytes;
 };
 
-// One NIC's load snapshot. Only NICs currently able to carry traffic are
-// reported: a NIC whose context failed to construct or whose port is down is
-// omitted rather than listed with a meaningless bandwidth.
+// One RDMA NIC's load snapshot. Only NICs currently able to carry traffic
+// are reported: a NIC whose context failed to construct or whose port is
+// down is omitted rather than listed with a meaningless bandwidth.
 struct NicLoadStats {
     std::string device_name;
     uint64_t inflight_bytes{0};
@@ -261,116 +275,6 @@ struct MemoryOptions {
 };
 
 const std::string kLocalFileSegmentPrefix = "file://";
-
-struct DeviceDesc {
-    std::string name;
-    std::unordered_map<TransportType, std::string> transport_attrs;
-
-    // backward compatible
-    uint32_t lid;
-    std::string gid;
-};
-
-struct Region {
-    uint64_t size;
-    std::string location;
-};
-
-struct BufferDesc {
-    uint64_t addr;
-    uint64_t length;
-    std::string location;
-    std::vector<TransportType> transports;
-    std::vector<Region> regions;
-    std::unordered_map<TransportType, std::string> transport_attrs;
-    // mutable elements
-    int ref_count{0};
-
-    // backward compatible
-    std::vector<uint32_t> rkey;
-    std::string shm_path;
-    std::string mnnvl_handle;
-    std::vector<uint32_t> lkey;  // not uploaded, available in local only
-
-    bool internal{false};
-    // Local registration policy, deliberately excluded from JSON metadata.
-    Permission permission{kGlobalReadWrite};
-};
-
-enum class SegmentType { Memory, File };
-
-// JSON adapters kept as templates so this header stays independent of any
-// JSON library. Hosts with nlohmann::json instantiate them through ADL and
-// keep the historical field layout.
-template <typename Json>
-inline void to_json(Json& j, const DeviceDesc& device) {
-    j["name"] = device.name;
-    j["lid"] = device.lid;
-    j["gid"] = device.gid;
-    j["transport_attrs"] = device.transport_attrs;
-}
-
-template <typename Json>
-inline void from_json(const Json& j, DeviceDesc& device) {
-    j.at("name").get_to(device.name);
-    j.at("lid").get_to(device.lid);
-    j.at("gid").get_to(device.gid);
-    j.at("transport_attrs").get_to(device.transport_attrs);
-}
-
-template <typename Json>
-inline void to_json(Json& j, const Region& region) {
-    j["size"] = region.size;
-    j["location"] = region.location;
-}
-
-template <typename Json>
-inline void from_json(const Json& j, Region& region) {
-    j.at("size").get_to(region.size);
-    j.at("location").get_to(region.location);
-}
-
-template <typename Json>
-inline void to_json(Json& j, const BufferDesc& buffer) {
-    j["addr"] = buffer.addr;
-    j["length"] = buffer.length;
-    j["location"] = buffer.location;
-    j["transports"] = buffer.transports;
-    j["regions"] = buffer.regions;
-    j["transport_attrs"] = buffer.transport_attrs;
-    j["rkey"] = buffer.rkey;
-    j["shm_path"] = buffer.shm_path;
-    j["mnnvl_handle"] = buffer.mnnvl_handle;
-    j["internal"] = buffer.internal;
-}
-
-template <typename Json>
-inline void from_json(const Json& j, BufferDesc& buffer) {
-    j.at("addr").get_to(buffer.addr);
-    j.at("length").get_to(buffer.length);
-    j.at("location").get_to(buffer.location);
-    j.at("transports").get_to(buffer.transports);
-    j.at("regions").get_to(buffer.regions);
-    j.at("transport_attrs").get_to(buffer.transport_attrs);
-    j.at("rkey").get_to(buffer.rkey);
-    j.at("shm_path").get_to(buffer.shm_path);
-    j.at("mnnvl_handle").get_to(buffer.mnnvl_handle);
-    j.at("internal").get_to(buffer.internal);
-}
-
-template <typename Json>
-inline void to_json(Json& j, const SegmentType& type) {
-    j = (type == SegmentType::Memory ? "memory" : "file");
-}
-
-template <typename Json>
-inline void from_json(const Json& j, SegmentType& type) {
-    auto s = j.template get<std::string>();
-    if (s == "memory")
-        type = SegmentType::Memory;
-    else
-        type = SegmentType::File;
-}
 
 struct SegmentInfo {
     enum Type { Memory, File };

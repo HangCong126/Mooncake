@@ -158,7 +158,6 @@ class LoopbackJetty final : public Jetty {
     uint32_t id() const noexcept override { return id_; }
     uint32_t uasid() const noexcept override { return 0; }
     const std::shared_ptr<LoopbackJfc>& jfc() const { return jfc_; }
-    JfcPtr completionJfc() const override { return jfc_; }
     bool bound() const { return bound_.load(std::memory_order_acquire); }
     void setBound(bool bound) {
         bound_.store(bound, std::memory_order_release);
@@ -199,7 +198,8 @@ class LoopbackUrmaAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
-    Status openContext(const DeviceInfo& device, ContextPtr& context) override {
+    Status openContext(const DeviceInfo& device, const BondingOptions&,
+                       ContextPtr& context) override {
         if (!initialized_.load(std::memory_order_acquire) ||
             device.topology_name != device_.topology_name) {
             return Status::DeviceNotFound("loopback device missing");
@@ -280,10 +280,19 @@ class LoopbackUrmaAdapter final : public UrmaAdapter {
         jetty.reset();
         return Status::OK();
     }
+    Status exportJettyContext(const JettyPtr& jetty,
+                              std::string& context) override {
+        auto loopback = std::dynamic_pointer_cast<LoopbackJetty>(jetty);
+        if (!loopback || !loopback->valid()) {
+            return Status::InvalidArgument("bad loopback Jetty");
+        }
+        context = "loopback-rjetty-" + std::to_string(loopback->id());
+        return Status::OK();
+    }
     Status bindJetty(const JettyPtr& jetty,
                      const RemoteJettyInfo& remote) override {
         auto loopback = std::dynamic_pointer_cast<LoopbackJetty>(jetty);
-        if (!loopback || !loopback->valid())
+        if (!loopback || !loopback->valid() || remote.context.empty())
             return Status::InvalidArgument("bad loopback Jetty");
         loopback->setBound(true);
         return Status::OK();

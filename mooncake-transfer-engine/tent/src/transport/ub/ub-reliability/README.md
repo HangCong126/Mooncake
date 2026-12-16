@@ -8,33 +8,45 @@ does not register a system provider or intercept URMA calls.
 
 ## Shared engine
 
-The sibling `ub-core/` directory is the single C++17 implementation of path
-selection, lane reservation and claim checks, path generations, post acceptance,
-CQE evidence, drain requests and settlement. It has no SDK or host dependency.
-The two adapters each own their runtime state. They never share native handles.
+The sibling `ub-reliability-core/` directory contains the C++17 path router
+and attempt state machine. `ub_reliability_device` owns physical RM resources
+and the poller. It accepts logical work requests from either a native caller
+or the optional `ub_reliability_tent` adapter.
 
-| Build | Path used for pooled RM |
-| --- | --- |
-| TENT with `USE_UB_RELIABILITY=ON` | `PooledPlane` and `JettyLaneService` link the same `ub_reliability_portable` archive as the standalone device. |
-| TENT with the option off | `tent_ub_portable` compiles the common source directly. The `ub-reliability/` directory and native SDK adapter are optional. |
-| Standalone | `ub_reliability_device` links `ub_reliability_portable` and owns the physical queues. |
+## TENT integration
 
-The module's `PathRouter` plans endpoint discovery, filters unreachable or
-unhealthy entries, ranks available paths and requests a reservation by index.
-If a reservation races, it refreshes the inventory and tries alternatives.
-The TENT cache and cold resolver use this same router. Native SEND and RECV
-callers submit logical WRs without a physical path argument.
+TENT owns batch IDs, request validation, slicing, admission, posting workers,
+logical endpoints, completion dispatch, retries and task status. Bonding and
+the reliable device are alternatives at the device boundary. TENT passes each
+prepared `WorkRequest` through the existing `UrmaAdapter` interface. The
+reliable adapter maps its token, segments and direction into one URMA WR.
+The device selects a physical rail. The adapter returns one logical completion
+to the originating JFC. Quiescence requires proof for every outstanding WR.
 
-TENT supplies its topology, probe evidence, quotas, exclusive leases and
-asynchronous retirement callbacks. The standalone device supplies its peer
-epoch, shared send slots and native poller. An ambiguous post can wait for
-the TENT deadline or start draining immediately on the standalone device.
-Both require proof before releasing memory. A fault followed by recovery
-during lease acquisition still invalidates the original claim.
+Build the optional targets from the Mooncake root with the normal TENT
+dependencies and the following extra arguments.
+
+```sh
+module="$PWD/mooncake-transfer-engine/tent/src/transport/ub/ub-reliability"
+cmake -S . -B build -DUSE_TENT=ON -DUSE_UB=ON -DBUILD_UNIT_TESTS=ON \
+  -DURMA_ROOT=/path/to/umdk -DCMAKE_PROJECT_mooncake_INCLUDE="$module/tent/enable.cmake"
+cmake --build build --target ub_reliability_tent_test
+ctest --test-dir build -R '^ub_reliability_tent_test$' --output-on-failure
+```
+
+Link `ub_reliability_tent` and pass `makeTentAdapter(logical, rails, options)`
+to the `UbTransport` constructor. See [the integration test](tent/adapter_test.cpp).
+The default TENT loader still uses its default provider. The caller initializes
+the SDK and supplies a matching NIC_UB topology entry, active physical contexts,
+RM queue settings and any health or drain callbacks. Use `transports/ub/trans_mode=RM`
+on both peers. The physical queue depths come from the rail configuration.
+The adapter supports polling, one logical context, and one-sided READ/WRITE.
+The peers must use the same adapter, SDK ABI, byte order and ordered path IDs.
+It carries per-rail descriptors in the existing opaque bootstrap fields.
 
 ## Build
 
-For a source build outside Mooncake, copy `ub-core/` and `ub-reliability/`
+For a source build outside Mooncake, copy `ub-reliability-core/` and `ub-reliability/`
 as siblings. A standalone installation combines their public headers under
 one include directory. Rebuild consumers after updating the shared types.
 
@@ -53,11 +65,6 @@ The native archive uses the SDK's C functions. If CMake cannot find
 those functions in process and requires only the headers. For the
 SDK-independent attempt state machine alone, set
 `-DUB_RELIABILITY_DEVICE=OFF` and link `ub_reliability_portable`.
-
-In Mooncake enable `-DUSE_UB_RELIABILITY=ON` alongside `WITH_TE`. Both
-`USE_TENT` and `USE_UB` can be off. Link `ub_reliability_device` from the
-adapter. The earlier TENT forwarding headers and device type aliases have
-been removed. Existing TENT users keep their native headers and targets.
 
 ## Connecting
 

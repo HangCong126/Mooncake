@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
-#include <span>
 #include <glog/logging.h>
 
 namespace mooncake {
@@ -308,12 +307,6 @@ TransportSelector::TransportSelector(std::shared_ptr<Config> config)
 
 void TransportSelector::resolveDeviceMasks() {
     for (auto& policy : policies_) {
-        const bool names_virtual_ub =
-            !virtual_ub_device_.empty() &&
-            std::find(policy.devices.begin(), policy.devices.end(),
-                      virtual_ub_device_) != policy.devices.end();
-        policy.allows_virtual_ub_device =
-            policy.devices.empty() || names_virtual_ub;
         // Unconditional: a mask resolved against a topology we no longer hold
         // would keep naming NIC ids that now mean something else.
         if (!topology_ || policy.devices.empty()) {
@@ -323,7 +316,6 @@ void TransportSelector::resolveDeviceMasks() {
         uint64_t mask = 0;
         std::vector<std::string> unresolved;
         for (const auto& name : policy.devices) {
-            if (names_virtual_ub && name == virtual_ub_device_) continue;
             int dev_id = topology_->getNicId(name);
             if (dev_id < 0) {
                 unresolved.push_back(name + " (no such device)");
@@ -345,7 +337,6 @@ void TransportSelector::resolveDeviceMasks() {
             // for, so it is an error, reported once with every name that
             // failed rather than once per request.
             policy.resolved_device_mask = ~0ULL;
-            if (unresolved.empty()) continue;
             LOG(ERROR) << "Transport policy " << policy.name
                        << ": no device in its list resolved, so the device "
                           "restriction is IGNORED and all devices are allowed. "
@@ -363,10 +354,8 @@ void TransportSelector::resolveDeviceMasks() {
     }
 }
 
-void TransportSelector::setTopology(std::shared_ptr<Topology> topology,
-                                    std::string virtual_ub_device) {
+void TransportSelector::setTopology(std::shared_ptr<Topology> topology) {
     topology_ = std::move(topology);
-    virtual_ub_device_ = std::move(virtual_ub_device);
     resolveDeviceMasks();
 }
 
@@ -598,26 +587,13 @@ SelectionResult TransportSelector::select(
     if (transport_index < 0) return result;
     const int original_index = transport_index;
 
-    const bool virtual_ub_mode = hasVirtualUbDevice();
-    std::span<const TransportType> candidates(raw);
-    std::optional<std::vector<TransportType>> reordered;
-    if (virtual_ub_mode && hint == UB && transport_index == 0) {
-        // A pinned primary must be authorized and usable. The normal loop
-        // rejects it if unavailable, so there is no fallback to enumerate.
-        if (std::find(raw.begin(), raw.end(), UB) == raw.end()) return result;
-        candidates = std::span(&hint, 1);
-    } else if (!virtual_ub_mode || hint != UNSPEC) {
-        reordered = reorderWithHint(raw, hint);
-        if (!reordered) return result;
-        candidates = std::span(*reordered);
-    }
+    auto candidates = reorderWithHint(raw, hint);
+    if (!candidates) return result;  // UNSPEC -> task FAILED downstream
 
     const bool has_hint = (hint != UNSPEC);
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        TransportType type = candidates[i];
-        const bool virtual_ub = type == UB && virtual_ub_mode;
-        if ((virtual_ub && !matching_policy->allows_virtual_ub_device) ||
-            !isTransportAvailable(type, context, available_transports)) {
+    for (size_t i = 0; i < candidates->size(); ++i) {
+        TransportType type = (*candidates)[i];
+        if (!isTransportAvailable(type, context, available_transports)) {
             // The pinned hint at slot 0 must be available; if it isn't,
             // reject the request rather than falling through to another
             // transport the caller did not ask for.
@@ -626,7 +602,6 @@ SelectionResult TransportSelector::select(
         }
         if (transport_index == 0) {
             result.transport = type;
-            if (virtual_ub) result.device_mask = ~0ULL;
             break;
         }
         --transport_index;

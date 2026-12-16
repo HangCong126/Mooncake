@@ -19,13 +19,10 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
-#include <span>
 #include <unordered_map>
 #include <vector>
 
 #include "tent/transport/ub/slice.h"
-
-#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 
@@ -33,7 +30,7 @@ namespace mooncake::tent::ub {
 // endpoint incarnation. Endpoint generation is therefore reported in the
 // statistics but intentionally excluded from this key.
 struct UbRailKey {
-    NicId local_topology_id{-1};
+    Topology::NicID local_topology_id{-1};
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
     int remote_device_id{-1};
 
@@ -129,10 +126,6 @@ class RailMonitor {
     // advances the time watermark and cooldown state of a rail that does exist.
     [[nodiscard]] RailStats statsIfPresent(const UbPostPath& path,
                                            uint64_t now_ns = 0);
-    // Writes one bandwidth sample per path in order, or -1 for an unknown
-    // rail. The caller supplies equally sized spans.
-    void readBandwidth(std::span<const UbPostPath> paths, uint64_t now_ns,
-                       std::span<double> output);
     // Creates the rail on demand, so the returned stats always reflect a real
     // entry.
     [[nodiscard]] RailStats stats(const UbPostPath& path, uint64_t now_ns = 0);

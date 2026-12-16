@@ -72,3 +72,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ub_reliability)
   endif()
 endif()
+
+if(USE_TENT
+   AND USE_UB
+   AND TARGET ub_reliability_device)
+  add_subdirectory(tent)
+endif()

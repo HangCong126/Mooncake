@@ -9,8 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include "tent/transport/ub/types.h"
-
 namespace mooncake::tent::ub {
 namespace {
 
@@ -133,13 +131,8 @@ Status EndpointStore::getOrCreate(const UbEndpointKey& key,
         }
 
         if (!endpoint) {
-            // Per-Context JettyOptions (C01 / G-03): an RM Context carries its
-            // own device's priority/bind mask; fall back to the shared base
-            // options for contexts installed without an explicit profile.
-            const JettyOptions options =
-                context->jettyOptions().value_or(jetty_options_);
             endpoint = std::make_shared<UbEndpoint>(
-                key, context, adapter_, jetty_count_, options);
+                key, context, adapter_, jetty_count_, jetty_options_);
             endpoints_.emplace(key, Entry{endpoint, next_insertion_order_++});
         }
     }
@@ -170,7 +163,7 @@ bool EndpointStore::retire(const std::shared_ptr<UbEndpoint>& endpoint) {
     return endpoint && retire(endpoint->key(), endpoint->generation());
 }
 
-Status EndpointStore::retireLocalDevice(NicId local_topology_id) {
+Status EndpointStore::retireLocalDevice(Topology::NicID local_topology_id) {
     std::vector<std::shared_ptr<UbEndpoint>> endpoints;
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = endpoints_.begin(); it != endpoints_.end();) {

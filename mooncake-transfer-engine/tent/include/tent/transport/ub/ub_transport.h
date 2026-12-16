@@ -4,40 +4,35 @@
 #ifndef TENT_TRANSPORT_UB_UB_TRANSPORT_H_
 #define TENT_TRANSPORT_UB_UB_TRANSPORT_H_
 
-#include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <vector>
 
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/transport.h"
-#include "tent/transport/ub/cold_resolve_scheduler.h"
-#include "tent/transport/ub/path_registry.h"
-#include "tent/transport/ub/reliable_device.h"
-#include "tent/transport/ub/probe_resources.h"
-#include "tent/transport/ub/probe_stats.h"
 
 namespace mooncake::tent {
 
 namespace ub {
-class Device;
-class ProbePeerDescriptorSource;
+class UrmaAdapter;
+struct UbTask;
+class UbTaskTraceReporter;
 }  // namespace ub
 
-// Maps TENT transport batches and control-service calls to the UB device.
+struct UbSubBatch final : public Transport::SubBatch {
+    std::vector<std::shared_ptr<ub::UbTask>> task_list;
+    size_t max_size{0};
+    // Set only while MC_TRANSFER_TRACE_MIN_BYTES enables task tracing.
+    std::shared_ptr<ub::UbTaskTraceReporter> trace_reporter;
+
+    size_t size() const override { return task_list.size(); }
+};
+
+// TENT-native UB transport. The implementation owns its task/slice scheduler,
+// endpoint store and URMA resources; it never converts requests to Classic TE
+// types or calls the Classic UbTransport/UbWorkerPool data path.
 class UbTransport final : public Transport {
    public:
-    // probe_provider/probe_poster are the W1 seam for the pooling-side
-    // resources. When transports/ub/probe/enabled is set and they are null,
-    // probe/provider=standalone builds them from the local contexts; that mode
-    // also needs probe_peer_source, which must outlive the transport. With
-    // probe/provider=pool (default), missing provider/poster fails installation
-    // instead of silently degrading to "no probing" (design §12.3).
-    explicit UbTransport(
-        std::shared_ptr<ub::UrmaAdapter> adapter = nullptr,
-        std::shared_ptr<ub::ProbeResourceProvider> probe_provider = nullptr,
-        std::shared_ptr<ub::ProbePoster> probe_poster = nullptr,
-        ub::ProbePeerDescriptorSource* probe_peer_source = nullptr);
+    explicit UbTransport(std::shared_ptr<ub::UrmaAdapter> adapter = nullptr);
     ~UbTransport() override;
 
     UbTransport(const UbTransport&) = delete;
@@ -69,44 +64,13 @@ class UbTransport final : public Transport {
     bool warmupMemory(void* addr, size_t length) override;
 
     const char* getName() const override { return "ub"; }
-    const char* virtualDeviceName() const override;
     double getEstimatedBandwidth() const override;
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const override;
     bool supportNotification() const override { return false; }
 
-    // ---- observation (design §12.1) --------------------------------------
-    // Number of probe path rows: legal adjacency edges, not healthy rows.
-    [[nodiscard]] size_t probeLinkCount() const;
-    // Campaigns with at least one unresolved entry.
-    [[nodiscard]] size_t probeCampaignCount() const;
-    // True once the probe manager stopped accepting new probes.
-    [[nodiscard]] bool probeStopped() const;
-    // Current probe graph generation, for log correlation.
-    [[nodiscard]] uint64_t probeGeneration() const;
-    // Declared adjacency counters (design §11). Zeroed when no declaration
-    // was installed or after uninstall.
-    [[nodiscard]] ub::ProbeTopologyStats probeTopologyStats() const;
-    // Probe handshake/publication counters.
-    [[nodiscard]] ub::ProbeCoordinatorStats probeCoordinatorStats() const;
-    // Responder-side identity failures (topology_name/EID/kind mismatch).
-    [[nodiscard]] uint64_t probePublicationIdentityFailures() const;
-    // ProbeLinkManager counters (probe test/post/health/campaign). Intended
-    // for machine-readable verification exporters.
-    [[nodiscard]] ub::ProbeStats probeLinkStats() const;
-    // Largest installed Context incarnation. Pool members are keyed by it, so
-    // a summary that prints it can be correlated with a pool generation.
-    [[nodiscard]] uint64_t poolGeneration() const;
-    // C04 path-layer snapshot (published versions + charge counters). Empty
-    // before install and for runtimes without a path registry (RC / RM
-    // Legacy).
-    [[nodiscard]] ub::UbPathRegistrySnapshot ubPathRegistryStats() const;
-    // C03 async bootstrap counters (requested/enqueued/coalesced/completed/
-    // failed/dropped). All zero for runtimes without the seam.
-    [[nodiscard]] ub::ColdResolveStats ubAsyncBootstrapStats() const;
-    [[nodiscard]] ub::DeviceStats reliableDeviceStats() const;
-
    private:
-    std::unique_ptr<ub::Device> device_;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace mooncake::tent

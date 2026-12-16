@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -122,8 +121,6 @@ class FakeRemoteSegment final : public RemoteSegment {
 
 class FakeJetty final : public Jetty {
    public:
-    explicit FakeJetty(JfcPtr jfc) : jfc_(std::move(jfc)) {}
-    JfcPtr completionJfc() const override { return jfc_; }
     bool valid() const noexcept override { return valid_; }
     uint32_t id() const noexcept override { return 1; }
     uint32_t uasid() const noexcept override { return 0; }
@@ -131,7 +128,6 @@ class FakeJetty final : public Jetty {
 
    private:
     bool valid_{true};
-    JfcPtr jfc_;
 };
 
 class FailOnceAdapter final : public UrmaAdapter {
@@ -147,7 +143,8 @@ class FailOnceAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
-    Status openContext(const DeviceInfo& device, ContextPtr& context) override {
+    Status openContext(const DeviceInfo& device, const BondingOptions&,
+                       ContextPtr& context) override {
         context = std::make_shared<FakeContext>(device);
         ++live_contexts;
         return Status::OK();
@@ -243,9 +240,9 @@ class FailOnceAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
-    Status createJetty(const ContextPtr&, const JfcPtr& jfc, const JettyOptions&,
+    Status createJetty(const ContextPtr&, const JfcPtr&, const JettyOptions&,
                        JettyPtr& jetty) override {
-        jetty = std::make_shared<FakeJetty>(jfc);
+        jetty = std::make_shared<FakeJetty>();
         return Status::OK();
     }
     Status deleteJetty(JettyPtr& jetty) override {
@@ -258,6 +255,14 @@ class FailOnceAdapter final : public UrmaAdapter {
             fake->close();
         }
         jetty.reset();
+        return Status::OK();
+    }
+    Status exportJettyContext(const JettyPtr& jetty,
+                              std::string& context) override {
+        if (!jetty || !jetty->valid()) {
+            return Status::InvalidArgument("bad Jetty");
+        }
+        context = "fake-rjetty";
         return Status::OK();
     }
     Status bindJetty(const JettyPtr&, const RemoteJettyInfo&) override {
@@ -619,38 +624,6 @@ TEST(UbTeardown, ContextShutdownRetainsContextAfterCloseFailure) {
     EXPECT_EQ(adapter->live_contexts, 0);
 }
 
-TEST(UbTeardown, ContextCountsEachSliceOnceAndDrainsToZero) {
-    auto adapter = std::make_shared<FailOnceAdapter>();
-    auto context = makeActiveContext(adapter, 0);
-    // Every assertion prints both counters plus the lifecycle state, so a CI
-    // failure shows whether the WR count or the byte count drifted and whether
-    // the context was already draining.
-    const auto snapshot = [&] {
-        std::ostringstream out;
-        out << "context_state=" << static_cast<int>(context->state())
-            << " outstanding_wrs=" << context->outstandingWrs()
-            << " inflight_bytes=" << context->inflightBytes();
-        return out.str();
-    };
-
-    // One addInflight per admitted slice; one removeInflight per completion.
-    context->addInflight(64);
-    context->addInflight(128);
-    EXPECT_EQ(context->outstandingWrs(), 2U) << snapshot();
-    EXPECT_EQ(context->inflightBytes(), 192U) << snapshot();
-
-    context->removeInflight(64);
-    EXPECT_EQ(context->outstandingWrs(), 1U) << snapshot();
-    EXPECT_EQ(context->inflightBytes(), 128U) << snapshot();
-
-    context->removeInflight(128);
-    EXPECT_EQ(context->outstandingWrs(), 0U) << snapshot();
-    EXPECT_EQ(context->inflightBytes(), 0U) << snapshot();
-    EXPECT_TRUE(context->shutdown().ok())
-        << "context shutdown failed after the inflight pair drained; "
-        << snapshot();
-}
-
 TEST(UbTeardown, ContextRequiresCleanupDrainAndEveryJfcBeforeRecovery) {
     auto adapter = std::make_shared<FailOnceAdapter>();
     auto context = makeActiveContext(adapter, 0, 2);
@@ -704,11 +677,13 @@ TEST(UbTeardown, EndpointStoreUnpublishesEveryEndpointForFailedDevice) {
     ASSERT_EQ(store.size(), 2u);
 
     UbBootstrapDesc peer;
-    peer.protocol_version = 1;
+    peer.protocol_version = UbBootstrapDesc::kProtocolVersion;
     peer.local_eid = makeDevice(8).eid;
     peer.endpoint_generation = 7;
     peer.jetty_ids = {11};
     peer.jetty_uasids = {0};
+    peer.jetty_contexts = {"fake-peer-rjetty"};
+    peer.trans_mode = "RC";
     ASSERT_TRUE(first->bind(peer).ok());
     ASSERT_TRUE(first->tryAcquireOutstanding(64));
 

@@ -571,339 +571,25 @@ target_include_directories(tent_strict_local_numa_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_strict_local_numa_test COMMAND tent_strict_local_numa_test)
 
-# Real-device UB integration test. Opt-in only: the binary links the full
-# transport (tent_link_group) and exercises the RealUrmaAdapter path, so it
-# requires a build with URMA_LIBRARY and a node exposing /sys/class/ubcore.
-# The binary self-skips at run time on hardware-less nodes; with the gate
-# OFF the target is not created at all and nothing is added to the build.
-option(TENT_UB_REAL_DEVICE_TESTS
-       "Build tent_ub_real_device_test (requires real UB hardware)" OFF)
-
 if(USE_UB)
-  if(URMA_INCLUDE_DIR)
-    # SDK shim tests exercise the private native owners without liburma or UB
-    # hardware. Discard the unrelated adapter operations, which have no shim.
-    add_executable(tent_ub_urma_retirement_test ub_urma_retirement_test.cpp)
-    target_include_directories(tent_ub_urma_retirement_test
-                               PRIVATE ${URMA_INCLUDE_DIR}
-                                       "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub")
-    target_link_libraries(tent_ub_urma_retirement_test
-                          PRIVATE tent_common gtest gtest_main)
-    target_compile_options(tent_ub_urma_retirement_test
-                           PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(tent_ub_urma_retirement_test PRIVATE -Wl,--gc-sections)
-    add_test(NAME tent_ub_urma_retirement_test
-             COMMAND tent_ub_urma_retirement_test)
-  endif()
-
   add_executable(
-    tent_ub_core_test
-    ub_core_test.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/bootstrap.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/sha256.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/completion_record.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/quota.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/node_target_quota.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/rail_monitor.cpp")
-  target_link_libraries(tent_ub_core_test PRIVATE tent_ub_portable tent_common
-                                                  gtest gtest_main)
+    tent_ub_core_test ub_core_test.cpp ../src/transport/ub/quota.cpp
+                      ../src/transport/ub/rail_monitor.cpp)
+  target_link_libraries(tent_ub_core_test PRIVATE tent_common gtest gtest_main)
   target_include_directories(tent_ub_core_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_core_test COMMAND tent_ub_core_test)
 
-  # Completion gate unit tests (W2a). Links only completion_record.cpp, so the
-  # retryability table can be checked without the workers or the adapter.
-  add_executable(tent_ub_completion_gate_test
-                 ub_completion_gate_test.cpp
-                 "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/completion_record.cpp")
-  target_link_libraries(tent_ub_completion_gate_test
-                        PRIVATE tent_common gtest gtest_main)
-  target_include_directories(tent_ub_completion_gate_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_completion_gate_test
-           COMMAND tent_ub_completion_gate_test)
-
-  # Declared probe topology (design §4–§5): config resolution, binding
-  # uniqueness and the per-slice adjacency view. Software-only.
-  add_executable(tent_ub_probe_topology_test ub_probe_topology_test.cpp)
-  target_link_libraries(tent_ub_probe_topology_test
-                        PRIVATE tent_link_group gtest gtest_main)
-  target_include_directories(tent_ub_probe_topology_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_topology_test
-           COMMAND tent_ub_probe_topology_test)
-
-  # ProbeBootstrapUb wire codec/validation (design §7.2/§7.3).
-  add_executable(tent_ub_probe_publication_test
-                 ub_probe_publication_test.cpp)
-  target_link_libraries(tent_ub_probe_publication_test
-                        PRIVATE tent_link_group gtest gtest_main)
-  target_include_directories(tent_ub_probe_publication_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_publication_test
-           COMMAND tent_ub_probe_publication_test)
-
-  # Peer publication registry withdrawal semantics and the descriptor source
-  # join (design §6.3/§7.6).
-  add_executable(tent_ub_probe_peer_registry_test
-                 ub_probe_peer_registry_test.cpp)
-  target_link_libraries(tent_ub_probe_peer_registry_test
-                        PRIVATE tent_link_group gtest gtest_main)
-  target_include_directories(tent_ub_probe_peer_registry_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_peer_registry_test
-           COMMAND tent_ub_probe_peer_registry_test)
-
-  # Declared-edge kParamError invalidation (closed-loop design §5.6.3).
-  add_executable(tent_ub_edge_invalid_tracker_test
-                 ub_edge_invalid_tracker_test.cpp)
-  target_link_libraries(tent_ub_edge_invalid_tracker_test
-                        PRIVATE tent_common gtest gtest_main)
-  target_include_directories(tent_ub_edge_invalid_tracker_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_edge_invalid_tracker_test
-           COMMAND tent_ub_edge_invalid_tracker_test)
-
-  # Handshake scheduling/apply and the publication -> registry -> source ->
-  # provider diff path (design §7).
-  add_executable(tent_ub_probe_peer_coordinator_test
-                 ub_probe_peer_coordinator_test.cpp)
-  target_link_libraries(tent_ub_probe_peer_coordinator_test
-                        PRIVATE tent_link_group gtest gtest_main)
-  target_include_directories(tent_ub_probe_peer_coordinator_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_peer_coordinator_test
-           COMMAND tent_ub_probe_peer_coordinator_test)
-
-  # Pooled RM core components (C05/C06/C07): budget ledger, admission
-  # tickets, per-attempt send pool and completion gate. Software-only: the
-  # fake adapter needs no provider or NIC.
-  # Tombstone table and recovery budgets (design §7.2): unproven destruction
-  # is recorded, never TTL-evicted, and gates the native budget release.
-  add_executable(tent_ub_tombstone_test ub_tombstone_test.cpp)
-  target_link_libraries(tent_ub_tombstone_test
-                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
-  target_include_directories(tent_ub_tombstone_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_tombstone_test COMMAND tent_ub_tombstone_test)
-
-  # W3e/W3g claim/return unit tests: the pool's claim authority, the epoch
-  # snapshot and the mutually exclusive claim verdicts. The PLM is linked only
-  # for the fault-epoch anchor test.
-  add_executable(tent_ub_post_claim_test ub_post_claim_test.cpp)
-  target_link_libraries(tent_ub_post_claim_test
-                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
-  target_include_directories(tent_ub_post_claim_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_post_claim_test COMMAND tent_ub_post_claim_test)
-
-  add_executable(tent_ub_pooled_core_test ub_pooled_core_test.cpp)
-  target_link_libraries(tent_ub_pooled_core_test
-                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
-  target_include_directories(tent_ub_pooled_core_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_pooled_core_test COMMAND tent_ub_pooled_core_test)
-  set_tests_properties(tent_ub_pooled_core_test PROPERTIES TIMEOUT 300)
-
-  # Admission budget / defer registry (W3). Header-only over slice.h and
-  # post_scheduler.h, so no transport source is needed.
-  add_executable(tent_ub_admission_test ub_admission_test.cpp)
-  target_link_libraries(tent_ub_admission_test PRIVATE tent_common gtest
-                                                          gtest_main)
-  target_include_directories(tent_ub_admission_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_admission_test COMMAND tent_ub_admission_test)
-
-  # Completion record / settle gate unit tests.
-  add_executable(tent_ub_completion_record_test
-                 ub_completion_record_test.cpp
-                 "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/completion_record.cpp")
-  target_link_libraries(tent_ub_completion_record_test
-                        PRIVATE tent_common gtest gtest_main)
-  target_include_directories(tent_ub_completion_record_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_completion_record_test
-           COMMAND tent_ub_completion_record_test)
-
-  # Path selection and per-path load ledger use the runtime probe link manager.
-  add_executable(tent_ub_path_selection_test ub_path_selection_test.cpp)
-  target_link_libraries(tent_ub_path_selection_test
-                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
-  target_include_directories(tent_ub_path_selection_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
-                                     ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME tent_ub_path_selection_test COMMAND tent_ub_path_selection_test)
-
-  # Asynchronous pooled-Jetty drain chain (design tent-ub-async-drain-design
-  # §11.1): the controller state machine, marker attribution, software flush /
-  # settlement, timeout, delete outcomes and the sync fallback. Deterministic
-  # fake adapter + manual control executor + fake clock.
-  add_executable(tent_ub_drain_controller_test ub_drain_controller_test.cpp)
-  target_link_libraries(tent_ub_drain_controller_test
-                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
-  target_include_directories(tent_ub_drain_controller_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_drain_controller_test
-           COMMAND tent_ub_drain_controller_test)
-  set_tests_properties(tent_ub_drain_controller_test PROPERTIES TIMEOUT 300)
-
-  add_executable(tent_ub_teardown_test ub_teardown_test.cpp)
-  target_link_libraries(tent_ub_teardown_test
-                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
+  add_executable(
+    tent_ub_teardown_test
+    ub_teardown_test.cpp ../src/transport/ub/buffers.cpp
+    ../src/transport/ub/context.cpp ../src/transport/ub/endpoint.cpp
+    ../src/transport/ub/endpoint_store.cpp ../src/transport/ub/jfc.cpp)
+  target_link_libraries(tent_ub_teardown_test PRIVATE tent_common gtest
+                                                      gtest_main)
   target_include_directories(tent_ub_teardown_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_teardown_test COMMAND tent_ub_teardown_test)
-
-  # Probe-link W1a: state machine + campaign (design §14.2 #1-3, #11, #13,
-  # #14, #17). The scheduler/poster seam and the workers integration are
-  # separate milestone targets, so these link only the PLM implementation.
-  add_executable(
-    tent_ub_probe_plm_test ub_probe_plm_test.cpp
-                           "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
-  target_link_libraries(tent_ub_probe_plm_test PRIVATE tent_common gtest
-                                                       gtest_main)
-  target_include_directories(tent_ub_probe_plm_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_plm_test COMMAND tent_ub_probe_plm_test)
-
-  add_executable(
-    tent_ub_probe_campaign_test ub_probe_campaign_test.cpp
-                                "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
-  target_link_libraries(tent_ub_probe_campaign_test PRIVATE tent_common gtest
-                                                            gtest_main)
-  target_include_directories(tent_ub_probe_campaign_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_campaign_test COMMAND tent_ub_probe_campaign_test)
-
-  # Probe-link W1b: scheduler thread, poster seam, timeout, backoff and
-  # shutdown drain (design §14.2 #4-8, #10, #16).
-  add_executable(
-    tent_ub_probe_scheduler_test
-    ub_probe_scheduler_test.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_scheduler.cpp")
-  target_link_libraries(tent_ub_probe_scheduler_test PRIVATE tent_common gtest
-                                                             gtest_main)
-  target_include_directories(tent_ub_probe_scheduler_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_scheduler_test
-           COMMAND tent_ub_probe_scheduler_test)
-
-  # Test mode (probe/test/*): periodic sweep of all links, optional health
-  # application, campaign priority.
-  add_executable(
-    tent_ub_probe_test_mode_test ub_probe_test_mode_test.cpp
-                                 "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
-  target_link_libraries(tent_ub_probe_test_mode_test PRIVATE tent_common gtest
-                                                             gtest_main)
-  target_include_directories(tent_ub_probe_test_mode_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_test_mode_test
-           COMMAND tent_ub_probe_test_mode_test)
-
-  # Probe-link W1c: workers seams + transport assembly against the fake URMA
-  # provider (design §14.2 #12). tent_link_group already contains the probe
-  # sources through tent_xport_ub, so they must not be compiled in again.
-  # Standalone probe resource provider (P1): owns probe-native resources
-  # without the business Jetty pool. Only the provider implementation is
-  # compiled in; the PLM/scheduler are not involved at this stage.
-  add_executable(
-    tent_ub_probe_standalone_provider_test
-    ub_probe_standalone_provider_test.cpp
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_provider_standalone.cpp")
-  target_link_libraries(tent_ub_probe_standalone_provider_test
-                        PRIVATE tent_common gtest gtest_main)
-  target_include_directories(tent_ub_probe_standalone_provider_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_standalone_provider_test
-           COMMAND tent_ub_probe_standalone_provider_test)
-
-  # v1.7 self-owned resources: discovery, bond rejection, device filter and
-  # source-page-size validation.
-  add_executable(
-    tent_ub_probe_discovery_test
-    ub_probe_discovery_test.cpp
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_provider_standalone.cpp")
-  target_link_libraries(tent_ub_probe_discovery_test PRIVATE tent_common gtest
-                                                             gtest_main)
-  target_include_directories(tent_ub_probe_discovery_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_discovery_test
-           COMMAND tent_ub_probe_discovery_test)
-
-  # Probe peer handshake seam (P2): descriptor validation, probe-area import
-  # and caching. The bootstrap wire that fills the descriptor source lands in
-  # P5; these tests drive the source directly.
-  add_executable(
-    tent_ub_probe_handshake_test
-    ub_probe_handshake_test.cpp
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_provider_standalone.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_peer_handshake.cpp")
-  target_link_libraries(tent_ub_probe_handshake_test PRIVATE tent_common gtest
-                                                             gtest_main)
-  target_include_directories(tent_ub_probe_handshake_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_handshake_test
-           COMMAND tent_ub_probe_handshake_test)
-
-  # Probe poster over the RM adapter contract (P3): one-byte WRITE with a
-  # per-WR remote target, no bind.
-  add_executable(
-    tent_ub_probe_poster_test ub_probe_poster_test.cpp
-                              "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_poster_urma.cpp")
-  target_link_libraries(tent_ub_probe_poster_test PRIVATE tent_common gtest
-                                                          gtest_main)
-  target_include_directories(tent_ub_probe_poster_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_poster_test COMMAND tent_ub_probe_poster_test)
-
-  # Lane retire/rebuild, interface-7 event and retired-page quarantine (P4).
-  add_executable(
-    tent_ub_probe_rebuild_test
-    ub_probe_rebuild_test.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_provider_standalone.cpp")
-  target_link_libraries(tent_ub_probe_rebuild_test PRIVATE tent_common gtest
-                                                           gtest_main)
-  target_include_directories(tent_ub_probe_rebuild_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_rebuild_test COMMAND tent_ub_probe_rebuild_test)
-
-  # Two-node probe-only selftest tool (manual; not a ctest entry).
-  add_executable(tent_probe_selftest ub_probe_selftest.cpp)
-  target_link_libraries(tent_probe_selftest PRIVATE tent_xport_ub)
-  target_include_directories(tent_probe_selftest
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-
-  add_executable(tent_ub_probe_integration_test ub_probe_integration_test.cpp)
-  target_link_libraries(tent_ub_probe_integration_test PRIVATE gtest gtest_main
-                                                               tent_link_group)
-  target_include_directories(tent_ub_probe_integration_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_probe_integration_test
-           COMMAND tent_ub_probe_integration_test)
-
-  # W3e: the real pooled send-Jetty pool driven through the real UbWorkers
-  # post/poll paths with the fake adapter. The file was present but not wired
-  # into the build; the cross-Context lane ledger (INV-ID-3) is only observable
-  # here, so it is registered again.
-  add_executable(tent_ub_pool_integration_test ub_pool_integration_test.cpp)
-  if(USE_UB_RELIABILITY)
-    target_sources(tent_ub_pool_integration_test
-                   PRIVATE ub_shared_reliability_test.cpp)
-  endif()
-  target_link_libraries(tent_ub_pool_integration_test PRIVATE gtest gtest_main
-                                                                 tent_link_group)
-  target_include_directories(tent_ub_pool_integration_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  # Every rm_mode case in this file predates the v2 RM bootstrap: its fixture
-  # still binds a v1 descriptor carrying a transport_mode capability string,
-  # which the RM Legacy endpoint correctly rejects now. Those cases are covered
-  # by tent_ub_native_data_path_test (UbRmLegacyTest.*); everything else,
-  # including the cross-Context lane-ledger case, runs here.
-  add_test(
-    NAME tent_ub_pool_integration_test
-    COMMAND
-      tent_ub_pool_integration_test
-      --gtest_filter=-UbPoolIntegrationTest.RmModePostsThroughThePooledMember:UbPoolIntegrationTest.BootstrapAdvertisesTransportModeAndBindRoundTrips:UbPoolIntegrationTest.RmTargetSlotFollowsThePostingLane
-  )
-  set_tests_properties(tent_ub_pool_integration_test PROPERTIES TIMEOUT 300)
 
   add_executable(tent_ub_native_data_path_test ub_native_data_path_test.cpp)
   target_link_libraries(tent_ub_native_data_path_test PRIVATE gtest gtest_main
@@ -913,37 +599,15 @@ if(USE_UB)
   add_test(NAME tent_ub_native_data_path_test
            COMMAND tent_ub_native_data_path_test)
 
-  add_executable(tent_ub_rm_auto_import_test ub_rm_auto_import_test.cpp)
-  target_link_libraries(tent_ub_rm_auto_import_test PRIVATE gtest gtest_main
-                                                            tent_link_group)
-  target_include_directories(tent_ub_rm_auto_import_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  add_test(NAME tent_ub_rm_auto_import_test COMMAND tent_ub_rm_auto_import_test)
-
-  if(TENT_UB_REAL_DEVICE_TESTS)
-    add_executable(tent_ub_real_device_test ub_real_device_test.cpp)
-    target_link_libraries(tent_ub_real_device_test PRIVATE gtest gtest_main
-                                                           tent_link_group)
-    target_include_directories(tent_ub_real_device_test
-                               PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-    add_test(NAME tent_ub_real_device_test COMMAND tent_ub_real_device_test)
-  endif()
-
   # Engine-level UB run on the test-only loopback adapter (no UB hardware).
   if(USE_UB_MOCK)
-    add_executable(tent_ub_device_host_test ub_device_host_test.cpp)
-    target_link_libraries(tent_ub_device_host_test PRIVATE tent_ub_runtime
-                                                         tent_ub_native_adapter
-                                                         tent_common gtest_main)
-    add_test(NAME tent_ub_device_host_test COMMAND tent_ub_device_host_test)
-
     add_executable(tent_ub_loopback_engine_test ub_loopback_engine_test.cpp)
     target_link_libraries(tent_ub_loopback_engine_test PRIVATE gtest gtest_main
                                                                tent_link_group)
     target_include_directories(
       tent_ub_loopback_engine_test
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
-              "${CMAKE_CURRENT_SOURCE_DIR}/ub_mock")
+              ${CMAKE_CURRENT_SOURCE_DIR}/ub_mock)
     add_test(NAME tent_ub_loopback_engine_test
              COMMAND tent_ub_loopback_engine_test)
     set_tests_properties(tent_ub_loopback_engine_test

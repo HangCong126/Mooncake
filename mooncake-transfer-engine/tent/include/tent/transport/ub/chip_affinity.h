@@ -35,8 +35,8 @@ inline uint8_t localLocationChip(const std::string& location) {
         std::map<int, int> packages;
         std::set<int> ids;
         std::error_code error;
-        std::filesystem::directory_iterator nodes("/sys/devices/system/node",
-                                                  error);
+        std::filesystem::directory_iterator nodes(
+            "/sys/devices/system/node", error);
         if (!error) {
             const std::filesystem::directory_iterator end;
             for (; !error && nodes != end; nodes.increment(error)) {
@@ -52,8 +52,7 @@ inline uint8_t localLocationChip(const std::string& location) {
                     if (cpu < 0) continue;
                     std::ifstream("/sys/devices/system/cpu/cpu" +
                                   std::to_string(cpu) +
-                                  "/topology/physical_package_id") >>
-                        package;
+                                  "/topology/physical_package_id") >> package;
                     if (package < 0) continue;
                     packages[node] = package;
                     ids.insert(package);

@@ -12,8 +12,6 @@
 
 #include "tent/thirdparty/nlohmann/json.h"
 
-#include "tent/transport/ub/types.h"
-
 namespace mooncake::tent::ub {
 namespace {
 
@@ -55,7 +53,7 @@ Status encodeBufferMetadata(const UbBufferMetadata& metadata,
             "UB buffer metadata range overflows" LOC_MARK);
     }
     json segments = json::array();
-    std::unordered_set<NicId> topology_ids;
+    std::unordered_set<Topology::NicID> topology_ids;
     for (const auto& segment : metadata.segments) {
         if (segment.topology_id < 0 || segment.device_name.empty() ||
             segment.eid.empty() || segment.descriptor.hex.empty() ||
@@ -83,8 +81,8 @@ Status encodeBufferMetadata(const UbBufferMetadata& metadata,
             return Status::InvalidArgument("Invalid UB chip region" LOC_MARK);
         }
         chip_bytes += region.size;
-        chip_regions.push_back(
-            {{"size", region.size}, {"chip_id", region.chip_id}});
+        chip_regions.push_back({{"size", region.size},
+                                {"chip_id", region.chip_id}});
     }
     if (!metadata.chip_regions.empty() && chip_bytes != metadata.length) {
         return Status::InvalidArgument("Incomplete UB chip regions" LOC_MARK);
@@ -131,18 +129,16 @@ Status decodeBufferMetadata(std::string_view encoded,
             for (const auto& item : value.at("chip_regions")) {
                 const auto size = item.at("size").get<uint64_t>();
                 const int chip = item.at("chip_id").get<int>();
-                if (size == 0 || size > parsed.length - covered || chip <= 0 ||
-                    chip > kUnboundChip) {
-                    return Status::InvalidMetadataType(
-                        "Invalid UB chip region");
+                if (size == 0 || size > parsed.length - covered ||
+                    chip <= 0 || chip > kUnboundChip) {
+                    return Status::InvalidMetadataType("Invalid UB chip region");
                 }
                 covered += size;
                 parsed.chip_regions.push_back(
                     {size, static_cast<uint8_t>(chip)});
             }
             if (!parsed.chip_regions.empty() && covered != parsed.length) {
-                return Status::InvalidMetadataType(
-                    "Incomplete UB chip regions");
+                return Status::InvalidMetadataType("Incomplete UB chip regions");
             }
         }
         const int permission = value.at("permission").get<int>();
@@ -163,7 +159,7 @@ Status decodeBufferMetadata(std::string_view encoded,
                 "UB buffer metadata range overflows" LOC_MARK);
         }
 
-        std::unordered_set<NicId> topology_ids;
+        std::unordered_set<Topology::NicID> topology_ids;
         for (const auto& item : value.at("segments")) {
             UbBufferSegmentMetadata segment;
             segment.topology_id = item.at("topology_id").get<int>();
@@ -248,7 +244,7 @@ bool UbBufferManager::permissionAllows(Permission permission,
     return opcode == Request::READ || permission == kGlobalReadWrite;
 }
 
-UbContextPtr UbBufferManager::findContext(NicId topology_id) const {
+UbContextPtr UbBufferManager::findContext(Topology::NicID topology_id) const {
     auto it = context_by_topology_id_.find(topology_id);
     return it == context_by_topology_id_.end() ? nullptr : it->second;
 }
@@ -512,7 +508,7 @@ Status UbBufferManager::clear() {
 }
 
 Status UbBufferManager::findLocal(uint64_t address, size_t length,
-                                  NicId local_topology_id,
+                                  Topology::NicID local_topology_id,
                                   LocalSegmentRef& result) const {
     std::shared_lock<std::shared_mutex> lock(local_mutex_);
     auto it = local_buffers_.upper_bound(
@@ -534,8 +530,8 @@ Status UbBufferManager::findLocal(uint64_t address, size_t length,
     result = LocalSegmentRef{findContext(local_topology_id), segment->second,
                              it->second.generation, it->first.base,
                              it->first.length};
-    result.chip_id =
-        chipForRange(it->second.chip_regions, address - it->first.base, length);
+    result.chip_id = chipForRange(it->second.chip_regions,
+                                 address - it->first.base, length);
     return Status::OK();
 }
 
@@ -550,8 +546,8 @@ std::string UbBufferManager::localLocation(uint64_t address) const {
 }
 
 Status UbBufferManager::importRemote(SegmentID remote_segment_id,
-                                     NicId local_topology_id,
-                                     NicId remote_topology_id,
+                                     Topology::NicID local_topology_id,
+                                     Topology::NicID remote_topology_id,
                                      const BufferDesc& remote_buffer,
                                      Request::OpCode opcode, uint64_t address,
                                      size_t length,
@@ -569,8 +565,8 @@ Status UbBufferManager::importRemote(SegmentID remote_segment_id,
 }
 
 Status UbBufferManager::importRemote(
-    SegmentID remote_segment_id, NicId local_topology_id,
-    NicId remote_topology_id, const BufferDesc& remote_buffer,
+    SegmentID remote_segment_id, Topology::NicID local_topology_id,
+    Topology::NicID remote_topology_id, const BufferDesc& remote_buffer,
     const UbBufferMetadata& metadata, Request::OpCode opcode, uint64_t address,
     size_t length, ImportedSegmentRef& result) {
     if (metadata.base != remote_buffer.addr ||

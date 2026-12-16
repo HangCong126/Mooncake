@@ -35,14 +35,10 @@
 #include "tent/runtime/metastore.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/segment_manager.h"
+#include "tent/runtime/tcp_data_plane.h"
 #include "tent/rpc/rpc.h"
 #include "tent/runtime/topology.h"
 #include "tent/thirdparty/nlohmann/json.h"
-#include "tent/runtime/tcp_data_plane.h"
-#include "tent/transport/ub/bootstrap_types.h"
-#ifdef USE_UB
-#include "tent/transport/ub/probe_bootstrap.h"
-#endif
 
 namespace mooncake {
 namespace tent {
@@ -64,23 +60,93 @@ struct BootstrapDesc {
                                    notify_qp_num);
 };
 
+// UB/URMA has Jetty, JFC and EID concepts that are not wire-compatible with
+// RDMA QPs, CQs and GIDs.  Keep a dedicated bootstrap envelope so neither
+// transport has to smuggle native identifiers through the other's fields.
+struct UbBootstrapDesc {
+    static constexpr uint32_t kProtocolVersion = 2;
+
+    uint32_t protocol_version = kProtocolVersion;
+    std::string segment_name;
+    std::string local_nic_path;
+    std::string peer_nic_path;
+    std::string local_device_name;
+    int local_device_id = -1;
+    int local_eid_index = -1;
+    std::string local_eid;
+    std::vector<uint32_t> jetty_ids;
+    // UASID is part of urma_jetty_id_t on providers that use nonzero address
+    // spaces and is kept parallel to jetty_ids.
+    std::vector<uint32_t> jetty_uasids;
+    // Protocol v2 requires the full provider-exported rjetty context. Jetty
+    // IDs alone are insufficient for providers that resolve CTP state from
+    // private descriptor data.
+    std::vector<std::string> jetty_contexts;
+    std::string trans_mode;
+    uint64_t endpoint_generation = 0;
+    uint64_t segment_generation = 0;
+    std::vector<std::string> capabilities;
+    std::string reply_msg;
+};
+
+inline void to_json(nlohmann::json& j, const UbBootstrapDesc& desc) {
+    j = nlohmann::json{{"protocol_version", desc.protocol_version},
+                       {"segment_name", desc.segment_name},
+                       {"local_nic_path", desc.local_nic_path},
+                       {"peer_nic_path", desc.peer_nic_path},
+                       {"local_device_name", desc.local_device_name},
+                       {"local_device_id", desc.local_device_id},
+                       {"local_eid_index", desc.local_eid_index},
+                       {"local_eid", desc.local_eid},
+                       {"jetty_ids", desc.jetty_ids},
+                       {"jetty_uasids", desc.jetty_uasids},
+                       {"jetty_contexts", desc.jetty_contexts},
+                       {"trans_mode", desc.trans_mode},
+                       {"endpoint_generation", desc.endpoint_generation},
+                       {"segment_generation", desc.segment_generation},
+                       {"capabilities", desc.capabilities},
+                       {"reply_msg", desc.reply_msg}};
+}
+
+inline void from_json(const nlohmann::json& j, UbBootstrapDesc& desc) {
+    desc.protocol_version = j.value("protocol_version", 0u);
+    if (desc.protocol_version != UbBootstrapDesc::kProtocolVersion) {
+        throw std::invalid_argument("unsupported UB bootstrap version");
+    }
+    desc.segment_name = j.value("segment_name", "");
+    desc.local_nic_path = j.value("local_nic_path", "");
+    desc.peer_nic_path = j.value("peer_nic_path", "");
+    desc.local_device_name = j.value("local_device_name", "");
+    desc.local_device_id = j.value("local_device_id", -1);
+    desc.local_eid_index = j.value("local_eid_index", -1);
+    desc.local_eid = j.value("local_eid", "");
+    desc.jetty_ids = j.value("jetty_ids", std::vector<uint32_t>{});
+    desc.jetty_uasids = j.value("jetty_uasids", std::vector<uint32_t>{});
+    desc.jetty_contexts =
+        j.value("jetty_contexts", std::vector<std::string>{});
+    desc.trans_mode = j.value("trans_mode", "");
+    desc.endpoint_generation = j.value("endpoint_generation", uint64_t{0});
+    desc.segment_generation = j.value("segment_generation", uint64_t{0});
+    desc.capabilities = j.value("capabilities", std::vector<std::string>{});
+    desc.reply_msg = j.value("reply_msg", "");
+}
+
 struct XferDataDesc {
     uint64_t peer_mem_addr;
     size_t length;
 };
 
 // Standard TCP RPC payload boundaries. READ retains the server's 1 GiB cap;
-// WRITE uses a 32-bit RPC attachment that includes XferDataDesc.
+// each WRITE protocol uses a 32-bit attachment that includes its own header.
 inline constexpr size_t kTcpMaxReadBytes = size_t{1} << 30;
 inline constexpr size_t kTcpMaxWriteBytes =
     std::numeric_limits<uint32_t>::max() - sizeof(XferDataDesc);
-// yuanhao-1113 added the v2 write protocol; the submit planner must use a
-// limit both protocols accept.
 inline constexpr size_t kTcpDataV2HeaderBytes = 5 * sizeof(uint64_t);
 inline constexpr size_t kTcpMaxWriteV2Bytes =
     std::numeric_limits<uint32_t>::max() - kTcpDataV2HeaderBytes;
 
 inline constexpr size_t tcpMaxTransferBytes(Request::OpCode opcode) {
+    // The submit planner must use the limit supported by both v1 and v2.
     return opcode == Request::READ ? kTcpMaxReadBytes : kTcpMaxWriteV2Bytes;
 }
 
@@ -89,11 +155,6 @@ using OnReceiveBootstrap =
 
 using OnReceiveUbBootstrap = std::function<int(const UbBootstrapDesc& request,
                                                UbBootstrapDesc& response)>;
-#ifdef USE_UB
-using OnProbeBootstrap =
-    std::function<int(const ub::ProbeBootstrapRequest& request,
-                      ub::ProbeBootstrapResponse& response)>;
-#endif
 
 using OnNotify = std::function<int(const Notification&)>;
 
@@ -120,23 +181,10 @@ class ControlClient {
                               const UbBootstrapDesc& request,
                               UbBootstrapDesc& response);
 
-#ifdef USE_UB
-    static Status probeBootstrapUb(const std::string& server_addr,
-                                   const ub::ProbeBootstrapRequest& request,
-                                   ub::ProbeBootstrapResponse& response);
-    // Non-blocking variant. The callback runs on the RPC completion thread.
-    static void probeBootstrapUbAsync(
-        const std::string& server_addr,
-        const ub::ProbeBootstrapRequest& request,
-        std::function<void(Status, ub::ProbeBootstrapResponse)> callback);
-#endif
-
     static Status sendData(const std::string& server_addr,
                            uint64_t peer_mem_addr, void* local_mem_addr,
                            size_t length);
 
-    // yuanhao-1113's v2 TCP data RPCs: the payload is disambiguated by an
-    // explicit data-plane identity instead of the legacy single-writer rules.
     static Status sendDataV2(const std::string& server_addr,
                              uint64_t peer_mem_addr, void* local_mem_addr,
                              size_t length,
@@ -196,14 +244,13 @@ class ControlService {
 
     SegmentManager& segmentManager() { return *manager_.get(); }
 
-    // yuanhao-1113's TCP data plane hooks.
     TcpBufferRegistry& tcpBufferRegistry() { return tcp_buffer_registry_; }
     const TcpProcessIdentity& tcpProcessIdentity() const {
         return tcp_process_identity_;
     }
     void setUnsafeLegacyTcpDataRpcEnabled(bool enabled) {
         unsafe_legacy_tcp_data_rpc_enabled_.store(enabled,
-                                                 std::memory_order_release);
+                                                  std::memory_order_release);
     }
 
     void setBootstrapRdmaCallback(const OnReceiveBootstrap& callback);
@@ -212,22 +259,6 @@ class ControlService {
         std::lock_guard<std::mutex> lock(ub_bootstrap_callback_mutex_);
         ub_bootstrap_callback_ = callback;
     }
-
-#ifdef USE_UB
-    void setProbeBootstrapCallback(const OnProbeBootstrap& callback) {
-        std::unique_lock<std::mutex> lock(probe_bootstrap_callback_mutex_);
-        if (callback) {
-            probe_bootstrap_callback_ = callback;
-            return;
-        }
-        // Fence new invocations, then wait for an already running handler.
-        // The handler does not hold this mutex while it fetches peer metadata,
-        // so clearing does not block sibling handshakes.
-        probe_bootstrap_callback_ = {};
-        probe_bootstrap_callback_cv_.wait(
-            lock, [this] { return probe_bootstrap_inflight_ == 0; });
-    }
-#endif
 
     void setNotifyCallback(const OnNotify& callback);
 
@@ -241,11 +272,6 @@ class ControlService {
                          std::string& response);
 
     void onBootstrapUb(const std::string_view& request, std::string& response);
-
-#ifdef USE_UB
-    void onProbeBootstrap(const std::string_view& request,
-                          std::string& response);
-#endif
 
     void onSendData(const std::string_view& request, std::string& response);
 
@@ -280,9 +306,6 @@ class ControlService {
    private:
     std::unique_ptr<SegmentManager> manager_;
     std::shared_ptr<CoroRpcAgent> rpc_server_;
-    // yuanhao-1113's TCP data plane state. The legacy v1 data RPCs stay
-    // available but must be opted into; the v2 path carries an explicit
-    // per-process identity instead.
     TcpProcessIdentity tcp_process_identity_;
     TcpBufferRegistry tcp_buffer_registry_;
     std::atomic<bool> unsafe_legacy_tcp_data_rpc_enabled_{false};
@@ -296,13 +319,6 @@ class ControlService {
 
     std::mutex ub_bootstrap_callback_mutex_;
     OnReceiveUbBootstrap ub_bootstrap_callback_;
-
-#ifdef USE_UB
-    std::mutex probe_bootstrap_callback_mutex_;
-    std::condition_variable probe_bootstrap_callback_cv_;
-    size_t probe_bootstrap_inflight_{0};
-    OnProbeBootstrap probe_bootstrap_callback_;
-#endif
 
     std::mutex notify_cb_mutex_;
     std::condition_variable notify_cb_cv_;

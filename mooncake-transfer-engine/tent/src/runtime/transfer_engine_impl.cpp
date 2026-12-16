@@ -15,7 +15,6 @@
 #include "tent/runtime/transfer_engine_impl.h"
 #include "mooncake_logging.h"
 #include "tent/runtime/control_plane.h"
-#include "transfer_spdiag.h"
 
 #include <algorithm>
 #include <chrono>
@@ -466,6 +465,7 @@ Status TransferEngineImpl::construct() {
 
     // Initialize transport selector
     transport_selector_ = std::make_unique<TransportSelector>(conf_);
+    transport_selector_->setTopology(topology_);
 
     // Check if legacy mode is enabled (use original getTransportType logic)
     bool legacy_mode = conf_->get("use_legacy_transport_selection", false);
@@ -522,11 +522,6 @@ Status TransferEngineImpl::construct() {
             transport_string += " ";
         }
     }
-    const auto& ub_transport = transport_list_[UB];
-    const char* virtual_ub_device =
-        ub_transport ? ub_transport->virtualDeviceName() : nullptr;
-    transport_selector_->setTopology(topology_,
-                                     virtual_ub_device ? virtual_ub_device : "");
 
     staging_proxy_ = std::make_unique<ProxyManager>(this);
 
@@ -1582,11 +1577,6 @@ Status TransferEngineImpl::validateTransportHint(const Request& req,
 
 SelectionResult TransferEngineImpl::getTransportType(const Request& request,
                                                      int transport_index) {
-    const bool measure = transport_selector_ &&
-                         transport_selector_->hasVirtualUbDevice() &&
-                         mooncake::transfer_diag::enabled();
-    const auto route_started = measure ? std::chrono::steady_clock::now()
-                                       : std::chrono::steady_clock::time_point{};
     bool device_direct = false;
     auto result =
         planTransport(request, transport_index, true, true, &device_direct);
@@ -1596,13 +1586,6 @@ SelectionResult TransferEngineImpl::getTransportType(const Request& request,
     // host stage buffers can be carried by any host-DRAM transport.
     if (result.transport == UNSPEC && device_direct)
         result = planTransport(request, transport_index, false, true, nullptr);
-    if (measure && result.transport == UB) {
-        const auto elapsed = std::chrono::steady_clock::now() - route_started;
-        mooncake::transfer_diag::record(
-            PerfKey::SD_TENT_RELIABLE_HOST_ROUTE,
-            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
-                .count());
-    }
     return result;
 }
 
@@ -2047,9 +2030,7 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
                 if (hp_tcp_config.enabled && idxs.size() > 1 &&
                     target_desc->type == SegmentType::Memory) {
                     const auto* encoded =
-                        static_cast<const MemorySegmentDesc&>(
-                            target_desc->getMemory())
-                            .getTransportAttrs(HP_TCP);
+                        target_desc->getMemory().getTransportAttrs(HP_TCP);
                     HighPerformanceTcpEndpointAttr endpoint;
                     if (encoded && DecodeHighPerformanceTcpEndpointAttr(
                                        *encoded, &endpoint)
@@ -2347,9 +2328,10 @@ Status TransferEngineImpl::prepareSubmit(
     // (it requires merged.request_list to have shrunk).
     const bool can_merge = merge_requests_ && request_list.size() > 1;
     auto merge_boundaries =
-        can_merge ? resolveRequestBoundaries(metadata_.get(), request_list,
-                                             hp_tcp_transport_config_)
-                  : std::vector<RequestBoundaryInfo>{};
+        can_merge
+            ? resolveRequestBoundaries(metadata_.get(), request_list,
+                                       hp_tcp_transport_config_)
+            : std::vector<RequestBoundaryInfo>{};
     auto merged = mergeRequests(request_list, merge_boundaries, can_merge);
 
     // Limit only oversized merges that would use standard TCP. In
@@ -3092,9 +3074,10 @@ Status TransferEngineImpl::submitTransfer(
     // clock reads. Output goes through MC_LOG_SAMPLED, which re-checks the
     // same gate per trace id before formatting anything.
     const bool submit_trace = submitTraceClocksEnabled();
-    const auto submit_start = submit_trace
-                                  ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point{};
+    const auto submit_start =
+        submit_trace
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
     Batch* batch = nullptr;
     CHECK_STATUS(retainBatch(batch_id, batch));
     BatchRef batch_ref(*this, batch);
@@ -3106,14 +3089,18 @@ Status TransferEngineImpl::submitTransfer(
         // respect to polling, cancellation and other submits on this batch.
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
-        lock_acquired = submit_trace ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
+        lock_acquired =
+            submit_trace
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
         const size_t start_task_id = batch_ref.get()->task_list.size();
         PreparedSubmit prepared;
         CHECK_STATUS(prepareSubmit(batch_ref.get(), request_list, prepared,
                                    require_post_submit_cancellation));
-        prepare_done = submit_trace ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
+        prepare_done =
+            submit_trace
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
 
         if (shouldQueueSubmit(prepared, owner_kind)) {
             queued_submit = true;
@@ -3135,8 +3122,10 @@ Status TransferEngineImpl::submitTransfer(
             addSubmitHook(batch_ref.get(), start_task_id, request_list,
                           *notifi);
         }
-        commit_done = submit_trace ? std::chrono::steady_clock::now()
-                                   : std::chrono::steady_clock::time_point{};
+        commit_done =
+            submit_trace
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
     }
     if (submit_trace) {
         // Past the progress lock: formatting the line must not extend the
@@ -3144,15 +3133,16 @@ Status TransferEngineImpl::submitTransfer(
         uint64_t total_bytes = 0;
         for (const auto& request : request_list) total_bytes += request.length;
         const auto elapsed_us = [](const auto& from, const auto& to) {
-            return std::chrono::duration_cast<std::chrono::microseconds>(to -
-                                                                         from)
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                       to - from)
                 .count();
         };
         MC_LOG_SAMPLED(INFO)
             << "tent_submit_stage batch=" << batch_id
-            << " requests=" << request_list.size() << " bytes=" << total_bytes
-            << " queued=" << queued_submit
-            << " lock_wait_us=" << elapsed_us(submit_start, lock_acquired)
+            << " requests=" << request_list.size()
+            << " bytes=" << total_bytes << " queued=" << queued_submit
+            << " lock_wait_us="
+            << elapsed_us(submit_start, lock_acquired)
             << " prepare_us=" << elapsed_us(lock_acquired, prepare_done)
             << " commit_us=" << elapsed_us(prepare_done, commit_done)
             << " total_us=" << elapsed_us(submit_start, commit_done);

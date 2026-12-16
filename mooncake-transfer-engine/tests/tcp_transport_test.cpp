@@ -67,7 +67,7 @@ class TCPTransportTest : public ::testing::Test {
         if (env)
             metadata_server = env;
         else
-            metadata_server = P2PHANDSHAKE;
+            metadata_server = metadata_server;
         LOG(INFO) << "metadata_server: " << metadata_server;
 
         env = std::getenv("MC_LOCAL_SERVER_NAME");
@@ -146,7 +146,7 @@ TEST_F(TCPTransportTest, Writetest) {
         if (status.s == TransferStatusEnum::COMPLETED) completed = true;
     }
     s = engine->freeBatchID(batch_id);
-    ASSERT_EQ(s, Status::OK());
+    ASSERT_TRUE(s.ok() || s.IsBatchCleanupDeferred());
 }
 
 TEST_F(TCPTransportTest, WriteAndReadtest) {
@@ -191,7 +191,6 @@ TEST_F(TCPTransportTest, WriteAndReadtest) {
             if (status.s == TransferStatusEnum::COMPLETED) completed = true;
         }
         s = engine->freeBatchID(batch_id);
-        ASSERT_EQ(s, Status::OK());
         ASSERT_TRUE(s.ok() || s.IsBatchCleanupDeferred());
     }
 
@@ -206,7 +205,7 @@ TEST_F(TCPTransportTest, WriteAndReadtest) {
         entry.target_id = segment_id;
         entry.target_offset = remote_base;
         s = engine->submitTransfer(batch_id, {entry});
-        ASSERT_TRUE(s.ok() || s.IsBatchCleanupDeferred());
+        LOG_ASSERT(s.ok());
         bool completed = false;
         TransferStatus status;
         while (!completed) {
@@ -394,9 +393,10 @@ TEST_F(TCPTransportTest, CApiBatchTransferStatus) {
     EXPECT_EQ(getBatchTransferStatus(c_engine, batch_id, nullptr),
               kInvalidArgument);
 
-    // ASSERT_TRUE(engine->freeBatchID(batch_id).ok());
-    auto free_status = engine->freeBatchID(batch_id);
-    ASSERT_TRUE(free_status.ok() || free_status.IsBatchCleanupDeferred());
+    {
+        auto freed = engine->freeBatchID(batch_id);
+        ASSERT_TRUE(freed.ok() || freed.IsBatchCleanupDeferred());
+    }
     ASSERT_EQ(engine->unregisterLocalMemory(addr), 0);
     numa_free(addr, ram_buffer_size);
 }

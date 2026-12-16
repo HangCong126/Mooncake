@@ -2,37 +2,19 @@ include_guard(GLOBAL)
 
 include(FetchContent)
 
-# URMA/UMDK resolution.
-#
-# Prefer a system UMDK installation so configure works without downloading a
-# second copy and the headers match the liburma ABI used at runtime. A local
-# SDK is looked up first (URMA_ROOT / UMDK_ROOT select an explicit one, in
-# either the "<root>" or "<root>/include" form); only when the local headers
-# are incomplete do we fall back to FetchContent.
-#
-# The fallback keeps tent_merge's tag (UMDK master): the existing build tree
-# is already populated from master, and production hosts are expected to ship
-# the latest UMDK installed locally, so an install is never mandatory.
-# yuanhao-1113 pinned GIT_TAG to v25.12.0.B081 here; that pin is deliberately
-# NOT adopted so that an already configured master-based build keeps
-# resolving identically.
-set(_URMA_LOCAL_INCLUDE_DIRS)
-foreach(_urma_root ${URMA_ROOT} $ENV{URMA_ROOT} ${UMDK_ROOT} $ENV{UMDK_ROOT})
-  if(_urma_root)
-    list(APPEND _URMA_LOCAL_INCLUDE_DIRS "${_urma_root}"
-         "${_urma_root}/include")
-  endif()
-endforeach()
-# Distributions install the public headers under one or more of these
-# prefixes (core headers in urma/ub, bonding headers next to them).
-list(APPEND _URMA_LOCAL_INCLUDE_DIRS
-     /usr/include/ub
-     /usr/include/urma
-     /usr/include/umdk
-     /usr/include
-     /usr/local/include
-     /usr/local/include/urma
-     /usr/local/include/umdk)
+# URMA is commonly installed in /usr/include/ub or /usr/include. Search
+# these local directories first so an installed SDK takes precedence over
+# FetchContent. URMA_ROOT and UMDK_ROOT allow an explicitly installed SDK to
+# be selected without changing the default search order.
+set(_URMA_LOCAL_INCLUDE_DIRS
+    ${URMA_ROOT}
+    $ENV{URMA_ROOT}
+    ${UMDK_ROOT}
+    $ENV{UMDK_ROOT}
+    /usr/include/ub
+    /usr/include
+    /usr/local/include)
+list(FILTER _URMA_LOCAL_INCLUDE_DIRS EXCLUDE REGEX "^$")
 
 # Use private search variables and clear their cache entries. Otherwise a
 # previous configure that fetched UMDK could hide a newly installed local SDK.
@@ -41,9 +23,6 @@ unset(_URMA_API_INCLUDE_DIR CACHE)
 unset(_URMA_UBAGG_INCLUDE_DIR)
 unset(_URMA_UBAGG_INCLUDE_DIR CACHE)
 
-# urma_ubagg.h is required by the classic UB transport (urma_endpoint.h) and
-# by TENT's urma_adapter, so a local install only counts as complete when both
-# the core and the bonding headers are present.
 find_path(
   _URMA_API_INCLUDE_DIR
   NAMES urma_api.h
@@ -67,7 +46,7 @@ else()
   FetchContent_Declare(
     urma
     GIT_REPOSITORY https://atomgit.com/openeuler/umdk.git
-    GIT_TAG 8cdca734c2f71113cf3d0d8d6d60157d77cd3d88)
+    GIT_TAG        v25.12.0.B081)
   FetchContent_MakeAvailable(urma)
 
   # UMDK stores the public headers in separate core and bond directories.
@@ -93,8 +72,7 @@ else()
     message(FATAL_ERROR
             "URMA headers not found after fetching UMDK: "
             "urma_api.h=${_URMA_API_INCLUDE_DIR}, "
-            "urma_ubagg.h=${_URMA_UBAGG_INCLUDE_DIR}. Point URMA_ROOT/UMDK_ROOT "
-            "at an installed UMDK SDK instead.")
+            "urma_ubagg.h=${_URMA_UBAGG_INCLUDE_DIR}")
   endif()
 
   set(urma_INCLUDE_DIR ${_URMA_API_INCLUDE_DIR} ${_URMA_UBAGG_INCLUDE_DIR})
@@ -102,10 +80,7 @@ else()
   message(STATUS "Using fetched UMDK source: ${urma_SOURCE_DIR}")
 endif()
 
-# Keep every name available for existing and conventional CMake callers.
-# URMA_SYSTEM_INCLUDE_DIR is kept as an alias for callers/external scripts that
-# used tent_merge's spelling.
-set(URMA_SYSTEM_INCLUDE_DIR ${_URMA_API_INCLUDE_DIR})
+# Keep both names available for existing and conventional CMake callers.
 set(URMA_API_INCLUDE_DIR ${_URMA_API_INCLUDE_DIR})
 set(URMA_UBAGG_INCLUDE_DIR ${_URMA_UBAGG_INCLUDE_DIR})
 set(URMA_INCLUDE_DIRS ${urma_INCLUDE_DIR})
@@ -126,8 +101,3 @@ if(NOT TARGET Urma::urma)
 endif()
 set(URMA_INCLUDE_DIR "${urma_INCLUDE_DIR}")
 set(URMA_FOUND TRUE)
-if(URMA_LIBRARY)
-  message(STATUS "URMA library: ${URMA_LIBRARY}")
-else()
-  message(STATUS "URMA library not found; real UB backends will be unavailable")
-endif()

@@ -72,9 +72,6 @@ class Transport {
 
     virtual ~Transport() = default;
 
-    // Virtual-device transports route within their own physical inventory.
-    virtual const char* virtualDeviceName() const { return nullptr; }
-
     virtual Status install(std::string& local_segment_name,
                            std::shared_ptr<ControlService> metadata,
                            std::shared_ptr<Topology> local_topology,

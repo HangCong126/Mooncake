@@ -233,8 +233,8 @@ VSegmentPutStartResult VSegmentManager::StartPut(
                     if (!load_balanced && managed.profile_name != profile_name)
                         continue;
                     if (std::find(excluded_vsegments.begin(),
-                                  excluded_vsegments.end(),
-                                  id) != excluded_vsegments.end())
+                                  excluded_vsegments.end(), id) !=
+                        excluded_vsegments.end())
                         continue;
                     candidates.push_back(
                         {managed.logical_allocator->FreeBytes(), id});
@@ -259,21 +259,20 @@ VSegmentPutStartResult VSegmentManager::StartPut(
                     if (!reservation) {
                         if (reservation.error == ErrorCode::NO_AVAILABLE_HANDLE)
                             continue;
-                        return {reservation.error,
-                                operation_id,
-                                {},
+                        return {reservation.error, operation_id, {},
                                 std::move(reservation.detail)};
                     }
                     std::string detail;
                     operation_vsegments_.emplace(operation_id,
-                                                 candidate.vsegment_id);
+                                                  candidate.vsegment_id);
                     ErrorCode persisted = ErrorCode::OK;
                     if (VSegmentOplogAlignedMode()) {
                         // aligned：只写一条 O(1) 的 reservation 记录，
                         // 不做全量状态序列化、不产生 durable 等待。
                         persisted = committer_->CommitReservation(
-                            partition_id_, operation_id, candidate.vsegment_id,
-                            reservation.range, route_epoch_);
+                            partition_id_, operation_id,
+                            candidate.vsegment_id, reservation.range,
+                            route_epoch_);
                         if (persisted != ErrorCode::OK) {
                             detail = "failed to persist vsegment reservation";
                         }
@@ -294,15 +293,16 @@ VSegmentPutStartResult VSegmentManager::StartPut(
                                    "operation="
                                 << operation_id;
                         }
-                        return {persisted, operation_id, {}, std::move(detail)};
+                        return {persisted, operation_id, {},
+                                std::move(detail)};
                     }
-                    allocated_result = {
-                        ErrorCode::OK,
-                        operation_id,
-                        {partition_id_, candidate.vsegment_id,
-                         reservation.range.offset, reservation.range.length,
-                         operation_id},
-                        {}};
+                    allocated_result = {ErrorCode::OK,
+                                       operation_id,
+                                       {partition_id_, candidate.vsegment_id,
+                                        reservation.range.offset,
+                                        reservation.range.length,
+                                        operation_id},
+                                       {}};
                     allocated = true;
                     break;
                 }
@@ -827,10 +827,10 @@ ErrorCode VSegmentManager::RekeyObject(const std::string& vsegment_id,
         // Same persist contract as ReleaseObject: the aligned mode relies on
         // recovery reconcile (which rebuilds from the metadata references),
         // the legacy mode checkpoints the full allocator state.
-        const auto persisted =
-            VSegmentOplogAlignedMode()
-                ? ErrorCode::OK
-                : PersistDeferredLocked("logical_rekey", nullptr, &fence);
+        const auto persisted = VSegmentOplogAlignedMode()
+                                   ? ErrorCode::OK
+                                   : PersistDeferredLocked("logical_rekey",
+                                                       nullptr, &fence);
         if (persisted != ErrorCode::OK) {
             managed->second.logical_allocator->Restore(before);
             return persisted;

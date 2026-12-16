@@ -30,8 +30,6 @@
 #include <unordered_set>
 #include <variant>
 
-#include "tent/common/concurrent/rw_spinlock.h"
-#include "tent/common/concurrent/thread_local_storage.h"
 #include "tent/runtime/segment.h"
 
 // Fallback refresh interval for cached remote SegmentDesc. Invalidation
@@ -43,11 +41,11 @@ namespace mooncake {
 namespace tent {
 class SegmentRegistry;
 
-class SegmentManager : public SegmentLookup {
+class SegmentManager {
    public:
     SegmentManager(std::unique_ptr<SegmentRegistry> registry);
 
-    ~SegmentManager() override;
+    ~SegmentManager();
 
     SegmentManager(const SegmentManager &) = delete;
     SegmentManager &operator=(const SegmentManager &) = delete;
@@ -64,17 +62,78 @@ class SegmentManager : public SegmentLookup {
     // Owning-reference variant: the returned SegmentDescRef keeps the desc
     // (and raw pointers into it) alive independently of the thread-local
     // cache's lifetime.
-    Status getRemoteCached(SegmentDescRef &desc, SegmentID handle) override;
+    Status getRemoteCached(SegmentDescRef &desc, SegmentID handle);
 
-    Status getRemote(SegmentDescRef &desc,
-                     const std::string &segment_name) override;
+    Status getRemote(SegmentDescRef &desc, const std::string &segment_name);
 
     // Invalidates the thread-local cache.
     // This only affects the calling thread's cache.
-    Status invalidateRemote(SegmentID handle) override;
+    Status invalidateRemote(SegmentID handle);
 
     // Invalidates all threads' caches.
     Status invalidateAllCacheForRemote(const std::string &segment_name);
+
+    // Execute an operation with automatic cache invalidation and retry.
+    //
+    // This helper wraps segment cache lookups with automatic retry logic:
+    // 1. For local segment, the operation is executed directly without
+    //    caching or retrying.
+    // 2. For remote segments, it first tries the cached segment.
+    //    If the operation returns NeedsRefreshCache, the cache is
+    //    invalidated, the segment is refetched and the operation is retried.
+    template <typename Func>
+    Status withCachedSegment(SegmentID segment_id, Func operation) {
+        SegmentDescRef pin;
+        return withCachedSegment(segment_id, pin, operation);
+    }
+
+    // Same as above, but additionally hands the caller an owning reference
+    // to the segment snapshot in `pin`. Use this variant whenever a raw
+    // pointer obtained inside `operation` (e.g. a BufferDesc* from
+    // findBuffer()) must remain valid after `operation` returns: the pointer
+    // is guaranteed valid only for as long as `pin` is held.
+    template <typename Func>
+    Status withCachedSegment(SegmentID segment_id, SegmentDescRef &pin,
+                             Func operation) {
+        static_assert(
+            std::is_same_v<std::invoke_result_t<Func &, SegmentDesc *>, Status>,
+            "operation must return Status");
+
+        // Local segment: no cache lookup or retry required. Pin the current
+        // snapshot so pointers into it survive concurrent updateLocal().
+        if (segment_id == LOCAL_SEGMENT_ID) {
+            pin = getLocal();
+            return operation(pin.get());
+        }
+
+        // First get a cached version.
+        SegmentDesc *desc = nullptr;
+        CHECK_STATUS(getRemoteCached(pin, segment_id));
+        desc = pin.get();
+
+        // Do operation under the cached segment.
+        Status res = operation(desc);
+        if (!res.IsNeedsRefreshCache()) {
+            return res;
+        }
+
+        // If result status is IsNeedsRefreshCache, invalidate cache and retry
+        invalidateRemote(segment_id);
+        CHECK_STATUS(getRemoteCached(pin, segment_id));
+        desc = pin.get();
+
+        // Do operation again
+        res = operation(desc);
+
+        // If the operation still fails, return the error.
+        // Convert the status to InvalidEntry if it is NeedsRefreshCache.
+        if (res.IsNeedsRefreshCache()) {
+            res = Status::InvalidEntry(
+                "Segment refetched from registry but still invalid: " +
+                std::string{res.message()});
+        }
+        return res;
+    }
 
    public:
     // Returns the current immutable snapshot of the local SegmentDesc.
@@ -89,7 +148,7 @@ class SegmentManager : public SegmentLookup {
     //
     // Do NOT write through the returned pointer; all mutations must go
     // through updateLocal().
-    SegmentDescRef getLocal() override {
+    SegmentDescRef getLocal() {
         // Per-thread snapshot cache with version-based invalidation — the
         // same pattern getRemoteCached() uses for remote descs. The fast
         // path is one relaxed-acquire load; the shared_mutex is only taken

@@ -639,14 +639,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
                                     : config.allocation_strategy_type),
       allocation_strategy_(CreateAllocationStrategy(allocation_strategy_type_,
                                                     local_ssd_manager_)),
-      force_inplace_upsert_(config.put_start_discard_timeout_sec == 0 &&
-                            config.put_start_release_timeout_sec == 0),
-      put_start_discard_timeout_sec_(force_inplace_upsert_
-                                         ? DEFAULT_PUT_START_DISCARD_TIMEOUT
-                                         : config.put_start_discard_timeout_sec),
-      put_start_release_timeout_sec_(force_inplace_upsert_
-                                         ? DEFAULT_PUT_START_RELEASE_TIMEOUT
-                                         : config.put_start_release_timeout_sec),
+      put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
+      put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       offloading_queue_limit_(config.offloading_queue_limit),
       task_manager_(config.task_manager_config),
       batch_oplog_writer_factory_(
@@ -10829,9 +10823,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutRevoke(
 // are moved to discarded_replicas_ for delayed release (the previous writer
 // may still be performing RDMA writes to those buffers).
 //
-// Both configured put_start timeouts zero enable same-size memory/VSegment
-// in-place updates even with read leases. Cleanup uses the default timeouts and
-// concurrent writers are rejected; existing readers can see overwritten data.
 // Note: during Case B the key is temporarily unreadable (all replicas are
 // PROCESSING).  Readers will get REPLICA_IS_NOT_READY until UpsertEnd.
 auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
@@ -10980,10 +10971,6 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // the old writer may still be doing RDMA writes.  Unlike
                 // PutStart (which only preempts after a timeout), UpsertStart
                 // preempts immediately.
-                if (state.is_processing && force_inplace_upsert_) {
-                    // Never reuse or retire buffers still owned by a writer.
-                    return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
-                }
                 if (state.is_processing) {
                     // Abort the preempted writer's VSegment reservations;
                     // the raw pop below only detaches the replicas.
@@ -11090,18 +11077,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     }
                 }
 
-                // Explicit benchmark mode: overwrite same-size memory/VSegment
-                // buffers despite outstanding read leases. Readers with
-                // previously issued descriptors may see a concurrent overwrite.
-                const bool force_buffer_inplace =
-                    force_inplace_upsert_ &&
-                    metadata.TotalLength() == slice_length &&
-                    metadata.AllReplicas([](const Replica& replica) {
-                        return replica.is_memory_replica() ||
-                               replica.is_vsegment_replica();
-                    });
-                const bool has_read_lease =
-                    !force_buffer_inplace && !metadata.IsLeaseExpired(now);
+                const bool has_read_lease = !metadata.IsLeaseExpired(now);
                 if (has_read_lease &&
                     metadata.HasReplica([](const Replica& replica) {
                         return !replica.is_memory_replica() &&
@@ -11245,9 +11221,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                             const std::string deferred_allocation_id =
                                 allocation_id + "#deferred#" +
                                 UuidToString(generate_uuid());
-                            const auto rekeyed = vsegment_service_->RekeyObject(
-                                descriptor, allocation_id,
-                                deferred_allocation_id);
+                            const auto rekeyed =
+                                vsegment_service_->RekeyObject(
+                                    descriptor, allocation_id,
+                                    deferred_allocation_id);
                             if (rekeyed == ErrorCode::OK ||
                                 rekeyed == ErrorCode::OBJECT_NOT_FOUND) {
                                 // NOT_FOUND: the old allocation is already
@@ -11285,7 +11262,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                                      release_at);
                     if (!deferred_vsegments.empty()) {
                         discarded_replicas_.back().DeferVSegmentRelease(
-                            vsegment_service_, std::move(deferred_vsegments));
+                            vsegment_service_,
+                            std::move(deferred_vsegments));
                     }
                 }
                 // The replacement is published under this same lock, so no
@@ -15261,8 +15239,8 @@ MasterService::DiscardedReplicas::ReleaseDeferredVSegments() {
     auto service = std::move(deferred_vsegment_service_);
     auto deferred = std::move(deferred_vsegments_);
     for (auto& entry : deferred) {
-        const auto error =
-            service->ReleaseObject(entry.descriptor, entry.allocation_id);
+        const auto error = service->ReleaseObject(entry.descriptor,
+                                                   entry.allocation_id);
         if (error == ErrorCode::OK) continue;
         LOG(ERROR) << "Failed to release deferred vsegment replica, "
                       "allocation_id="
@@ -15326,7 +15304,8 @@ uint64_t MasterService::ReleaseExpiredDiscardedReplicas(
         }
         for (auto& failed : it->ReleaseDeferredVSegments()) {
             deferred_vsegment_retries_.push_back(
-                {std::move(failed), now + put_start_release_timeout_sec_});
+                {std::move(failed),
+                 now + put_start_release_timeout_sec_});
         }
         if (it->memSize() > 0) {
             released_cnt++;

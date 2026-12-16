@@ -460,58 +460,42 @@ struct UBDevice {
 };
 
 static std::vector<UBDevice> listUBDevices(
-    const std::vector<std::string> &filter,
-    size_t *excluded_by_filter = nullptr) {
+    const std::vector<std::string> &filter) {
     int num_devices = 0;
     std::vector<UBDevice> devices;
-    if (excluded_by_filter != nullptr) *excluded_by_filter = 0;
+
     urma_init_attr_t init_attr = {};
     // Capture device-discovery-phase driver logs too (no-op unless
     // MC_URMA_LOG_REDIRECT is set). Registered before urma_init; idempotent.
     UrmaRegisterLogRedirectIfEnabled();
-    auto init_ret = urma_init(&init_attr);
-    // URMA is process-lifetime and this function deliberately leaves the
-    // provider initialized on success (see the end of this function), so a
-    // repeat discovery - or an already constructed transport - reports
-    // URMA_EEXIST. That is not a discovery failure: only a provider this call
-    // initialized itself may be released on the error paths below.
-    const bool urma_initialized_here = init_ret == URMA_SUCCESS;
-    if (init_ret != URMA_SUCCESS && init_ret != URMA_EEXIST) {
-        LOG(WARNING) << "Failed to urma init, ret = " << init_ret;
+    auto ret = urma_init(&init_attr);
+    if (ret != URMA_SUCCESS && ret != URMA_EEXIST) {
+        LOG(WARNING) << "Failed to urma init, ret=" << ret;
         return {};
     }
-    LOG(INFO) << "URMA module init success (topology discovery), ret="
-              << init_ret << ", initialized_here=" << urma_initialized_here;
+    const bool need_uninit = (ret == URMA_SUCCESS);
+    LOG(INFO) << "URMA module init success (topology discovery, temporary), "
+                 "ret="
+              << ret << ", need_uninit=" << need_uninit;
 
     urma_device_t **device_list = urma_get_device_list(&num_devices);
     if (!device_list) {
         LOG(WARNING) << "No UB devices found, check your device installation";
-        if (urma_initialized_here) {
-            urma_uninit();
-        }
+        if (need_uninit) urma_uninit();
         return {};
     }
     if (num_devices <= 0) {
         LOG(WARNING) << "No UB devices found, check your device installation";
         urma_free_device_list(device_list);
-        if (urma_initialized_here) {
-            urma_uninit();
-        }
+        if (need_uninit) urma_uninit();
         return {};
     }
 
-    size_t excluded = 0;
     for (int i = 0; i < num_devices; ++i) {
         std::string device_name = device_list[i]->name;
         if (!filter.empty() && std::find(filter.begin(), filter.end(),
-                                         device_name) == filter.end()) {
-            // A whitelist that names no UB device silently removes UB from
-            // the topology; discover() turns this count into one warning.
-            ++excluded;
-            VLOG(1) << "listUBDevices: excluded by whitelist: "
-                    << device_name;
+                                         device_name) == filter.end())
             continue;
-        }
         char path[PATH_MAX + 32];
         char resolved_path[PATH_MAX];
         // Get the PCI bus id for the infiniband device. Note that
@@ -555,11 +539,7 @@ static std::vector<UBDevice> listUBDevices(
                                    .numa_node = numa_node});
     }
     urma_free_device_list(device_list);
-    if (excluded_by_filter != nullptr) *excluded_by_filter = excluded;
-    // No urma_uninit() here: URMA state is process-lifetime and shared with
-    // the transports (which own the matching init/uninit pair), so releasing
-    // it on discovery return would tear the provider out from under sibling
-    // contexts.
+    if (need_uninit) urma_uninit();
     return devices;
 }
 
@@ -896,44 +876,9 @@ int Topology::discover(const std::vector<std::string> &filter,
     }
 #endif
 #ifdef USE_UB
-    size_t ub_excluded = 0;
-    auto ub_all_hca = listUBDevices(filter, &ub_excluded);
-    if (ub_excluded != 0) {
-        LOG(WARNING) << "Discovery whitelist excluded " << ub_excluded
-                     << " UB device(s): matching is by native UB name (e.g. "
-                        "\"udmac0d1e2\"), not by RDMA HCA name. UB NICs stay "
-                        "out of the topology until the whitelist names them "
-                        "or is empty.";
-    }
-    if (!ub_all_hca.empty()) {
-        // Merge UB-discovered NICs into the existing matrix entries instead
-        // of overwriting them: discoverCpuTopology() rebuilds the "cpu:N"
-        // keys from a UB-only HCA list, so a plain assignment drops every
-        // verbs-discovered NIC of the same entry (and wipes the entry to an
-        // empty one on machines with no UB devices), which surfaces as
-        // "Found 0 HCAs" after resolve().
-        for (auto &ent : discoverCpuTopology(ub_all_hca)) {
-            auto iter = matrix_.find(ent.name);
-            if (iter == matrix_.end()) {
-                matrix_[ent.name] = ent;
-                continue;
-            }
-            auto &existing = iter->second;
-            for (const auto &hca : ent.preferred_hca) {
-                if (std::find(existing.preferred_hca.begin(),
-                              existing.preferred_hca.end(),
-                              hca) == existing.preferred_hca.end()) {
-                    existing.preferred_hca.push_back(hca);
-                }
-            }
-            for (const auto &hca : ent.avail_hca) {
-                if (std::find(existing.avail_hca.begin(),
-                              existing.avail_hca.end(),
-                              hca) == existing.avail_hca.end()) {
-                    existing.avail_hca.push_back(hca);
-                }
-            }
-        }
+    auto ub_all_hca = listUBDevices(filter);
+    for (auto &ent : discoverCpuTopology(ub_all_hca)) {
+        matrix_[ent.name] = ent;
     }
 #endif
     return resolve();

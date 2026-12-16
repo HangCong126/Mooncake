@@ -27,7 +27,6 @@
 #include <unordered_map>
 #include <variant>
 
-#include "tent/runtime/metastore.h"
 #include "tent/runtime/segment.h"
 
 namespace mooncake {

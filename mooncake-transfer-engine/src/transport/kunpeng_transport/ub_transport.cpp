@@ -1,4 +1,3 @@
-#include "transfer_spdiag.h"
 // Copyright 2024 KVCache.AI
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -516,21 +515,9 @@ int UbTransport::registerLocalMemory(void* addr, size_t length,
     }
 
     BufferDesc buffer_desc;
-    for (size_t index = 0; index < context_list_.size(); ++index) {
-        auto& context = context_list_[index];
-        if (!context) {
-            // Keep every published vector index-aligned with context_list_ so
-            // a disabled/non-URMA device slot stays addressable by
-            // device_id: tseg, tseg_ctx and l_seg_index must all grow
-            // together, otherwise the peer rejects the whole buffer as a
-            // corrupted segment descriptor.
-            buffer_desc.tseg.push_back(std::string());
-            buffer_desc.tseg_ctx.push_back(std::string());
-            buffer_desc.l_seg_index.push_back(0xFFFFFFFFu);
-            continue;
-        }
+    for (auto& context : context_list_) {
         int ret = context->registerMemoryRegion((uint64_t)addr, length,
-                                                region_type);
+                                                 region_type);
         if (ret) {
             LOG(ERROR) << "UbTransport: cannot register LocalMemory";
             return ret;
@@ -578,10 +565,7 @@ int UbTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     int rc = metadata_->removeLocalMemoryBuffer(addr, update_metadata);
     if (rc) return rc;
     for (auto& context : context_list_)
-        if (context) {
-            context->unregisterMemoryRegion((uint64_t)addr);
-        }
-
+        context->unregisterMemoryRegion((uint64_t)addr);
     return 0;
 }
 
@@ -678,13 +662,12 @@ Status UbTransport::submitTransferTask(
         trace_min_bytes > 0 &&
         logging::ShouldSampleHiFreqLog(logging::CurrentTraceId()) &&
         logging::ShouldLog(google::INFO);
-    if (sample_trace || mooncake::transfer_diag::enabled()) {
+    if (sample_trace) {
         for (const auto* task : task_list) {
             if (task && task->request) trace_bytes += task->request->length;
         }
     }
-    // Diagnostics may populate trace_bytes independently of log sampling.
-    const bool traced = sample_trace && trace_bytes >= trace_min_bytes;
+    const bool traced = trace_min_bytes > 0 && trace_bytes >= trace_min_bytes;
     using TraceClock = std::chrono::steady_clock;
     const auto trace_start =
         traced ? TraceClock::now() : TraceClock::time_point{};
@@ -709,8 +692,7 @@ Status UbTransport::submitTransferTask(
         nr_slices = 0;
         assert(task.request);
         auto& request = *task.request;
-        if (mooncake::transfer_diag::enabled() ||
-            (sample_trace && request.length >= trace_min_bytes)) {
+        if (sample_trace && request.length >= trace_min_bytes) {
             task.ub_trace = std::make_shared<UbTaskTrace>();
             task.ub_trace->created_ns = ubTraceNowNs();
             task.ub_trace->trace_id = logging::CurrentTraceId();
@@ -855,7 +837,7 @@ Status UbTransport::submitTransferTask(
                 assert(device_id >= 0 &&
                        static_cast<size_t>(device_id) < context_list_.size());
                 auto& context = context_list_[device_id];
-                if (!context) continue;
+                assert(context.get());
                 if (!context->active()) continue;
                 assert(buffer_id >= 0 &&
                        static_cast<size_t>(buffer_id) <
@@ -896,7 +878,7 @@ Status UbTransport::submitTransferTask(
             }
             // start to submit batch request task
             auto& context = context_list_[device_id];
-            if (!context || !context->active()) {
+            if (!context->active()) {
                 LOG(ERROR) << "Device " << device_id << " is not active";
                 if (staged_request) cleanupStagingForTask(&task, true);
                 return Status::InvalidArgument(
@@ -1028,7 +1010,6 @@ int UbTransport::allocateLocalSegmentID() {
     desc->name = local_server_name_;
     desc->protocol = "ub";
     for (auto& context : context_list_) {
-        if (!context) continue;
         TransferMetadata::DeviceDesc device_desc;
         device_desc.name = context->deviceName();
         device_desc.eid = context->getEid();
@@ -1046,16 +1027,13 @@ int UbTransport::onSetupConnections(const HandShakeDesc& peer_desc,
     if (local_nic_name.empty()) return ERR_INVALID_ARGUMENT;
 
     std::shared_ptr<UbContext> context;
-    // Match by name, not by getHcaList() position: context_list_ keeps a
-    // nullptr placeholder for every device that is not a usable URMA device or
-    // failed to construct, and the HCA list may also differ in order/length,
-    // so subscripting context_list_ with an HCA index misresolves to a
-    // nullptr or to a sibling device's context.
-    for (auto& ctx : context_list_) {
-        if (ctx && ctx->deviceName() == local_nic_name) {
-            context = ctx;
+    int index = 0;
+    for (auto& entry : local_topology_->getHcaList()) {
+        if (entry == local_nic_name) {
+            context = context_list_[index];
             break;
         }
+        index++;
     }
     if (!context) return ERR_INVALID_ARGUMENT;
 
@@ -1115,26 +1093,6 @@ int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
     }
     return ERR_ADDRESS_NOT_REGISTERED;
 }
-namespace {
-bool isUrmaDeviceName(const std::string& device_name) {
-    if (device_name == "mock_urma_device") return true;
-    int num_devices = 0;
-    urma_device_t** devices = urma_get_device_list(&num_devices);
-    if (!devices || num_devices <= 0) {
-        if (devices) urma_free_device_list(devices);
-        return false;
-    }
-    bool found = false;
-    for (int i = 0; i < num_devices; ++i) {
-        if (devices[i] && device_name == devices[i]->name) {
-            found = true;
-            break;
-        }
-    }
-    urma_free_device_list(devices);
-    return found;
-}
-}  // namespace
 
 int UbTransport::initializeUbResources(UbTransport* t) {
     auto ret = init(t);
@@ -1160,12 +1118,6 @@ int UbTransport::initializeUbResources(UbTransport* t) {
     }
 
     for (auto& device_name : hca_list) {
-        if (!isUrmaDeviceName(device_name)) {
-            LOG(INFO) << "Device " << device_name << " is not an URMA device";
-            // keep the context_list_ slot occupied
-            t->context_list_.push_back(nullptr);
-            continue;
-        }
         auto& config = globalConfig();
         auto max_endpoints = config.max_ep_per_ctx;
         auto context = buildContext(t, device_name, max_endpoints);
@@ -1175,21 +1127,13 @@ int UbTransport::initializeUbResources(UbTransport* t) {
                 t->local_topology_->disableDevice(device_name);
             }
             LOG(WARNING) << "Disable device " << device_name;
-            t->context_list_.push_back(nullptr);
         } else {
             t->context_list_.push_back(context);
             LOG(INFO) << "device " << context->deviceName() << " add to list";
         }
     }
 
-    bool has_context = false;
-    for (auto& context : t->context_list_) {
-        if (context) {
-            has_context = true;
-            break;
-        }
-    }
-    if (!has_context) {
+    if (t->context_list_.empty()) {
         LOG(ERROR) << "UbTransport: No available RNIC";
         return ERR_DEVICE_NOT_FOUND;
     }

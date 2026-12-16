@@ -20,13 +20,10 @@
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <unordered_map>
 #include <vector>
 
 #include "tent/transport/ub/rail_monitor.h"
-
-#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 
@@ -67,7 +64,7 @@ struct QuotaReservation {
 };
 
 struct DeviceQuotaStats : QuotaStats {
-    NicId local_topology_id{-1};
+    Topology::NicID local_topology_id{-1};
 };
 
 struct PathQuotaStats : QuotaStats {
@@ -109,9 +106,9 @@ class QuotaManager {
     [[nodiscard]] QuotaLimits defaultDeviceLimits() const;
     [[nodiscard]] QuotaLimits defaultPathLimits() const;
 
-    bool setDeviceLimits(NicId local_topology_id,
+    bool setDeviceLimits(Topology::NicID local_topology_id,
                          const QuotaLimits& limits);
-    bool clearDeviceLimits(NicId local_topology_id);
+    bool clearDeviceLimits(Topology::NicID local_topology_id);
     bool setPathLimits(const UbPostPath& path, const QuotaLimits& limits);
     bool clearPathLimits(const UbPostPath& path);
 
@@ -131,17 +128,13 @@ class QuotaManager {
     [[nodiscard]] QuotaAvailability availability(const UbPostPath& path,
                                                  uint64_t bytes,
                                                  uint64_t wrs = 1) const;
-    // Writes one result per path in order. The caller supplies equally sized
-    // spans so the posting worker can use stack storage.
-    void readAvailability(std::span<const UbPostPath> paths, uint64_t bytes,
-                          std::span<QuotaAvailability> output) const;
 
     // The first release returns true. Releasing the same token again is a
     // harmless no-op and returns false; usage can never underflow.
     bool release(const QuotaReservation& reservation);
 
     [[nodiscard]] DeviceQuotaStats deviceStats(
-        NicId local_topology_id) const;
+        Topology::NicID local_topology_id) const;
     [[nodiscard]] PathQuotaStats pathStats(const UbPostPath& path) const;
     [[nodiscard]] std::vector<DeviceQuotaStats> allDeviceStats() const;
     [[nodiscard]] std::vector<PathQuotaStats> allPathStats() const;
@@ -188,7 +181,7 @@ class QuotaManager {
     mutable std::mutex mutex_;
     QuotaLimits default_device_limits_;
     QuotaLimits default_path_limits_;
-    std::unordered_map<NicId, QuotaRecord> devices_;
+    std::unordered_map<Topology::NicID, QuotaRecord> devices_;
     std::unordered_map<UbRailKey, QuotaRecord, UbRailKeyHash> paths_;
     std::unordered_map<uint64_t, ActiveReservation> active_reservations_;
     AggregateQuotaStats aggregate_stats_{};

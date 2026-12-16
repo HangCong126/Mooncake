@@ -1,5 +1,4 @@
-# Both hosts build the same C++17 engine. The embedding project chooses the
-# archive name so an SDK-free TENT build needs only this directory.
+# SDK-independent path selection and attempt settlement.
 find_package(Threads REQUIRED)
 add_library(ub_reliability_core_headers INTERFACE)
 target_include_directories(ub_reliability_core_headers

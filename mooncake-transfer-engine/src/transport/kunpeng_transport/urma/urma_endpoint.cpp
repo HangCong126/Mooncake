@@ -24,18 +24,15 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include "config.h"
 #include "common/serialization.h"
 #include "mooncake_logging.h"
 #include "transport/kunpeng_transport/urma/urma_endpoint.h"
 #include "transport/kunpeng_transport/urma/bonding_policy.h"
 #include "transport/kunpeng_transport/urma/urma_eid.h"
-#include "spdiag_program_name.h"
-
 #define SPDIAG_PERF_DEF_FILE "mooncake_perf_points.def"
-#define SPDIAG_PROGRAM_NAME mooncake::SpDiagProgramName("mooncake_store")
-#include "mooncake_spdiag.h"
+#define SPDIAG_PROGRAM_NAME "mooncake_store"
+#include "spdiag/auto_perf.h"
 #include "transport/kunpeng_transport/ub_diagnostics.h"
 
 namespace mooncake {
@@ -188,11 +185,6 @@ static const char* transModeToString(urma_transport_mode_t mode) {
     }
 }
 
-// Bonding helpers are compiled out unless bonding support is explicitly
-// requested. This deployment uses plain UDMA devices, and linking a build
-// without liburma must still succeed (urma_user_ctl is only referenced by the
-// bonding control path).
-#if defined(MOONCAKE_URMA_BONDING_CONTROL)
 static const char* bondingModeToString(int mode) {
     switch (mode) {
         case BONDP_BONDING_MODE_STANDALONE: return "STANDALONE";
@@ -229,8 +221,6 @@ static const char* bondingLevelToString(int level) {
         default:                        return "UNKNOWN";
     }
 }
-#endif  // MOONCAKE_URMA_BONDING_CONTROL
-
 static int isNullEid(urma_eid_t* eid) {
     for (int i = 0; i < URMA_EID_SIZE; ++i) {
         if (eid->raw[i] != 0) return 0;
@@ -459,12 +449,10 @@ int UrmaContext::deconstruct() {
         urma_context_ = nullptr;
     }
 
-    // urma_uninit() is process-lifetime: calling it from one context's
-    // teardown unregisters the provider while sibling contexts (one per
-    // RNIC in context_list_) are still using it, which surfaces as SIGSEGV
-    // in their threads. Each context only deletes its own handle here;
-    // urma_init()/urma_uninit() are owned and refcounted by UbTransport
-    // (see UrmaContext::init()/uninit()).
+    // urma_init()/urma_uninit() are process-global and owned by
+    // UbTransport, which pairs them once per transport. Releasing the
+    // module per context tears it down while sibling contexts still hold
+    // jetties, so the next urma_unbind_jetty() faults.
     return 0;
 }
 
@@ -546,24 +534,14 @@ int UrmaContext::registerMemoryRegion(uint64_t va, size_t length,
         length = (size_t)globalConfig().max_seg_size;
     }
 #if defined(HAVE_URMA_SEG_CFG_IS_GPU_SEG)
-    const uint32_t is_gpu_seg = (type == UbMemoryRegionType::kGpu) ? 1 : 0;
+    const uint32_t is_gpu_seg =
+        (type == UbMemoryRegionType::kGpu) ? 1 : 0;
     LOG(INFO) << "Register memory region va=0x" << std::hex << va << std::dec
               << " length " << length << " is_gpu_seg=" << is_gpu_seg;
 #else
     LOG(INFO) << "Register memory region va=0x" << std::hex << va << std::dec
               << " length " << length;
 #endif
-    // ummu_grant() silently rejects a non-page-aligned VA: the provider
-    // swallows -EINVAL with errno left at 0, which later surfaces as an
-    // unrelated ERR_CONTEXT with no actionable diagnostics. Expand
-    // [va, va + length) outward to page boundaries; seg() and
-    // unregisterMemoryRegion() match on the registered span, which is a
-    // superset of the caller's range, so the original VA stays valid.
-    const uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
-    const uint64_t page_mask = page_size - 1;
-    const uint64_t reg_va = va & ~page_mask;
-    const uint64_t reg_end = (va + length + page_mask) & ~page_mask;
-    const size_t reg_length = (size_t)(reg_end - reg_va);
     urma_reg_seg_flag_t flag = {};
     flag.bs.token_policy = URMA_TOKEN_NONE;
     flag.bs.cacheable = URMA_NON_CACHEABLE;
@@ -572,8 +550,8 @@ int UrmaContext::registerMemoryRegion(uint64_t va, size_t length,
     flag.bs.reserved = 0;
 
     urma_seg_cfg_t seg_cfg = {
-        .va = reg_va,
-        .len = reg_length,
+        .va = va,
+        .len = length,
         .token_id = NULL,
         .token_value = urma_token,
         .flag = flag,
@@ -592,7 +570,7 @@ int UrmaContext::registerMemoryRegion(uint64_t va, size_t length,
     local_tseg_list_.push_back(seg);
 
     RWSpinlock::WriteGuard guard(seg_region_lock_);
-    seg_region_list_.emplace_back(seg, reg_length);
+    seg_region_list_.emplace_back(seg, length);
     return 0;
 }
 
@@ -765,7 +743,6 @@ int UrmaContext::openDevice(const std::string& device_name, int8_t port,
         // Bonding opcodes are provider-specific: opcode 7 deletes a jetty on
         // bare UDMA devices. Match the bonding-device guard used by YLT.
         if (strncmp(devices[i]->name, "bonding", 7) == 0) {
-#if defined(MOONCAKE_URMA_BONDING_CONTROL)
             bondp_set_bonding_mode_in_t mode{
                 .bonding_mode = resolveBondingMode(bondingMode(), multipath()),
                 .bonding_level = resolveBondingLevel(bondingLevel())};
@@ -787,13 +764,6 @@ int UrmaContext::openDevice(const std::string& device_name, int8_t port,
                       << " bonding_mode=" << bondingModeToString(mode.bonding_mode)
                       << " bonding_level="
                       << bondingLevelToString(mode.bonding_level);
-#else
-            // No bonding devices in this deployment, and the control opcode is
-            // provider-specific (opcode 7 is DELETE_JETTY_EX on bare UDMA), so
-            // the call is compiled out rather than merely skipped at runtime.
-            LOG(INFO) << "bonding device " << device_name
-                      << " opened without bonding-mode control (compiled out)";
-#endif  // MOONCAKE_URMA_BONDING_CONTROL
         } else {
             LOG(INFO) << "skip bonding mode config on non-bonding device: "
                       << devices[i]->name;

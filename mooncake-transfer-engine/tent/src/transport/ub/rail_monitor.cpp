@@ -18,8 +18,6 @@
 #include <limits>
 #include <unordered_map>
 
-#include "tent/transport/ub/types.h"
-
 namespace mooncake::tent::ub {
 
 namespace {
@@ -144,22 +142,6 @@ RailStats RailMonitor::statsIfPresent(const UbPostPath& path, uint64_t now_ns) {
     return snapshotLocked(it->second, now_ns);
 }
 
-void RailMonitor::readBandwidth(std::span<const UbPostPath> paths,
-                                uint64_t now_ns, std::span<double> output) {
-    now_ns = normalizedNow(now_ns);
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (size_t index = 0; index < paths.size(); ++index) {
-        const auto& path = paths[index];
-        output[index] = -1.0;
-        if (!path.valid()) continue;
-        auto it = rails_.find(UbRailKey::fromPath(path));
-        if (it != rails_.end()) {
-            output[index] = snapshotLocked(it->second, now_ns)
-                                .ewma_bandwidth_bytes_per_second;
-        }
-    }
-}
-
 RailStats RailMonitor::stats(const UbPostPath& path, uint64_t now_ns) {
     RailStats result;
     result.key = UbRailKey::fromPath(path);
@@ -194,7 +176,7 @@ double RailMonitor::aggregateBandwidth(uint64_t now_ns) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     bool has_sample = false;
-    std::unordered_map<NicId, double> best_per_device;
+    std::unordered_map<Topology::NicID, double> best_per_device;
     for (auto& [key, state] : rails_) {
         const uint64_t observed_ns = observeTimeLocked(state, now_ns);
         refreshCooldownLocked(state, observed_ns);

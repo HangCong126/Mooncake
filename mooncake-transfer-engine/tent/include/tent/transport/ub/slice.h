@@ -30,8 +30,8 @@
 #include <utility>
 #include <vector>
 
-
-#include "tent/transport/ub/types.h"
+#include "tent/common/types.h"
+#include "tent/runtime/topology.h"
 
 namespace mooncake::tent::ub {
 
@@ -46,7 +46,7 @@ inline uint64_t steadyNowNs() {
 // generation is part of the identity so a completion from a retired endpoint
 // cannot be mistaken for work posted on its replacement.
 struct UbPostPath {
-    NicId local_topology_id{-1};
+    Topology::NicID local_topology_id{-1};
     SegmentID remote_segment_id{LOCAL_SEGMENT_ID};
     int remote_device_id{-1};
     uint64_t endpoint_generation{0};
@@ -205,13 +205,13 @@ struct UbSliceSnapshot {
     uint64_t decode_metadata_ns{0};
     uint64_t remote_order_ns{0};
     // Completion path checkpoints (traced tasks only): CQE observed by the
-    // poller, inflight mutex acquired, registry lookup finished, endpoint
+    // poller, inflight mutex acquired, inflight entry erased, endpoint
     // outstanding released, quota reservation released, transport resources
     // released, and rail monitor updated. The final attempt's terminal_ns
     // closes the chain.
     uint64_t cqe_seen_ns{0};
     uint64_t inflight_locked_ns{0};
-    uint64_t inflight_lookup_ns{0};
+    uint64_t inflight_erased_ns{0};
     uint64_t endpoint_released_ns{0};
     uint64_t quota_released_ns{0};
     uint64_t resources_released_ns{0};
@@ -390,72 +390,6 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
         return resolution;
     }
 
-    // Defers a claimed attempt without consuming retry budget. Admission
-    // misses (task permit exhausted, pooled lease unavailable) are capacity
-    // pressure, not transfer failures: the slice returns to kRetryPending so
-    // the posting lane can requeue it. A cancellation that already requested
-    // terminal state wins and terminalizes the slice. Returns true when the
-    // slice was deferred for retry.
-    bool deferAttempt(const UbAttemptToken& token, uint64_t now_ns = 0) {
-        bool canceled = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!matchesActiveAttemptLocked(token) ||
-                state_ != UbSliceState::kPosting) {
-                return false;
-            }
-            if (cancel_requested_.load(std::memory_order_acquire)) {
-                setTerminalLocked(CANCELED, 0, normalizedNow(now_ns));
-                canceled = true;
-            } else {
-                state_ = UbSliceState::kRetryPending;
-                queued_ns_ = normalizedNow(now_ns);
-            }
-        }
-        if (canceled) notifyTaskTerminal(CANCELED, 0);
-        return !canceled;
-    }
-
-    // Re-admits a slice that was deferred while it was NOT owned by an attempt.
-    //
-    // The W3 defer exits before beginAttempt() (path quota, pool pre-screen,
-    // health gate, endpoint outstanding) leave the slice in kQueued, and
-    // markQueued() deliberately refuses kQueued (it is the "already queued"
-    // state). Reusing markQueued() there made the reflow cancel a perfectly
-    // healthy slice, which is why this entry exists:
-    //   kQueued      -> stays kQueued, wait timestamp refreshed, true
-    //   kRetryPending-> kQueued (the attempt was returned by deferAttempt)
-    //   anything else (kPosting/kPosted/terminal/canceled) -> false: an attempt
-    //   owns the slice and the defer path must not re-admit it.
-    bool requeueAfterDefer(uint64_t now_ns = 0) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (cancel_requested_.load(std::memory_order_acquire) ||
-            isTerminal(state_)) {
-            return false;
-        }
-        if (state_ == UbSliceState::kQueued) {
-            queued_ns_ = normalizedNow(now_ns);
-            return true;
-        }
-        if (state_ == UbSliceState::kRetryPending) {
-            state_ = UbSliceState::kQueued;
-            queued_ns_ = normalizedNow(now_ns);
-            return true;
-        }
-        return false;
-    }
-
-    // True when markQueued() could still accept this slice. submit() counts
-    // with this instead of mutating state, so a rejected Task leaves every
-    // slice untouched (W3-IN-4).
-    [[nodiscard]] bool queuedEligible() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return !cancel_requested_.load(std::memory_order_acquire) &&
-               !isTerminal(state_) &&
-               (state_ == UbSliceState::kInitial ||
-                state_ == UbSliceState::kRetryPending);
-    }
-
     // Resolves work that failed (or completed locally) before any adapter post.
     // It deliberately refuses to terminalize kPosting/kPosted work; those must
     // drain through resolveAttempt().
@@ -536,9 +470,6 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     void notePostReturned(uint64_t now_ns) {
         post_returned_ns_.store(now_ns, std::memory_order_relaxed);
     }
-    bool notePathSelection() {
-        return path_selections_.fetch_add(1, std::memory_order_relaxed) != 0;
-    }
     void noteDeferred() {
         defer_count_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -552,7 +483,8 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     // Submit-side checkpoints; see UbSliceSnapshot.
     void noteSubmitStages(uint64_t submit_started_ns, uint64_t queue_locked_ns,
                           uint64_t enqueue_finished_ns) {
-        submit_started_ns_.store(submit_started_ns, std::memory_order_relaxed);
+        submit_started_ns_.store(submit_started_ns,
+                                  std::memory_order_relaxed);
         queue_locked_ns_.store(queue_locked_ns, std::memory_order_relaxed);
         enqueue_finished_ns_.store(enqueue_finished_ns,
                                    std::memory_order_relaxed);
@@ -574,8 +506,8 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     void noteInflightLocked(uint64_t now_ns) {
         inflight_locked_ns_.store(now_ns, std::memory_order_relaxed);
     }
-    void noteInflightLookup(uint64_t now_ns) {
-        inflight_lookup_ns_.store(now_ns, std::memory_order_relaxed);
+    void noteInflightErased(uint64_t now_ns) {
+        inflight_erased_ns_.store(now_ns, std::memory_order_relaxed);
     }
     void noteEndpointReleased(uint64_t now_ns) {
         endpoint_released_ns_.store(now_ns, std::memory_order_relaxed);
@@ -622,7 +554,7 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
             remote_order_ns_.load(std::memory_order_relaxed),
             cqe_seen_ns_.load(std::memory_order_relaxed),
             inflight_locked_ns_.load(std::memory_order_relaxed),
-            inflight_lookup_ns_.load(std::memory_order_relaxed),
+            inflight_erased_ns_.load(std::memory_order_relaxed),
             endpoint_released_ns_.load(std::memory_order_relaxed),
             quota_released_ns_.load(std::memory_order_relaxed),
             resources_released_ns_.load(std::memory_order_relaxed),
@@ -676,7 +608,6 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     std::atomic<uint64_t> dequeued_ns_{0};
     std::atomic<uint64_t> post_returned_ns_{0};
     std::atomic<uint32_t> defer_count_{0};
-    std::atomic<uint32_t> path_selections_{0};
     std::atomic<uint64_t> route_ready_ns_{0};
     std::atomic<uint64_t> path_selected_ns_{0};
     std::atomic<uint64_t> segments_ready_ns_{0};
@@ -690,7 +621,7 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     std::atomic<uint64_t> remote_order_ns_{0};
     std::atomic<uint64_t> cqe_seen_ns_{0};
     std::atomic<uint64_t> inflight_locked_ns_{0};
-    std::atomic<uint64_t> inflight_lookup_ns_{0};
+    std::atomic<uint64_t> inflight_erased_ns_{0};
     std::atomic<uint64_t> endpoint_released_ns_{0};
     std::atomic<uint64_t> quota_released_ns_{0};
     std::atomic<uint64_t> resources_released_ns_{0};
@@ -716,15 +647,10 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     using Ptr = std::shared_ptr<UbTask>;
     using TerminalCallback = std::function<void(const TransferStatus&)>;
 
-    // `max_inflight_attempts` is the task-level K gate of W3 (D-6, upstream
-    // §5.3). 0 keeps the slice unlimited, which is what the RC/unpooled-RM
-    // path and every pre-W3 test expect: K only becomes a hard constraint once
-    // the transport configures a pooled RM task.
     static Ptr create(Request request, TerminalCallback terminal_callback = {},
-                      uint64_t created_ns = 0,
-                      uint32_t max_inflight_attempts = 0) {
+                      uint64_t created_ns = 0) {
         return Ptr(new UbTask(std::move(request), std::move(terminal_callback),
-                              created_ns, max_inflight_attempts));
+                              created_ns));
     }
 
     UbTask(const UbTask&) = delete;
@@ -732,69 +658,9 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
 
     [[nodiscard]] const Request& request() const { return request_; }
 
-    // ---- W3 task-level K (D-6) -------------------------------------------
-    // At most K slices of one task may hold an inflight attempt at a time. The
-    // slot is acquired just before the lease and released when the owner
-    // record dies, i.e. exactly when native responsibility for that attempt
-    // ends (W3-IN-5). The pooling side's process-wide TaskPermitLedger is
-    // deliberately not used: K must cap one task, not the whole process.
-    [[nodiscard]] bool tryAcquireAttemptSlot() noexcept {
-        const uint32_t limit = max_inflight_attempts_;
-        if (limit == 0) {
-            // Unlimited: the counter is still maintained so a later limit (or
-            // a diagnostic) sees the true fan-out.
-            inflight_attempts_.fetch_add(1, std::memory_order_acq_rel);
-            return true;
-        }
-        uint32_t current = inflight_attempts_.load(std::memory_order_acquire);
-        while (current < limit) {
-            if (inflight_attempts_.compare_exchange_weak(
-                    current, current + 1, std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void releaseAttemptSlot() noexcept {
-        uint32_t current = inflight_attempts_.load(std::memory_order_acquire);
-        while (current != 0) {
-            if (inflight_attempts_.compare_exchange_weak(
-                    current, current - 1, std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                return;
-            }
-        }
-        // A release without a matching acquisition is a bookkeeping defect;
-        // never underflow the counter into a huge "unlimited" window, but do
-        // count it so a double release is observable (review minor).
-        slot_underflows_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    [[nodiscard]] uint64_t slotUnderflows() const noexcept {
-        return slot_underflows_.load(std::memory_order_relaxed);
-    }
-
-    [[nodiscard]] uint32_t inflightAttempts() const noexcept {
-        return inflight_attempts_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] uint32_t maxInflightAttempts() const noexcept {
-        return max_inflight_attempts_;
-    }
-
-    // ---- per-task tracing (yuanhao-1113, performance, off by default) ----
     // Must be called before the task is submitted to the workers.
     void enableTrace() { trace_enabled_ = true; }
     [[nodiscard]] bool traceEnabled() const { return trace_enabled_; }
-    void noteFirstEnqueue(uint64_t now_ns) {
-        uint64_t unset = 0;
-        first_enqueue_ns_.compare_exchange_strong(unset, now_ns,
-                                                  std::memory_order_relaxed);
-    }
-    [[nodiscard]] uint64_t firstEnqueueNs() const {
-        return first_enqueue_ns_.load(std::memory_order_relaxed);
-    }
     void setLogContext(uint64_t trace_id, bool sampled) {
         log_trace_id_ = trace_id;
         diagnostics_sampled_ = sampled;
@@ -930,10 +796,9 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     friend class UbSlice;
 
     UbTask(Request request, TerminalCallback terminal_callback,
-           uint64_t created_ns, uint32_t max_inflight_attempts)
+           uint64_t created_ns)
         : request_(std::move(request)),
           created_ns_(created_ns == 0 ? steadyNowNs() : created_ns),
-          max_inflight_attempts_(max_inflight_attempts),
           terminal_callback_(std::move(terminal_callback)) {}
 
     static int terminalSeverity(TransferStatusEnum status) {
@@ -997,9 +862,6 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
 
     const Request request_;
     const uint64_t created_ns_;
-    const uint32_t max_inflight_attempts_;
-    std::atomic<uint32_t> inflight_attempts_{0};
-    std::atomic<uint64_t> slot_underflows_{0};
     mutable std::mutex mutex_;
     std::vector<UbSlice::Ptr> slices_;
     std::unordered_set<uint64_t> resolved_slice_ids_;
@@ -1013,7 +875,6 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     uint64_t terminal_ns_{0};
     TerminalCallback terminal_callback_;
     bool trace_enabled_{false};
-    std::atomic<uint64_t> first_enqueue_ns_{0};
     uint64_t log_trace_id_{0};
     bool diagnostics_sampled_{false};
     std::string trace_local_location_;

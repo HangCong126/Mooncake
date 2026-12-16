@@ -16,8 +16,6 @@
 
 #include <algorithm>
 
-#include "tent/transport/ub/types.h"
-
 namespace mooncake::tent::ub {
 
 QuotaManager::QuotaManager(QuotaLimits default_device_limits,
@@ -45,7 +43,7 @@ QuotaLimits QuotaManager::defaultPathLimits() const {
     return default_path_limits_;
 }
 
-bool QuotaManager::setDeviceLimits(NicId local_topology_id,
+bool QuotaManager::setDeviceLimits(Topology::NicID local_topology_id,
                                    const QuotaLimits& limits) {
     if (local_topology_id < 0) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -53,7 +51,7 @@ bool QuotaManager::setDeviceLimits(NicId local_topology_id,
     return true;
 }
 
-bool QuotaManager::clearDeviceLimits(NicId local_topology_id) {
+bool QuotaManager::clearDeviceLimits(Topology::NicID local_topology_id) {
     if (local_topology_id < 0) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = devices_.find(local_topology_id);
@@ -105,15 +103,6 @@ QuotaAvailability QuotaManager::availability(const UbPostPath& path,
                                              uint64_t wrs) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return availabilityLocked(path, bytes, wrs);
-}
-
-void QuotaManager::readAvailability(std::span<const UbPostPath> paths,
-                                    uint64_t bytes,
-                                    std::span<QuotaAvailability> output) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (size_t index = 0; index < paths.size(); ++index) {
-        output[index] = availabilityLocked(paths[index], bytes, 1);
-    }
 }
 
 std::optional<QuotaReservation> QuotaManager::tryAcquireLocked(
@@ -247,7 +236,7 @@ bool QuotaManager::release(const QuotaReservation& reservation) {
 }
 
 DeviceQuotaStats QuotaManager::deviceStats(
-    NicId local_topology_id) const {
+    Topology::NicID local_topology_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     DeviceQuotaStats result;
     result.local_topology_id = local_topology_id;

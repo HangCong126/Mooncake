@@ -1,4 +1,3 @@
-#include "transfer_spdiag.h"
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
@@ -24,9 +23,8 @@
 #include <glog/logging.h>
 #include "mooncake_logging.h"
 
+#include "tent/runtime/topology.h"
 #include "tent/transport/ub/slice.h"
-
-#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 
@@ -43,14 +41,17 @@ inline uint64_t ubTaskTraceMinBytes() {
     return value;
 }
 
-// Process-wide gate for trace checkpoint clock reads on hot paths. Task
-// tracing is enabled by either the sampled trace reporter or transfer
-// diagnostics, so the checkpoints are skipped when both are disabled.
+// Process-wide gate for the trace checkpoint clock reads on hot paths.
+// It mirrors the conditions that construct the task trace reporter (and
+// thus enable any task tracing), so while it is false no task can be
+// traced and the checkpoints are pure overhead. In particular
+// MC_HIFREQ_LOG_SAMPLE_RATE=0 disables every added clock read and log.
 inline bool ubTaskTraceClocksEnabled() {
-    static const bool enabled = ubTaskTraceMinBytes() > 0 &&
-                                mooncake::logging::HiFreqLogSampleRate() > 0 &&
-                                mooncake::logging::ShouldLog(google::INFO);
-    return enabled || mooncake::transfer_diag::enabled();
+    static const bool enabled =
+        ubTaskTraceMinBytes() > 0 &&
+        mooncake::logging::HiFreqLogSampleRate() > 0 &&
+        mooncake::logging::ShouldLog(google::INFO);
+    return enabled;
 }
 
 // Slice-level latency distribution, in nanoseconds.
@@ -78,84 +79,6 @@ inline UbTraceLatency summarizeUbTraceLatency(std::vector<uint64_t> samples) {
     return latency;
 }
 
-inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
-    if (!task.traceEnabled()) return;
-    const auto snap = task.snapshot();
-    mooncake::transfer_diag::interval(PerfKey::SD_TENT_TASK, snap.created_ns,
-                                      snap.terminal_ns);
-    uint64_t last = 0;
-    for (const auto& slice : task.slices()) {
-        const auto s = slice->snapshot();
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_SLICE, s.created_ns,
-                                          s.terminal_ns);
-        last = std::max(last, s.terminal_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_SUBMITBUILD,
-                                          s.created_ns, s.submit_started_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_SUBMITLOCKWAIT,
-                                          s.submit_started_ns,
-                                          s.queue_locked_ns);
-        mooncake::transfer_diag::interval(
-            PerfKey::SD_TENT_ENQUEUE, s.queue_locked_ns, s.enqueue_finished_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_RELEASEENDPOINT,
-                                          s.inflight_lookup_ns,
-                                          s.endpoint_released_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_RELEASEQUOTA,
-                                          s.endpoint_released_ns,
-                                          s.quota_released_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_RELEASENOTIFY,
-                                          s.quota_released_ns,
-                                          s.resources_released_ns);
-
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_QUEUE, s.queued_ns,
-                                          s.dequeued_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_PREPARE,
-                                          s.dequeued_ns, s.posted_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_METADATA,
-                                          s.dequeued_ns, s.route_metadata_ns);
-        mooncake::transfer_diag::interval(
-            PerfKey::SD_TENT_DECODE, s.find_buffer_ns, s.decode_metadata_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_FINDBUFFER,
-                                          s.segment_cache_ns, s.find_buffer_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_SEGMENTCACHE,
-                                          s.dequeued_ns, s.segment_cache_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_REMOTEORDER,
-                                          s.decode_metadata_ns,
-                                          s.remote_order_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_LOCALLOCATION,
-                                          s.route_metadata_ns,
-                                          s.route_ready_ns);
-        mooncake::transfer_diag::interval(
-            PerfKey::SD_TENT_SEGMENTS, s.path_selected_ns, s.segments_ready_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_COMMIT,
-                                          s.segments_ready_ns, s.posted_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_POST, s.posted_ns,
-                                          s.post_returned_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_DEVICE,
-                                          s.post_returned_ns, s.cqe_seen_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQH, s.cqe_seen_ns,
-                                          s.terminal_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQWAIT,
-                                          s.cqe_seen_ns, s.inflight_locked_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQINFLIGHT,
-                                          s.inflight_locked_ns,
-                                          s.inflight_lookup_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQRELEASE,
-                                          s.inflight_lookup_ns,
-                                          s.resources_released_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQRAIL,
-                                          s.resources_released_ns,
-                                          s.rail_recorded_ns);
-        mooncake::transfer_diag::interval(PerfKey::SD_TENT_CQRESOLVE,
-                                          s.rail_recorded_ns, s.terminal_ns);
-    }
-    mooncake::transfer_diag::interval(PerfKey::SD_TENT_BUILD, snap.created_ns,
-                                      task.firstEnqueueNs());
-    mooncake::transfer_diag::interval(PerfKey::SD_TENT_FINALIZE, last,
-                                      snap.terminal_ns);
-    mooncake::transfer_diag::taskEdges(batch, snap.created_ns,
-                                       snap.terminal_ns);
-}
-
 // Formats one finished task as a single key=value line. Phases of a slice:
 //   queue_us   enqueued -> taken by a posting worker (includes quota deferrals)
 //   prepare_us taken -> ready to post (route, endpoint, quota, segment lookup)
@@ -174,14 +97,14 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
 //              time plus poller wake-up delay)
 //   cqh_*_us   completion handling stages observed by the poller:
 //     cqh_wait_us    CQE seen -> inflight mutex acquired (lock wait)
-//     cqh_inflight_us -> registry lookup finished (lookup/lock hold)
+//     cqh_inflight_us -> entry erased under the lock (lock hold)
 //     cqh_release_us -> endpoint outstanding/quota released and waiters
 //                      notified; sub-split (rel_*_us):
 //       rel_endpoint_us -> endpoint releaseOutstanding() returned
 //       rel_quota_us    -> quota reservation released
 //       rel_notify_us   -> release tail: queue waiters notified (closed by
 //                         the resources-released checkpoint)
-//     cqh_rail_us    -> post-release health handling completed
+//     cqh_rail_us    -> rail monitor updated (global rail lock)
 //     cqh_resolve_us -> slice resolved, task finalized, callback run
 //   Submit-side phases (sub_*_us) split the enqueue path:
 //     sub_build_us       task created -> submitBatch entered
@@ -190,7 +113,7 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
 // Retried slices report their final attempt.
 inline std::string formatUbTaskTrace(
     const UbTask& task, BatchID batch_id,
-    const std::function<std::string(NicId)>& nic_name) {
+    const std::function<std::string(Topology::NicID)>& nic_name) {
     const auto delta = [](uint64_t from, uint64_t to) {
         return to > from ? to - from : uint64_t{0};
     };
@@ -207,7 +130,7 @@ inline std::string formatUbTaskTrace(
     std::vector<uint64_t> cqh_wait, cqh_inflight, cqh_release, cqh_rail,
         cqh_resolve;
     std::vector<uint64_t> rel_endpoint, rel_quota, rel_notify;
-    uint64_t first_post = 0, last_post = 0;
+    uint64_t first_queued = 0, first_post = 0, last_post = 0;
     uint64_t first_complete = 0, last_complete = 0;
     uint64_t retries = 0, defers = 0;
     size_t slice_size = 0;
@@ -259,17 +182,17 @@ inline std::string formatUbTaskTrace(
             // Device time ends where the poller observed the CQE; the rest is
             // completion handling, measured stage by stage.
             device.back() = delta(item.post_returned_ns, item.cqe_seen_ns);
-            cqh_wait.push_back(
-                delta(item.cqe_seen_ns, item.inflight_locked_ns));
-            cqh_inflight.push_back(
-                delta(item.inflight_locked_ns, item.inflight_lookup_ns));
-            cqh_release.push_back(
-                delta(item.inflight_lookup_ns, item.resources_released_ns));
+            cqh_wait.push_back(delta(item.cqe_seen_ns,
+                                     item.inflight_locked_ns));
+            cqh_inflight.push_back(delta(item.inflight_locked_ns,
+                                         item.inflight_erased_ns));
+            cqh_release.push_back(delta(item.inflight_erased_ns,
+                                       item.resources_released_ns));
             // Release sub-split: endpoint accounting, quota release, and the
             // notify tail. A missing checkpoint (e.g. no endpoint or quota on
             // an error path) folds its stage into the next window boundary
             // so every reported delta stays well-defined.
-            uint64_t release_stage_ns = item.inflight_lookup_ns;
+            uint64_t release_stage_ns = item.inflight_erased_ns;
             if (item.endpoint_released_ns != 0) {
                 rel_endpoint.push_back(
                     delta(release_stage_ns, item.endpoint_released_ns));
@@ -282,11 +205,14 @@ inline std::string formatUbTaskTrace(
             }
             rel_notify.push_back(
                 delta(release_stage_ns, item.resources_released_ns));
-            cqh_rail.push_back(
-                delta(item.resources_released_ns, item.rail_recorded_ns));
-            cqh_resolve.push_back(
-                delta(item.rail_recorded_ns, item.terminal_ns));
+            cqh_rail.push_back(delta(item.resources_released_ns,
+                                     item.rail_recorded_ns));
+            cqh_resolve.push_back(delta(item.rail_recorded_ns,
+                                        item.terminal_ns));
         }
+        first_queued = first_queued == 0
+                           ? item.queued_ns
+                           : std::min(first_queued, item.queued_ns);
         first_post = first_post == 0 ? item.posted_ns
                                      : std::min(first_post, item.posted_ns);
         last_post = std::max(last_post, item.posted_ns);
@@ -329,7 +255,7 @@ inline std::string formatUbTaskTrace(
         << " first_post_ns=" << first_post
         << " last_complete_ns=" << last_complete << " completion_finalize_us="
         << us(delta(last_complete, snapshot.terminal_ns))
-        << " build_us=" << since_start(task.firstEnqueueNs())
+        << " build_us=" << since_start(first_queued)
         << " first_post_us=" << since_start(first_post)
         << " last_post_us=" << since_start(last_post)
         << " first_complete_us=" << since_start(first_complete)
@@ -374,7 +300,7 @@ inline std::string formatUbTaskTrace(
 // queue push to the transfer path.
 class UbTaskTraceReporter final {
    public:
-    explicit UbTaskTraceReporter(std::shared_ptr<const UbTopologyView> topology)
+    explicit UbTaskTraceReporter(std::shared_ptr<Topology> topology)
         : topology_(std::move(topology)), thread_([this] { run(); }) {}
 
     ~UbTaskTraceReporter() {
@@ -413,8 +339,8 @@ class UbTaskTraceReporter final {
     static constexpr size_t kMaxPending = 4096;
 
     void run() {
-        const auto nic_name = [this](NicId id) {
-            return topology_ ? topology_->nicName(id) : std::to_string(id);
+        const auto nic_name = [this](Topology::NicID id) {
+            return topology_ ? topology_->getNicName(id) : std::to_string(id);
         };
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
@@ -435,7 +361,7 @@ class UbTaskTraceReporter final {
         }
     }
 
-    std::shared_ptr<const UbTopologyView> topology_;
+    std::shared_ptr<Topology> topology_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::pair<UbTask::Ptr, BatchID>> pending_;

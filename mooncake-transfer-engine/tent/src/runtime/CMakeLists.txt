@@ -1,4 +1,4 @@
-file(GLOB TENT_RUNTIME_SOURCES CONFIGURE_DEPENDS "*.cpp")
+file(GLOB TENT_RUNTIME_SOURCES "*.cpp")
 add_library(tent_runtime OBJECT ${TENT_RUNTIME_SOURCES})
 
 if (TARGET metastore_redis)

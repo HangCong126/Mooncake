@@ -75,37 +75,6 @@ Status Config::loadFile(const std::string& file_path) {
     return load(content);
 }
 
-Status Config::saveFile(const std::string& file_path) const {
-    const std::string content = dump(2);
-    const std::filesystem::path target(file_path);
-    const std::filesystem::path tmp_path(file_path + ".tmp");
-    std::error_code ec;
-    {
-        std::ofstream ofs(tmp_path, std::ios::trunc);
-        if (!ofs.is_open()) {
-            return Status::InvalidArgument(
-                "Cannot open config file for writing: " + tmp_path.string() +
-                LOC_MARK);
-        }
-        ofs << content << std::endl;
-        ofs.flush();
-        if (!ofs.good()) {
-            return Status::InvalidArgument(
-                "Failed to write config file: " + tmp_path.string() + LOC_MARK);
-        }
-    }
-    // std::filesystem::rename replaces an existing target on both POSIX and
-    // Windows, keeping the swap atomic for concurrent readers.
-    std::filesystem::rename(tmp_path, target, ec);
-    if (ec) {
-        std::filesystem::remove(tmp_path);
-        return Status::InvalidArgument("Cannot replace config file " +
-                                       file_path + ": " + ec.message() +
-                                       LOC_MARK);
-    }
-    return Status::OK();
-}
-
 std::string Config::dump(int indent) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return config_data_.dump(indent);
@@ -207,8 +176,6 @@ static std::string normalizeBondingToken(const char* value) {
     return token;
 }
 
-// Bonding env vars accept the classic TE spellings and are stored normalized,
-// so UbParams::FromConfig() reads one canonical form from either source.
 static void setBondingConfig(Config& config, const char* env_key,
                              const char* config_key, const char* first_value,
                              const char* second_value,
@@ -224,8 +191,8 @@ static void setBondingConfig(Config& config, const char* env_key,
     }
     std::string expected = std::string(first_value) + "|" + second_value;
     if (third_value != nullptr) expected += std::string("|") + third_value;
-    LOG(WARNING) << "Ignore " << env_key << "='" << value << "': expected "
-                 << expected;
+    LOG(WARNING) << "Ignore " << env_key << "='" << value
+                 << "': expected " << expected;
 }
 
 void ConfigHelper::forceTcp(Config& config) {
@@ -256,10 +223,6 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                     << ": " << status.ToString();
             } else {
                 LOG(INFO) << "Loaded tent config from file: " << conf;
-                // Remember the source file so auto-imported records (for
-                // example UB device identities) can be persisted back with
-                // the exact schema the manual flow used.
-                config.set("config_source_file", conf);
             }
         } else {
             status = config.load(conf);
@@ -267,93 +230,6 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                 LOG(WARNING)
                     << "Failed to parse MC_TENT_CONF: " << status.ToString();
             }
-        }
-    }
-
-    // UB transport mode override for benchmarks: MC_URMA_TRANS_MODE
-    // (case-insensitive). Accepted values:
-    //   rc -> trans_mode=rc;
-    //   rm -> trans_mode=rm; the jetty_pool/probe/physical_only keys
-    //        already chosen by the JSON config keep their values, so a
-    //        pooled RM config stays pooled and an unpooled one does not.
-    // The historical rm_pool/rm_legacy spellings were removed together with
-    // the runtime_profile classification: pooling is now controlled by the
-    // independent transports/ub/jetty_pool/enable switch (JSON) or the
-    // MC_URMA_JETTY_POOL_ENABLE env var below. Applied after MC_TENT_CONF so
-    // the env var takes precedence over the trans_mode hardcoded in the JSON
-    // config; an unset or empty env keeps the JSON value. Invalid values fail
-    // fast here with a clear error instead of surfacing later as a confusing
-    // runtime-mode rejection deep inside install(). physical_only is required
-    // only by the pooled RM runtime (the config gate rejects pooled RM without
-    // it); the unpooled RM runtime may run on bonding devices. When
-    // MC_TENT_CONF provides no device_identities, the UB transport
-    // auto-imports them from provider discovery at install time (explicit
-    // configuration still wins).
-    if (const char* trans_mode = std::getenv("MC_URMA_TRANS_MODE")) {
-        if (*trans_mode != '\0') {
-            std::string mode(trans_mode);
-            std::transform(mode.begin(), mode.end(), mode.begin(),
-                           [](unsigned char c) { return std::tolower(c); });
-            if (mode == "rm_pool" || mode == "rm_legacy") {
-                return Status::InvalidArgument(
-                    "MC_URMA_TRANS_MODE no longer accepts \"" + mode +
-                    "\": the runtime_profile classification was removed. "
-                    "Use \"rc\" or \"rm\" and control pooling with "
-                    "transports/ub/jetty_pool/enable or the "
-                    "MC_URMA_JETTY_POOL_ENABLE env var. Migration: rm_pool "
-                    "-> \"rm\" with MC_URMA_JETTY_POOL_ENABLE=true; "
-                    "rm_legacy -> \"rm\" with MC_URMA_JETTY_POOL_ENABLE=false");
-            }
-            if (mode != "rc" && mode != "rm") {
-                return Status::InvalidArgument(
-                    "Invalid MC_URMA_TRANS_MODE \"" + std::string(trans_mode) +
-                    "\": expected \"rc\" or \"rm\"");
-            }
-            if (mode == "rc") {
-                config.setFromString("transports/ub/trans_mode", "rc");
-            } else {
-                config.setFromString("transports/ub/trans_mode", "rm");
-            }
-        }
-    }
-
-    // Independent jetty-pool switch: MC_URMA_JETTY_POOL_ENABLE maps to
-    // transports/ub/jetty_pool/enable so a pod can flip pooling without
-    // editing MC_TENT_CONF. Applied after MC_URMA_TRANS_MODE so the pool
-    // toggle stays orthogonal to the transport mode; an unset or empty env
-    // keeps the JSON value or the built-in default. Pooling only takes
-    // effect under trans_mode=rm — the config gate rejects it under rc.
-    if (const char* pool_enable =
-            std::getenv("MC_URMA_JETTY_POOL_ENABLE")) {
-        if (*pool_enable != '\0') {
-            std::string value(pool_enable);
-            std::transform(value.begin(), value.end(), value.begin(),
-                           [](unsigned char c) { return std::tolower(c); });
-            if (value == "true" || value == "1" || value == "on" ||
-                value == "yes") {
-                config.set("transports/ub/jetty_pool/enable", true);
-            } else if (value == "false" || value == "0" || value == "off" ||
-                       value == "no") {
-                config.set("transports/ub/jetty_pool/enable", false);
-            } else {
-                return Status::InvalidArgument(
-                    "Invalid MC_URMA_JETTY_POOL_ENABLE \"" +
-                    std::string(pool_enable) +
-                    "\": expected true or false");
-            }
-        }
-    }
-
-    // Node-wide receive-target Jetty quota for the pooled RM runtime. A
-    // dedicated env override lets operators change it per pod without editing
-    // MC_TENT_CONF; it is applied after the JSON/file load so the env wins.
-    // An empty value means unset, so the JSON value or the built-in default
-    // stays effective instead of failing the strict numeric reader.
-    if (const char* target_quota =
-            std::getenv("MC_URMA_MAX_TARGET_JETTIES_PER_NODE")) {
-        if (*target_quota != '\0') {
-            config.setFromString("transports/ub/max_target_jetties_per_node",
-                                 std::string(target_quota));
         }
     }
 
@@ -416,9 +292,8 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                      "ACTIVE-BACKUP");
     setBondingConfig(config, "MC_URMA_BONDING_LEVEL",
                      "transports/ub/bonding_level", "IODIE", "PORT");
-    // MC_URMA_TRANS_MODE is owned by the RM+CTP handler above (rc|rm,
-    // lowercase); mapping the uppercase classic spelling here would let the
-    // last writer clobber the transport mode the first one resolved.
+    setBondingConfig(config, "MC_URMA_TRANS_MODE", "transports/ub/trans_mode",
+                     "RC", "RM", "UM");
     setBoolConfig(config, "MC_UB_NUMA_AFFINITY_ENABLE",
                   "transports/ub/numa_affinity");
     setBoolConfig(config, "MC_UB_ELECTRICAL_NETWORK_ENABLE",

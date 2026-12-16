@@ -3,18 +3,9 @@
 
 #include "tent/transport/ub/context.h"
 
-#include "tent/transport/ub/jetty_drain_controller.h"
-
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <limits>
-#include <utility>
-
-#include "jetty_pool.h"
-#include "tent/transport/ub/send_jetty_pool.h"
-
-#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -26,47 +17,19 @@ uint64_t steadyNowNs() noexcept {
             .count());
 }
 
-uint64_t incarnationSeed() {
-    const auto wall = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    const auto steady = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-    const uint64_t seed =
-        (wall ^ (steady << 17) ^ (steady >> 3)) & 0x7fffffffffffffffULL;
-    return seed == 0 ? 1 : seed;
-}
-
-std::atomic<uint64_t> g_next_context_incarnation{incarnationSeed()};
-
 }  // namespace
 
-uint64_t UbContext::allocateIncarnation() noexcept {
-    const uint64_t incarnation =
-        g_next_context_incarnation.fetch_add(1, std::memory_order_relaxed);
-    // Zero is reserved for "no incarnation"; exhausting the 64-bit sequence
-    // would reuse incarnations and is not recoverable.
-    if (incarnation == 0 ||
-        incarnation == std::numeric_limits<uint64_t>::max()) {
-        std::terminate();
-    }
-    return incarnation;
-}
-
-UbContext::UbContext(NicId topology_id, DeviceInfo device,
-                     std::shared_ptr<UrmaAdapter> adapter)
+UbContext::UbContext(Topology::NicID topology_id, DeviceInfo device,
+                     std::shared_ptr<UrmaAdapter> adapter,
+                     BondingOptions bonding)
     : topology_id_(topology_id),
       device_(std::move(device)),
       adapter_(std::move(adapter)),
-      incarnation_(allocateIncarnation()) {}
+      bonding_(bonding) {}
 
 UbContext::~UbContext() { (void)shutdown(); }
 
-Status UbContext::initialize(uint32_t jfc_count, const JfcOptions& options,
-                             bool pooled_rm) {
+Status UbContext::initialize(uint32_t jfc_count, const JfcOptions& options) {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (state_.load(std::memory_order_relaxed) != State::kUninitialized) {
         return Status::InvalidArgument(
@@ -76,18 +39,15 @@ Status UbContext::initialize(uint32_t jfc_count, const JfcOptions& options,
         return Status::InvalidArgument(
             "Invalid UB context device or JFC count" LOC_MARK);
     }
-    // The pooled RM profile shares one native JFC between send and receive.
-    // Preserve the legacy capacity gate for all other profiles.
-    const uint64_t native_jfcs_per_slot =
-        pooled_rm && isReliableMessage(options) ? 1U : 2U;
+    // Each UbJfc owns one send JFC and one receive JFC/JFR.
     if (device_.capabilities.max_jfc != 0 &&
-        (static_cast<uint64_t>(jfc_count) * native_jfcs_per_slot) >
+        (static_cast<uint64_t>(jfc_count) * 2U) >
             device_.capabilities.max_jfc) {
         return Status::InvalidArgument(
             "Requested UB JFC count exceeds device capability" LOC_MARK);
     }
 
-    auto status = adapter_->openContext(device_, handle_);
+    auto status = adapter_->openContext(device_, bonding_, handle_);
     if (!status.ok()) {
         // Providers are allowed to report an error together with a partially
         // created handle. Adopt it and make cleanup retryable just like a
@@ -98,11 +58,6 @@ Status UbContext::initialize(uint32_t jfc_count, const JfcOptions& options,
         }
         return status;
     }
-
-    // One registry per Context: an imported target is a node-wide resource
-    // shared by every endpoint/probe on this Context, not endpoint state.
-    target_registry_ =
-        std::make_shared<ImportedTargetRegistry>(adapter_, handle_);
 
     jfcs_.reserve(jfc_count);
     for (uint32_t i = 0; i < jfc_count; ++i) {
@@ -130,27 +85,8 @@ Status UbContext::initialize(uint32_t jfc_count, const JfcOptions& options,
 }
 
 Status UbContext::shutdown() {
-    // Precondition (RC-03): the transport must have stopped every
-    // posting/polling consumer (workers->stop()) first; the pooled send pool
-    // verifies that no lease is still outstanding during drainIdle().
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     return shutdownLocked();
-}
-
-void UbContext::attachJettyPool(std::shared_ptr<UbSendJettyPool> pool) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    jetty_pool_ = std::move(pool);
-}
-
-void UbContext::attachPooledSendPool(std::shared_ptr<SendJettyPool> pool) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    pooled_send_pool_ = std::move(pool);
-}
-
-void UbContext::attachDrainController(
-    std::shared_ptr<JettyDrainController> controller) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    drain_controller_ = std::move(controller);
 }
 
 Status UbContext::shutdownLocked() {
@@ -162,73 +98,7 @@ Status UbContext::shutdownLocked() {
     }
     state_.store(State::kDraining, std::memory_order_release);
 
-    // Stop, drain and detach the legacy send-Jetty pool (when attached) before
-    // the JFCs are closed so no Jetty outlives its parent JFC (C12 / G-02).
-    // beginStop freezes new leases; drain deletes pending members; detach drops
-    // the pool's strong Context/JFC references so closeContext()/JFC close can
-    // succeed even while an external owner still holds the pool shared_ptr
-    // (releaseTypedHandle requires use_count()==1).
     Status first_error = Status::OK();
-    if (jetty_pool_) {
-        jetty_pool_->beginStop();
-        auto status = jetty_pool_->drain();
-        if (!status.ok()) {
-            // A pending Jetty must be deleted before its parent JFC closes.
-            // Keep the pool attached and let the next shutdown retry drain it;
-            // do not close JFCs/Context yet.
-            return status;
-        }
-        jetty_pool_->detach();
-    }
-    // Drain the pooled RM send pool (when attached) before the JFCs
-    // are closed. Idle members are deleted; quarantined members get one
-    // deletion attempt and otherwise keep their budget and owner.
-    if (pooled_send_pool_) {
-        pooled_send_pool_->beginStop();
-        auto status = pooled_send_pool_->drainIdle();
-        // A timed-out shutdown still owns this Context/JFC graph. Nothing
-        // below may close those parents while its task is using them.
-        if (!status.ok()) return status;
-    }
-    // Every endpoint released its references during endpoint-store teardown;
-    // this is the last chance to prove destruction of a target whose unimport
-    // previously failed. A remaining failure keeps the context reviewable.
-    if (target_registry_) {
-        auto status = target_registry_->drainRetained();
-        if (!status.ok() && first_error.ok()) first_error = std::move(status);
-    }
-    // Retire every v3 shared import (C04) before the JFCs close. Endpoints
-    // already dropped their references during endpoint store teardown, so a
-    // last-reference import is unimported here; an unproven failure stays
-    // retained inside the registry.
-    if (imported_target_registry_) {
-        const auto imports = imported_target_registry_->snapshot();
-        for (const auto& entry : imports.entries) {
-            if (entry.retired) continue;
-            (void)imported_target_registry_->retireImport(entry.key);
-        }
-        imported_target_registry_.reset();
-    }
-    // Retire every receive-side shared target (C04 / C05.1) before the JFCs
-    // close. Endpoints have already dropped their references during endpoint
-    // store teardown, so a last-reference target is destroyed here; a failed
-    // destruction keeps its node quota slot charged inside the registry.
-    if (local_target_registry_) {
-        const auto targets = local_target_registry_->snapshot();
-        for (const auto& entry : targets.entries) {
-            if (entry.retired) continue;
-            auto status = local_target_registry_->retirePortTarget(
-                entry.port_id, entry.target_epoch);
-            if (!status.ok() && first_error.ok()) first_error = std::move(status);
-        }
-        const Status drained = local_target_registry_->drainRetained();
-        if (!drained.ok()) return drained;
-        if (!local_target_registry_->snapshot().entries.empty()) {
-            return Status::TooManyRequests(
-                "receive targets still have live references at shutdown");
-        }
-        local_target_registry_.reset();
-    }
     for (size_t index = jfcs_.size(); index > 0;) {
         --index;
         auto& jfc = jfcs_[index];
@@ -277,28 +147,6 @@ std::shared_ptr<UbJfc> UbContext::jfc(size_t index) const {
     return jfcs_[index % jfcs_.size()];
 }
 
-void UbContext::setJettyOptions(JettyOptions options) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    jetty_options_ = options;
-}
-
-std::optional<JettyOptions> UbContext::jettyOptions() const {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    return jetty_options_;
-}
-
-void UbContext::attachLocalPortTargetRegistry(
-    std::shared_ptr<UbLocalPortTargetRegistry> registry) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    local_target_registry_ = std::move(registry);
-}
-
-void UbContext::attachImportedTargetRegistry(
-    std::shared_ptr<UbImportedTargetRegistry> registry) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    imported_target_registry_ = std::move(registry);
-}
-
 void UbContext::addInflight(uint64_t bytes) noexcept {
     inflight_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     outstanding_wrs_.fetch_add(1, std::memory_order_relaxed);
@@ -327,11 +175,6 @@ void UbContext::completeFailureCleanup() noexcept {
     if (state_.load(std::memory_order_relaxed) == State::kFailed) {
         failure_cleanup_complete_ = true;
     }
-}
-
-bool UbContext::failureCleanupComplete() const noexcept {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    return failure_cleanup_complete_;
 }
 
 bool UbContext::recordPollSuccess(size_t jfc_index,

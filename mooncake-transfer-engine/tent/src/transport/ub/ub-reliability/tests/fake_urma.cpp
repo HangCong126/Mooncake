@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "fake_urma.h"
+#include <cstring>
 #include <utility>
 
 namespace fake {
@@ -104,7 +105,17 @@ int urma_post_jetty_send_wr(urma_jetty_t* q, urma_jfs_wr_t* wr,
                             urma_jfs_wr_t** bad) {
     state.calls.push_back(
         {q->urma_ctx->eid_index, wr->user_ctx, *wr, {}, false, false, q});
-    return submit(wr, bad);
+    int rc = submit(wr, bad);
+    if (!rc && state.loopback &&
+        (wr->opcode == URMA_OPC_READ || wr->opcode == URMA_OPC_WRITE)) {
+        const auto& src = *wr->rw.src.sge;
+        const auto& dst = *wr->rw.dst.sge;
+        std::memmove(reinterpret_cast<void*>(dst.addr),
+                     reinterpret_cast<const void*>(src.addr), src.len);
+        state.lengths.push_back(src.len);
+        state.finish(state.calls.size() - 1, src.len);
+    }
+    return rc;
 }
 int urma_post_jetty_recv_wr(urma_jetty_t* q, urma_jfr_wr_t* wr,
                             urma_jfr_wr_t** bad) {

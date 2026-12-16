@@ -41,6 +41,52 @@
         if (!status.ok()) return status; \
     } while (0)
 
+#ifdef USE_CUDA
+#include <glog/logging.h>
+
+#define CHECK_CUDA(call)                                                      \
+    do {                                                                      \
+        auto err = call;                                                      \
+        if (err != cudaSuccess) {                                             \
+            auto _msg = std::string(#call) + ": " + cudaGetErrorString(err) + \
+                        LOC_MARK;                                             \
+            LOG(ERROR) << "CUDA error: " << _msg;                             \
+            return Status::InternalError(std::move(_msg));                    \
+        }                                                                     \
+    } while (0)
+
+#define CHECK_CU(call)                                       \
+    do {                                                     \
+        auto err = call;                                     \
+        if (err != CUDA_SUCCESS) {                           \
+            auto _msg = std::string(#call) + ": cuResult " + \
+                        std::to_string(err) + LOC_MARK;      \
+            LOG(ERROR) << "CUDA driver error: " << _msg;     \
+            return Status::InternalError(std::move(_msg));   \
+        }                                                    \
+    } while (0)
+#endif
+
+#ifdef USE_HIP
+#define CHECK_HIP(call)                                                      \
+    do {                                                                     \
+        auto err = call;                                                     \
+        if (err != hipSuccess)                                               \
+            return Status::InternalError(std::string(#call) + ": " +         \
+                                         hipGetErrorString(err) + LOC_MARK); \
+    } while (0)
+#endif
+
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
+#define CHECK_ASCEND(call)                                                \
+    do {                                                                  \
+        aclError err = call;                                              \
+        if (err != ACL_SUCCESS)                                           \
+            return Status::InternalError(std::string(#call) + " ret : " + \
+                                         std::to_string(err) + LOC_MARK); \
+    } while (0)
+#endif
+
 namespace mooncake {
 namespace tent {
 class Status final {
@@ -56,11 +102,6 @@ class Status final {
         kInvalidEntry = 5,
         kInvalidMetadataType = 6,
         kNeedsRefreshCache = 7,
-        // The peer presented a bootstrap that cannot be merged with the
-        // incumbent: either the same incarnation published different content,
-        // or a newer generation arrived. The caller should retire the
-        // incumbent and retry once with a fresh endpoint.
-        kAlreadyExists = 8,
 
         kRdmaError = 100,
         kCudaError = 101,
@@ -119,7 +160,6 @@ class Status final {
     TYPE_CHECK(InvalidEntry);
     TYPE_CHECK(InvalidMetadataType);
     TYPE_CHECK(NeedsRefreshCache);
-    TYPE_CHECK(AlreadyExists);
 
     TYPE_CHECK(RdmaError);
     TYPE_CHECK(CudaError);
@@ -194,51 +234,5 @@ std::ostream& operator<<(std::ostream& os, const Status& s);
 
 }  // namespace tent
 }  // namespace mooncake
-
-#ifdef USE_CUDA
-#include <glog/logging.h>
-
-#define CHECK_CUDA(call)                                                      \
-    do {                                                                      \
-        auto err = call;                                                      \
-        if (err != cudaSuccess) {                                             \
-            auto _msg = std::string(#call) + ": " + cudaGetErrorString(err) + \
-                        LOC_MARK;                                             \
-            LOG(ERROR) << "CUDA error: " << _msg;                             \
-            return Status::InternalError(std::move(_msg));                    \
-        }                                                                     \
-    } while (0)
-
-#define CHECK_CU(call)                                       \
-    do {                                                     \
-        auto err = call;                                     \
-        if (err != CUDA_SUCCESS) {                           \
-            auto _msg = std::string(#call) + ": cuResult " + \
-                        std::to_string(err) + LOC_MARK;      \
-            LOG(ERROR) << "CUDA driver error: " << _msg;     \
-            return Status::InternalError(std::move(_msg));   \
-        }                                                    \
-    } while (0)
-#endif
-
-#ifdef USE_HIP
-#define CHECK_HIP(call)                                                      \
-    do {                                                                     \
-        auto err = call;                                                     \
-        if (err != hipSuccess)                                               \
-            return Status::InternalError(std::string(#call) + ": " +         \
-                                         hipGetErrorString(err) + LOC_MARK); \
-    } while (0)
-#endif
-
-#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
-#define CHECK_ASCEND(call)                                                \
-    do {                                                                  \
-        aclError err = call;                                              \
-        if (err != ACL_SUCCESS)                                           \
-            return Status::InternalError(std::string(#call) + " ret : " + \
-                                         std::to_string(err) + LOC_MARK); \
-    } while (0)
-#endif
 
 #endif  // TENT_STATUS_H

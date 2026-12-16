@@ -397,53 +397,9 @@ TEST(TopologyTest, UbDeviceAttributesRoundTripThroughJson) {
     EXPECT_EQ(round_tripped->device_attrs, ub.device_attrs);
 }
 
-UbBootstrapDesc makeRmBootstrapV2() {
-    UbBootstrapDesc desc;
-    desc.protocol_version = 2;
-    desc.segment_name = "peer-segment";
-    desc.local_nic_path = "peer/ub:udma0:eid0";
-    desc.peer_nic_path = "local/ub:udma1:eid0";
-    desc.local_device_name = "udma0";
-    desc.local_device_id = 7;
-    desc.local_eid_index = 0;
-    desc.local_eid = "0001:0000:0000:0000:0000:0000:0000:0000";
-    desc.endpoint_generation = 11;
-    desc.segment_generation = 12;
-
-    UbRemoteTargetProfile profile;
-    profile.trans_mode = ub::kUrmaTransportModeRm;
-    profile.target_type = ub::kUrmaTargetTypeJetty;
-    profile.tp_type = ub::kUrmaTpTypeRtp;
-
-    UbRmTargetDescriptor target;
-    target.target_identity = "node-a/P0/epoch9";
-    target.eid = desc.local_eid;
-    target.uasid = 0;
-    target.id = 41;
-    target.target_epoch = 9;
-    target.profile = profile;
-    target.urma_api_version = 1;
-    target.urma_abi_size = 2;
-    target.descriptor = "A1B2";
-
-    UbRmBootstrapDesc rm;
-    rm.transport_mode = "RM";
-    rm.device_kind = "PHYSICAL";
-    rm.physical_device_identity = "/dev/uburma/udma0#0001";
-    rm.node_incarnation = 13;
-    rm.context_incarnation = 14;
-    rm.topology_epoch = 15;
-    rm.transport_modes = 3;
-    rm.provider_capabilities = {"read", "write", "rm"};
-    rm.targets = {target};
-    rm.probe_target_map = {{"P0", {target.target_identity}}};
-    desc.rm = std::move(rm);
-    return desc;
-}
-
 TEST(ControlPlaneTest, UbBootstrapJsonRoundTripsNativeIdentity) {
     UbBootstrapDesc source;
-    source.protocol_version = 1;
+    source.protocol_version = UbBootstrapDesc::kProtocolVersion;
     source.segment_name = "peer-segment";
     source.local_nic_path = "local/ub-device-0/eid-2";
     source.peer_nic_path = "peer/ub-device-1/eid-3";
@@ -453,6 +409,8 @@ TEST(ControlPlaneTest, UbBootstrapJsonRoundTripsNativeIdentity) {
     source.local_eid = "e1:02:03:04:05:06:07:08";
     source.jetty_ids = {11, 12};
     source.jetty_uasids = {21, 22};
+    source.jetty_contexts = {"context-11", "context-12"};
+    source.trans_mode = "RM";
     source.endpoint_generation = 41;
     source.segment_generation = 42;
     source.capabilities = {"read", "write"};
@@ -469,6 +427,8 @@ TEST(ControlPlaneTest, UbBootstrapJsonRoundTripsNativeIdentity) {
     EXPECT_EQ(parsed.local_eid, source.local_eid);
     EXPECT_EQ(parsed.jetty_ids, source.jetty_ids);
     EXPECT_EQ(parsed.jetty_uasids, source.jetty_uasids);
+    EXPECT_EQ(parsed.jetty_contexts, source.jetty_contexts);
+    EXPECT_EQ(parsed.trans_mode, source.trans_mode);
     EXPECT_EQ(parsed.endpoint_generation, source.endpoint_generation);
     EXPECT_EQ(parsed.segment_generation, source.segment_generation);
     EXPECT_EQ(parsed.capabilities, source.capabilities);
@@ -476,8 +436,10 @@ TEST(ControlPlaneTest, UbBootstrapJsonRoundTripsNativeIdentity) {
 }
 
 TEST(ControlPlaneTest, UbBootstrapJsonDefaultsOptionalFields) {
-    const auto parsed = json{{"protocol_version", 1}}.get<UbBootstrapDesc>();
-    EXPECT_EQ(parsed.protocol_version, 1u);
+    const auto parsed =
+        json{{"protocol_version", UbBootstrapDesc::kProtocolVersion}}
+            .get<UbBootstrapDesc>();
+    EXPECT_EQ(parsed.protocol_version, UbBootstrapDesc::kProtocolVersion);
     EXPECT_TRUE(parsed.segment_name.empty());
     EXPECT_TRUE(parsed.local_nic_path.empty());
     EXPECT_TRUE(parsed.peer_nic_path.empty());
@@ -487,6 +449,8 @@ TEST(ControlPlaneTest, UbBootstrapJsonDefaultsOptionalFields) {
     EXPECT_TRUE(parsed.local_eid.empty());
     EXPECT_TRUE(parsed.jetty_ids.empty());
     EXPECT_TRUE(parsed.jetty_uasids.empty());
+    EXPECT_TRUE(parsed.jetty_contexts.empty());
+    EXPECT_TRUE(parsed.trans_mode.empty());
     EXPECT_EQ(parsed.endpoint_generation, 0u);
     EXPECT_EQ(parsed.segment_generation, 0u);
     EXPECT_TRUE(parsed.capabilities.empty());
@@ -496,154 +460,9 @@ TEST(ControlPlaneTest, UbBootstrapJsonDefaultsOptionalFields) {
 TEST(ControlPlaneTest, UbBootstrapJsonRejectsMissingOrUnknownVersion) {
     EXPECT_THROW((void)json::object().get<UbBootstrapDesc>(),
                  std::invalid_argument);
-    const json unknown_version{{"protocol_version", 3}};
+    const json unknown_version{{"protocol_version", 1}};
     EXPECT_THROW((void)unknown_version.get<UbBootstrapDesc>(),
                  std::invalid_argument);
-}
-
-TEST(ControlPlaneTest, UbBootstrapV1JsonDoesNotLeakV2Fields) {
-    UbBootstrapDesc source;
-    source.protocol_version = 1;
-    source.segment_name = "legacy";
-    const json wire = json(source);
-    EXPECT_FALSE(wire.contains("rm"));
-    EXPECT_TRUE(wire.contains("jetty_ids"));
-    EXPECT_TRUE(wire.contains("jetty_uasids"));
-    EXPECT_EQ(wire.get<UbBootstrapDesc>().rm, std::nullopt);
-}
-
-TEST(ControlPlaneTest, UbBootstrapV2JsonRoundTripsStructuredRmIdentity) {
-    const auto source = makeRmBootstrapV2();
-    const json wire = json(source);
-    EXPECT_EQ(wire["protocol_version"], 2);
-    EXPECT_FALSE(wire.contains("jetty_ids"));
-    EXPECT_FALSE(wire.contains("jetty_uasids"));
-    EXPECT_EQ(wire["rm"]["targets"][0]["uasid"], 0);
-    EXPECT_EQ(wire["rm"]["targets"][0]["profile"]["trans_mode"], 1);
-    EXPECT_EQ(wire["rm"]["targets"][0]["profile"]["target_type"], 1);
-    EXPECT_EQ(wire["rm"]["targets"][0]["profile"]["tp_type"], 0);
-
-    const auto parsed = wire.get<UbBootstrapDesc>();
-    ASSERT_TRUE(parsed.rm.has_value());
-    EXPECT_EQ(parsed.protocol_version, 2);
-    EXPECT_EQ(parsed.rm->transport_mode, "RM");
-    EXPECT_EQ(parsed.rm->targets[0].target_identity,
-              source.rm->targets[0].target_identity);
-    EXPECT_EQ(parsed.rm->targets[0].uasid, 0U);
-    EXPECT_EQ(parsed.rm->probe_target_map, source.rm->probe_target_map);
-    EXPECT_EQ(json(parsed), wire);
-}
-
-TEST(ControlPlaneTest, UbBootstrapV2JsonRequiresEveryMandatoryField) {
-    const auto source = makeRmBootstrapV2();
-    const std::vector<std::string> common_fields = {
-        "segment_name",      "local_nic_path",      "peer_nic_path",
-        "local_device_name", "local_device_id",     "local_eid_index",
-        "local_eid",         "endpoint_generation", "segment_generation"};
-    for (const auto& field : common_fields) {
-        json wire = json(source);
-        wire.erase(field);
-        EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), json::out_of_range)
-            << field;
-    }
-
-    const std::vector<std::string> rm_fields = {
-        "transport_mode",   "device_kind",           "physical_device_identity",
-        "node_incarnation", "context_incarnation",   "topology_epoch",
-        "transport_modes",  "provider_capabilities", "targets",
-        "probe_target_map"};
-    for (const auto& field : rm_fields) {
-        json wire = json(source);
-        wire["rm"].erase(field);
-        EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), json::out_of_range)
-            << field;
-    }
-
-    const std::vector<std::string> target_fields = {
-        "target_identity", "eid", "uasid", "id", "target_epoch", "profile"};
-    for (const auto& field : target_fields) {
-        json wire = json(source);
-        wire["rm"]["targets"][0].erase(field);
-        EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), json::out_of_range)
-            << field;
-    }
-
-    const std::vector<std::string> profile_fields = {"trans_mode",
-                                                     "target_type", "tp_type"};
-    for (const auto& field : profile_fields) {
-        json wire = json(source);
-        wire["rm"]["targets"][0]["profile"].erase(field);
-        EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), json::out_of_range)
-            << field;
-    }
-}
-
-TEST(ControlPlaneTest, UbBootstrapV2JsonRejectsInvalidNumericValues) {
-    const auto source = makeRmBootstrapV2();
-    json missing_rm = json(source);
-    missing_rm.erase("rm");
-    EXPECT_THROW((void)missing_rm.get<UbBootstrapDesc>(),
-                 std::invalid_argument);
-
-    json wire = json(source);
-    wire["protocol_version"] = 2.0;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["endpoint_generation"] = -1;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["node_incarnation"] = -1;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["targets"][0]["target_epoch"] = 1.5;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["targets"][0]["uasid"] = -1;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["targets"][0]["id"] = 4294967296ULL;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["targets"][0]["profile"]["tp_type"] = 1.5;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["transport_modes"] = 65536;
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["targets"][0]["profile"]["trans_mode"] = "RM";
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["targets"][0]["profile"]["target_type"] = "URMA_JETTY";
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-    wire = json(source);
-    wire["rm"]["targets"][0]["profile"]["tp_type"] = "RTP";
-    EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument);
-}
-
-TEST(ControlPlaneTest, UbBootstrapV2RejectsLocalOnlyAndLegacyProfileFields) {
-    const auto source = makeRmBootstrapV2();
-    for (const char* key :
-         {"jetty_type", "remote_jetty_type", "priority", "capabilities",
-          "capability_set", "local_capabilities", "bind_tp_type_mask", "policy",
-          "flag", "unknown_extension"}) {
-        json wire = json(source);
-        wire["rm"]["targets"][0]["profile"][key] = 1;
-        EXPECT_THROW((void)wire.get<UbBootstrapDesc>(), std::invalid_argument)
-            << key;
-    }
-}
-
-TEST(ControlPlaneTest, UbBootstrapV2ErrorEnvelopeRoundTripsWithoutRmPayload) {
-    UbBootstrapDesc source;
-    source.protocol_version = 2;
-    source.reply_msg = "malformed v2 request";
-    const json wire = json(source);
-    EXPECT_EQ(wire["protocol_version"], 2);
-    EXPECT_FALSE(wire.contains("rm"));
-    const auto parsed = wire.get<UbBootstrapDesc>();
-    EXPECT_EQ(parsed.protocol_version, 2U);
-    EXPECT_EQ(parsed.reply_msg, source.reply_msg);
-    EXPECT_FALSE(parsed.rm.has_value());
 }
 
 TEST(ControlPlaneTest, UbBootstrapRpcIdIsAppendedWithoutRenumbering) {
@@ -659,7 +478,6 @@ TEST(ControlPlaneTest, UbBootstrapRpcIdIsAppendedWithoutRenumbering) {
     EXPECT_EQ(static_cast<int>(SubscribeSegmentUpdate), 10);
     EXPECT_EQ(static_cast<int>(NotifySegmentUpdated), 11);
     EXPECT_EQ(static_cast<int>(BootstrapUb), 12);
-    EXPECT_EQ(static_cast<int>(ProbeBootstrapUb), 13);
 }
 
 // ---------------------------------------------------------------------------
@@ -1968,67 +1786,6 @@ uint64_t selectDeviceMask(TransportSelector& selector) {
     ctx.priority_level = PRIO_HIGH;
     ctx.buffer_transports = nullptr;
     return selector.select(ctx, transports).device_mask;
-}
-
-TEST(TransportSelectorTest, VirtualUbDeviceOwnsPhysicalRouting) {
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes> transports{};
-    auto ub = std::make_shared<FakeTransport>(UB);
-    ub->setDramToDram(true);
-    transports[UB] = ub;
-    auto rdma = std::make_shared<FakeTransport>(RDMA);
-    rdma->setDramToDram(true);
-    transports[RDMA] = rdma;
-    const std::vector<TransportType> registered{UB, RDMA};
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::Memory;
-    ctx.same_machine = false;
-    ctx.local_memory_type = MTYPE_CPU;
-    ctx.remote_memory_type = MTYPE_CPU;
-    ctx.transfer_size = 4096;
-    ctx.priority_level = PRIO_HIGH;
-    ctx.buffer_transports = &registered;
-
-    auto config = [](const std::vector<std::string>& devices) {
-        auto conf = std::make_shared<Config>();
-        json policy = {{"name", "ub_or_rdma"},
-                       {"segment_type", "memory"},
-                       {"transports", {"ub", "rdma"}},
-                       {"devices", devices}};
-        conf->set("policy", json::array({policy}));
-        return conf;
-    };
-    auto topology = topologyWithNics(2);
-    Topology::NicEntry bonded_nic;
-    bonded_nic.name = "bonding0";
-    bonded_nic.type = Topology::NIC_UB;
-    topology->nic_list_.push_back(std::move(bonded_nic));
-    TransportSelector shared(config({"reliable_dev", "mlx5_1"}));
-    shared.setTopology(topology, "reliable_dev");
-    const auto virtual_path = shared.select(ctx, transports);
-    EXPECT_EQ(virtual_path.transport, UB);
-    EXPECT_EQ(virtual_path.device_mask, ~0ULL);
-    const auto rdma_path = shared.select(ctx, transports, 1);
-    EXPECT_EQ(rdma_path.transport, RDMA);
-    EXPECT_EQ(rdma_path.device_mask, 1ULL << 1);
-    EXPECT_EQ(shared.select(ctx, transports, 0, UB).transport, UB);
-    EXPECT_EQ(shared.select(ctx, transports, 1, UB).transport, RDMA);
-    ub->setDramToDram(false);
-    EXPECT_EQ(shared.select(ctx, transports, 0, UB).transport, UNSPEC);
-    EXPECT_EQ(shared.select(ctx, transports).transport, RDMA);
-    ub->setDramToDram(true);
-
-    TransportSelector bonding(config({"bonding0"}));
-    bonding.setTopology(topology);
-    const auto legacy_path = bonding.select(ctx, transports);
-    EXPECT_EQ(legacy_path.transport, UB);
-    EXPECT_EQ(legacy_path.device_mask, 1ULL << 2);
-    bonding.setTopology(topology, "reliable_dev");
-    EXPECT_NE(bonding.select(ctx, transports).transport, UB);
-    EXPECT_EQ(bonding.select(ctx, transports, 0, UB).transport, UNSPEC);
-
-    TransportSelector unpinned(config({}));
-    unpinned.setTopology(topology, "reliable_dev");
-    EXPECT_EQ(unpinned.select(ctx, transports).transport, UB);
 }
 
 TEST(TransportSelectorTest, DeviceMaskResolvesNamedNics) {

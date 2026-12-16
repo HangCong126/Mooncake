@@ -258,8 +258,8 @@ ErrorCode ValidatePublishedConfig(
         }
         uint64_t total_slots = 0;
         for (const auto& [segment_id, slots] : member_slots)
-            total_slots +=
-                std::min<uint64_t>(slots, partition.initial_vsegment_count);
+            total_slots += std::min<uint64_t>(slots,
+                                              partition.initial_vsegment_count);
         const uint64_t required_slots =
             static_cast<uint64_t>(partition.initial_vsegment_count) *
             layout.member_count;
@@ -449,8 +449,9 @@ ErrorCode ValidateQuotaSnapshot(
             static_cast<uint64_t>(profile->second.initial_vsegment_count) *
             profile->second.member_count;
         if (total_slots < required_slots)
-            return Invalid("quota member slots " + std::to_string(total_slots) +
-                               " < required " + std::to_string(required_slots) +
+            return Invalid("quota member slots " +
+                               std::to_string(total_slots) + " < required " +
+                               std::to_string(required_slots) +
                                " for initial vsegments",
                            detail);
     }
@@ -585,7 +586,7 @@ VSegmentAllocationResult PartitionQuotaAllocator::Allocate(
 
     // 随机选取 member_count 个不同成员（部分 Fisher-Yates 洗牌下标，等概率
     // 无偏）；随后把选中的下标排回 quota 声明顺序，保持视图成员顺序确定
-    // （checksum、视图比较与既有测试都依赖稳定的成员顺序）。
+    //（checksum、视图比较与既有测试都依赖稳定的成员顺序）。
     std::vector<size_t> indices(eligible.size());
     std::iota(indices.begin(), indices.end(), 0);
     for (size_t i = 0; i < profile.member_count; ++i) {

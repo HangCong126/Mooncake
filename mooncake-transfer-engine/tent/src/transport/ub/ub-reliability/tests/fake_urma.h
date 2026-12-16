@@ -21,6 +21,8 @@ struct Call {
     urma_jetty_t* jetty{};
 };
 struct State {
+    bool loopback{};
+    std::vector<uint32_t> lengths;
     int live{}, flushes{}, fail_registration{}, fail_create{};
     int reject{}, unknown{}, poll_error{};
     std::vector<Call> calls;

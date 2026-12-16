@@ -334,26 +334,24 @@ TEST(RuntimeQueueDispatch, RejectsEmptyDispatchWindowConfig) {
     EXPECT_FALSE(byte_window_engine.available());
 }
 
-void checkSingleOwnerDispatchWindow(TransferStatusEnum first_terminal) {
-    constexpr size_t kReqLen = 4096;
-    std::vector<uint8_t> buffer(kReqLen * 2, 0x22);
+TEST(RuntimeQueueDispatch, DispatchesOnlyOneWindowOnSubmit) {
     auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
     TransferEngineImpl engine(cfg);
     ASSERT_TRUE(engine.available());
 
     std::atomic<bool> complete_first{false};
     auto fake_rdma = std::make_shared<FakeTransport>(
-        RDMA, [&complete_first, &buffer, first_terminal](const Request& request, int) {
+        RDMA, [&complete_first](const Request& request, int) {
             if (!complete_first.load()) {
                 return TransferStatus{TransferStatusEnum::PENDING, 0};
             }
-            if (request.source == buffer.data() && first_terminal == TIMEOUT) {
-                return TransferStatus{TIMEOUT, 0};
-            }
-            return TransferStatus{COMPLETED, request.length};
+            return TransferStatus{TransferStatusEnum::COMPLETED,
+                                  request.length};
         });
     installFakeRdma(engine, fake_rdma);
 
+    constexpr size_t kReqLen = 4096;
+    std::vector<uint8_t> buffer(kReqLen * 2, 0x22);
     ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
 
     BatchID batch = engine.allocateBatch(2);
@@ -371,7 +369,7 @@ void checkSingleOwnerDispatchWindow(TransferStatusEnum first_terminal) {
 
     TransferStatus first{};
     ASSERT_TRUE(engine.getTransferStatus(batch, 0, first).ok());
-    EXPECT_EQ(first.s, first_terminal);
+    EXPECT_EQ(first.s, TransferStatusEnum::COMPLETED);
     EXPECT_EQ(fake_rdma->submit_calls.load(), 2);
 
     TransferStatus second{};
@@ -381,14 +379,6 @@ void checkSingleOwnerDispatchWindow(TransferStatusEnum first_terminal) {
     EXPECT_TRUE(engine.freeBatch(batch).ok());
     EXPECT_TRUE(
         engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
-}
-
-TEST(RuntimeQueueDispatch, DispatchesOnlyOneWindowOnSubmit) {
-    checkSingleOwnerDispatchWindow(COMPLETED);
-}
-
-TEST(RuntimeQueueDispatch, TimeoutReleasesWindowAndDispatchesNextWrite) {
-    checkSingleOwnerDispatchWindow(TIMEOUT);
 }
 
 TEST(RuntimeQueueDispatch, KeepsDispatchWindowUntilOwnerIsTerminal) {

@@ -1,0 +1,241 @@
+// Copyright 2026 KVCache.AI
+// SPDX-License-Identifier: Apache-2.0
+
+#include "adapter.h"
+#include "../tests/fake_urma.h"
+
+#include <gtest/gtest.h>
+#include <array>
+#include <thread>
+
+#include "tent/runtime/segment_manager.h"
+#include "tent/runtime/segment_registry.h"
+#include "tent/transport/ub/topology_attrs.h"
+#include "tent/transport/ub/ub_transport.h"
+
+namespace mooncake::tent::ub {
+namespace {
+
+DeviceInfo logicalNic() {
+    DeviceInfo info;
+    info.topology_name = "ub:reliable_dev:eid0";
+    info.native_device_name = "reliable_dev";
+    info.native_device_path = "/fake/reliable_dev";
+    info.eid = "0001:0000:0000:0000:0000:0000:0000:0000";
+    info.active = true;
+    info.capabilities.max_jfc = 4;
+    info.capabilities.max_jetty = 64;
+    return info;
+}
+
+std::shared_ptr<UrmaAdapter> reliableAdapter(
+    ub_reliability::Options options = {}) {
+    std::vector<ub_reliability::Rail> rails(2);
+    uint32_t id = 0;
+    for (auto& r : rails) {
+        r.id = ++id;
+        r.context = std::make_shared<urma_context_t>();
+        r.context->eid_index = id;
+        r.jfc.depth = r.jfr.depth = r.jetty.jfs_cfg.depth = 64;
+        r.jfr.max_sge = r.jetty.jfs_cfg.max_sge = 1;
+        r.jfr.trans_mode = r.jetty.jfs_cfg.trans_mode = URMA_TM_RM;
+    }
+    return ub_reliability::makeTentAdapter(logicalNic(), std::move(rails),
+                                           std::move(options));
+}
+
+class ReliableTransport : public ::testing::TestWithParam<bool> {};
+
+TEST_P(ReliableTransport, TransportSplitsReadWriteAndAggregatesShortTail) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    fake::state.loopback = true;
+    // Only a proven zero-acceptance error may be retried on the other rail.
+    if (GetParam()) fake::state.reject = EIO;
+    auto topology = std::make_shared<Topology>();
+    Topology::NicEntry nic{.name = logicalNic().topology_name,
+                           .pci_bus_id = "0000:00:00.0",
+                           .type = Topology::NIC_UB,
+                           .numa_node = 0};
+    encodeTopologyDeviceAttributes(logicalNic(), 0, nic.device_attrs);
+    topology->nic_list_.push_back(std::move(nic));
+    Topology::MemEntry memory;
+    memory.name = kWildcardLocation;
+    memory.type = Topology::MEM_HOST;
+    memory.numa_node = -1;
+    memory.device_list[0].push_back(0);
+    topology->mem_list_.push_back(std::move(memory));
+    auto control = std::make_shared<ControlService>("p2p", "", nullptr);
+    uint16_t port = 0;
+    ASSERT_TRUE(control->start(port).ok());
+    std::string name = "127.0.0.1:" + std::to_string(port);
+    ASSERT_TRUE(control->segmentManager()
+                    .updateLocal([&](SegmentDesc& seg) {
+                        seg.name = seg.rpc_server_addr = name;
+                        seg.machine_id = "local";
+                        seg.type = SegmentType::Memory;
+                        seg.detail = MemorySegmentDesc{};
+                        std::get<MemorySegmentDesc>(seg.detail).topology =
+                            *topology;
+                        return Status::OK();
+                    })
+                    .ok());
+
+    auto config = std::make_shared<Config>();
+    config->set("transports/ub/enable", true);
+    config->set("transports/ub/trans_mode", "RM");
+    config->set("transports/ub/worker_count", 1);
+    config->set("transports/ub/poller_count", 1);
+    config->set("transports/ub/jfc_per_context", 2);
+    config->set("transports/ub/jetty_per_endpoint", 2);
+    config->set("transports/ub/max_endpoints", 16);
+    config->set("transports/ub/slice_size", 16);
+    config->set("transports/ub/max_slices_per_task", 3);
+    std::array<char, 40> src{}, dst{};
+    for (size_t i = 0; i < src.size(); ++i) src[i] = char(i + 1);
+    const auto expected = src;
+    UbTransport transport(reliableAdapter());
+    auto status = transport.install(name, control, topology, config);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<BufferDesc> buffers(2);
+    buffers[0].addr = reinterpret_cast<uint64_t>(src.data());
+    buffers[1].addr = reinterpret_cast<uint64_t>(dst.data());
+    for (auto& buf : buffers) {
+        buf.length = src.size();
+        buf.location = kWildcardLocation;
+    }
+    MemoryOptions opts;
+    opts.perm = kGlobalReadWrite;
+    ASSERT_TRUE(transport.addMemoryBuffer(buffers, opts).ok());
+    ASSERT_TRUE(control->segmentManager()
+                    .updateLocal([&](SegmentDesc& seg) {
+                        std::get<MemorySegmentDesc>(seg.detail).buffers =
+                            buffers;
+                        return Status::OK();
+                    })
+                    .ok());
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 2).ok());
+    Request req{Request::WRITE, src.data(), LOCAL_SEGMENT_ID, buffers[1].addr,
+                src.size()};
+    for (int i = 0; i < 2; ++i) {
+        if (i) {
+            src.fill(0);
+            req.opcode = Request::READ;
+        }
+        ASSERT_TRUE(transport.submitTransferTasks(batch, {req}).ok());
+        TransferStatus result{PENDING, 0};
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (result.s == PENDING &&
+               std::chrono::steady_clock::now() < deadline) {
+            ASSERT_TRUE(transport.getTransferStatus(batch, i, result).ok());
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(result.s, COMPLETED);
+        EXPECT_EQ(result.transferred_bytes, src.size());
+        EXPECT_EQ(dst, expected);
+        EXPECT_EQ(src, expected);
+    }
+    EXPECT_EQ(batch->size(), 2u);
+    EXPECT_TRUE(transport.freeSubBatch(batch).ok());
+    EXPECT_TRUE(transport.uninstall().ok());
+    control.reset();
+    const size_t skipped = GetParam() ? 1 : 0;
+    ASSERT_EQ(fake::state.calls.size(), 6u + skipped);
+    ASSERT_EQ(fake::state.lengths.size(), 6u);
+    EXPECT_EQ(fake::state.calls.front().rail, 1u);
+    for (size_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(fake::state.calls[i + skipped].rail, GetParam() ? 2u : 1u);
+        EXPECT_EQ(fake::state.calls[i + skipped].tx.opcode,
+                  i < 3 ? URMA_OPC_WRITE : URMA_OPC_READ);
+        EXPECT_EQ(fake::state.lengths[i], i % 3 == 2 ? 8 : 16);
+    }
+    EXPECT_EQ(fake::state.live, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(Rails, ReliableTransport, ::testing::Bool());
+
+class ReliableDrain : public ::testing::TestWithParam<bool> {};
+
+TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    bool fenced = false;
+    ub_reliability::Options options;
+    options.drained = [&](auto, auto*, auto*, auto*) { return fenced; };
+    if (GetParam()) fake::state.unknown = EIO;
+    auto a = reliableAdapter(std::move(options));
+    ASSERT_TRUE(a->initialize().ok());
+    ContextPtr ctx;
+    BondingOptions opts;
+    EXPECT_FALSE(a->openContext(logicalNic(), opts, ctx).ok());
+    opts.transport_mode = TransportMode::kRm;
+    ASSERT_TRUE(a->openContext(logicalNic(), opts, ctx).ok());
+    JfcPtr q, other;
+    JettyPtr j;
+    ASSERT_TRUE(a->createJfc(ctx, {}, q).ok());
+    ASSERT_TRUE(a->createJfc(ctx, {}, other).ok());
+    ASSERT_TRUE(a->createJetty(ctx, q, {}, j).ok());
+    RemoteJettyInfo peer;
+    peer.transport_mode = TransportMode::kRm;
+    ASSERT_TRUE(a->exportJettyContext(j, peer.context).ok());
+    auto bad = peer;
+    bad.context.pop_back();
+    EXPECT_FALSE(a->bindJetty(j, bad).ok());
+    ASSERT_TRUE(a->bindJetty(j, peer).ok());
+    WorkRequest wr;
+    wr.operation = Operation::WRITE;
+    wr.token = 81;
+    wr.length = 32;
+    wr.local_address = wr.remote_address = 4096;
+    ASSERT_TRUE(
+        a->registerLocalSegment(ctx, 4096, 128, {}, wr.local_segment).ok());
+    auto desc = wr.local_segment->descriptor();
+    auto wrong = desc;
+    wrong.hex[0] = 'Z';
+    EXPECT_FALSE(
+        a->importRemoteSegment(ctx, wrong, {}, wr.remote_segment).ok());
+    ASSERT_TRUE(a->importRemoteSegment(ctx, desc, {}, wr.remote_segment).ok());
+    size_t accepted{};
+    // The second WR repeats a live TENT token.
+    EXPECT_FALSE(a->post(j, {wr, wr}, accepted).ok());
+    EXPECT_EQ(accepted, 1u);
+    std::vector<Completion> out;
+    EXPECT_FALSE(a->quiesceJetty(j, 1, out).ok());
+    EXPECT_TRUE(out.empty());
+    EXPECT_FALSE(a->unbindJetty(j).ok());
+    EXPECT_FALSE(a->unregisterLocalSegment(wr.local_segment).ok());
+    EXPECT_FALSE(a->post(j, {wr}, accepted).ok());
+    EXPECT_EQ(accepted, 0u);
+    ASSERT_EQ(fake::state.calls.size(), 1u);
+    if (GetParam()) {
+        fenced = true;
+    } else {
+        fake::state.finish(0, 32);
+    }
+    ASSERT_TRUE(a->poll(other, 1, out).ok());
+    EXPECT_TRUE(out.empty());
+    ASSERT_TRUE(a->quiesceJetty(j, 10, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].token, wr.token);
+    EXPECT_EQ(out[0].local_jetty_id, j->id());
+    EXPECT_EQ(out[0].category, GetParam() ? CompletionCategory::ENDPOINT_ERROR
+                                          : CompletionCategory::SUCCESS);
+    EXPECT_EQ(fake::state.calls.size(), 1u);
+    ASSERT_TRUE(a->poll(q, 1, out).ok());
+    EXPECT_TRUE(out.empty());
+    EXPECT_TRUE(a->unimportRemoteSegment(wr.remote_segment).ok());
+    EXPECT_TRUE(a->unregisterLocalSegment(wr.local_segment).ok());
+    EXPECT_TRUE(a->unbindJetty(j).ok());
+    EXPECT_TRUE(a->deleteJetty(j).ok());
+    EXPECT_TRUE(a->deleteJfc(q).ok());
+    EXPECT_TRUE(a->deleteJfc(other).ok());
+    EXPECT_TRUE(a->closeContext(ctx).ok());
+    EXPECT_TRUE(a->shutdown().ok());
+    EXPECT_EQ(fake::state.live, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(Evidence, ReliableDrain, ::testing::Bool());
+}  // namespace
+}  // namespace mooncake::tent::ub

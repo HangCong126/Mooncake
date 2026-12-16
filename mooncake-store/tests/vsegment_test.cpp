@@ -627,13 +627,13 @@ TEST(VSegmentConfigTest, PublishedConfigCountsMemberSlots) {
     EXPECT_NE(detail.find("member slots"), std::string::npos);
 
     // 单段 1024B：floor 槽数 4，但段级槽数封顶 N=2 → 2 槽 < 4 → 拒绝
-    // （单 vsegment 需 2 个不同成员段，无法全落在一个段上）。
+    //（单 vsegment 需 2 个不同成员段，无法全落在一个段上）。
     config.quotas = {{"segment-x", 0, 1024}};
-    EXPECT_EQ(
-        ValidatePublishedConfig(
-            {profile}, {config},
-            {{"segment-x", 1024, 0, 8, "DRAM", true, true, ""}}, {}, &detail),
-        ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(ValidatePublishedConfig(
+                  {profile}, {config},
+                  {{"segment-x", 1024, 0, 8, "DRAM", true, true, ""}}, {},
+                  &detail),
+              ErrorCode::INVALID_PARAMS);
     EXPECT_NE(detail.find("member slots"), std::string::npos);
 }
 
@@ -655,7 +655,8 @@ TEST(VSegmentConfigTest, QuotaSnapshotCountsMemberSlots) {
         segments.push_back({id, 256, 0, 8, "DRAM", true, true, ""});
     }
     snapshot.quotas = {{"partition-1", "default", "DRAM", extents}};
-    EXPECT_EQ(ValidateQuotaSnapshot(snapshot, segments), ErrorCode::OK);
+    EXPECT_EQ(ValidateQuotaSnapshot(snapshot, segments),
+              ErrorCode::OK);
 
     // 3 槽 < 4 → 拒绝。
     snapshot.quotas.front().extents = {extents[0], extents[1], extents[2]};
@@ -1176,8 +1177,8 @@ TEST(PartitionQuotaAllocatorTest, RandomizesMemberSelectionAcrossSegments) {
     config.quotas[0].length = 4096;
     config.quotas[1].length = 4096;
     PartitionQuotaAllocator allocator(config);
-    const std::vector<std::string> quota_order = {"segment-a", "segment-b",
-                                                  "segment-c", "segment-d"};
+    const std::vector<std::string> quota_order = {
+        "segment-a", "segment-b", "segment-c", "segment-d"};
     auto rank = [&quota_order](const std::string& segment_id) {
         return static_cast<size_t>(
             std::find(quota_order.begin(), quota_order.end(), segment_id) -
@@ -2869,69 +2870,6 @@ TEST(VSegmentIntegrationTest, SizeChangingUpsertReleasesOldAndNewRanges) {
     EXPECT_EQ(full.replica.vsegment_id, original);
 }
 
-TEST(VSegmentIntegrationTest, ZeroTimeoutUpsertReusesLeasedCommittedRange) {
-    const std::string key = "vsegment-zero-timeout-upsert";
-    const auto& tenant = TenantId::Default();
-    const std::string partition_id = std::to_string(cvm::KeySlot(tenant, key));
-    PartitionPhysicalQuotaSnapshot quota;
-    quota.config_generation = 1;
-    quota.policy_digest = "policy";
-    quota.default_profile = "default";
-    quota.profile_specs = {Profile()};
-    quota.quotas = {{partition_id,
-                     "default",
-                     "DRAM",
-                     {{"segment-a", 0, 512}, {"segment-b", 0, 512}}}};
-    auto vsegments = std::make_shared<VSegmentService>(quota);
-    ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
-              ErrorCode::OK);
-    MasterServiceConfig service_config;
-    service_config.put_start_discard_timeout_sec = 0;
-    service_config.put_start_release_timeout_sec = 0;
-    service_config.default_kv_lease_ttl = 60000;
-    MasterService master(service_config);
-    master.SetVSegmentService(vsegments);
-    ReplicateConfig config;
-    UUID client = generate_uuid();
-    tl::expected<std::optional<PutStartResult>, ErrorCode> started;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        started = master.TryVSegmentPutStart(client, key, tenant, 64, config);
-        if (started && started->has_value()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    ASSERT_TRUE(started && started->has_value());
-    const auto original =
-        (**started).replicas.front().get_vsegment_descriptor();
-    ASSERT_TRUE(master.PutEnd(client, key, tenant, ReplicaType::MEMORY,
-                              (**started).operation_id));
-
-    // More replacements than the quota can hold. Each read renews the lease,
-    // so the normal replacement path would exhaust quota instead of reusing.
-    for (int iteration = 0; iteration < 32; ++iteration) {
-        ASSERT_TRUE(master.GetReplicaList(key, tenant));
-        auto update = master.UpsertStart(client, key, tenant, 64, config);
-        ASSERT_TRUE(update.has_value()) << toString(update.error());
-        ASSERT_EQ(update->size(), 1);
-        const auto& reused = update->front().get_vsegment_descriptor();
-        EXPECT_EQ(reused.vsegment_id, original.vsegment_id);
-        EXPECT_EQ(reused.logical_offset, original.logical_offset);
-        EXPECT_EQ(reused.length, original.length);
-        EXPECT_EQ(reused.operation_id, original.operation_id);
-        auto concurrent = master.UpsertStart(client, key, tenant, 64, config);
-        ASSERT_FALSE(concurrent.has_value());
-        EXPECT_EQ(concurrent.error(), ErrorCode::OBJECT_REPLICA_BUSY);
-        ASSERT_TRUE(master.UpsertEnd(client, key, tenant, ReplicaType::MEMORY));
-    }
-
-    // Revoke an in-place write must release the existing committed range.
-    ASSERT_TRUE(master.UpsertStart(client, key, tenant, 64, config));
-    ASSERT_TRUE(master.UpsertRevoke(client, key, tenant, ReplicaType::MEMORY));
-    auto full = vsegments->StartPutOwned(partition_id, "full-after-zero-upsert",
-                                         Profile().member_extent_size * 2);
-    ASSERT_TRUE(full) << full.detail;
-    EXPECT_EQ(full.replica.vsegment_id, original.vsegment_id);
-}
-
 TEST(VSegmentIntegrationTest, SameSizeUpsertRevokeReleasesCommittedRange) {
     const std::string key = "vsegment-upsert-inplace-revoke";
     const auto& tenant = TenantId::Default();
@@ -3101,14 +3039,11 @@ PartitionPhysicalQuotaSnapshot BalancedTwoProfileQuota(
     quota.policy_digest = "policy";
     quota.default_profile = "default";
     quota.profile_specs = {Profile(), alternate};
-    quota.quotas = {{"partition-1",
-                     "default",
-                     "DRAM",
-                     {{"segment-a", 0, 512}, {"segment-b", 0, 512}}},
-                    {"partition-1",
-                     "alternate",
-                     "DRAM",
-                     {{"segment-a", 512, 512}, {"segment-b", 512, 512}}}};
+    quota.quotas = {
+        {"partition-1", "default", "DRAM",
+         {{"segment-a", 0, 512}, {"segment-b", 0, 512}}},
+        {"partition-1", "alternate", "DRAM",
+         {{"segment-a", 512, 512}, {"segment-b", 512, 512}}}};
     return quota;
 }
 
@@ -3130,7 +3065,8 @@ TEST(VSegmentServiceTest, PutWithoutProfileBalancesAcrossProfiles) {
     // default(1 卷) + alternate(2 卷) 共 3 个等剩余空间候选，按剩余空间
     // 从大到小轮转：每卷恰好承载 2 笔，而非 first-fit 填满一卷再换下一卷。
     ASSERT_EQ(puts_per_vsegment.size(), 3u);
-    for (const auto& [id, count] : puts_per_vsegment) EXPECT_EQ(count, 2u);
+    for (const auto& [id, count] : puts_per_vsegment)
+        EXPECT_EQ(count, 2u);
 
     const auto states = service.SnapshotAllPartitions();
     ASSERT_EQ(states.size(), 1u);
@@ -3193,14 +3129,11 @@ TEST(VSegmentServiceTest, PutWithoutProfileFallsBackWhenDefaultFull) {
     quota.profile_specs = {Profile(), alternate};
     // default 物理配额每段 256B：恰好只够 1 个初始卷，之后物理配额耗尽。
     // alternate 每段 256B：初始卷用 128B，仍留有物理余量。
-    quota.quotas = {{"partition-1",
-                     "default",
-                     "DRAM",
-                     {{"segment-a", 0, 256}, {"segment-b", 0, 256}}},
-                    {"partition-1",
-                     "alternate",
-                     "DRAM",
-                     {{"segment-a", 256, 256}, {"segment-b", 256, 256}}}};
+    quota.quotas = {
+        {"partition-1", "default", "DRAM",
+         {{"segment-a", 0, 256}, {"segment-b", 0, 256}}},
+        {"partition-1", "alternate", "DRAM",
+         {{"segment-a", 256, 256}, {"segment-b", 256, 256}}}};
     VSegmentService service(quota);
     ASSERT_EQ(service.AddPartition("partition-1", 1, Committer()),
               ErrorCode::OK);
@@ -3238,7 +3171,8 @@ TEST(VSegmentServiceTest, PutWithoutProfileFallsBackWhenDefaultFull) {
     std::map<std::string, std::string> profile_of;
     for (const auto& state : states.front().vsegments)
         profile_of.emplace(state.view.vsegment_id, state.profile_name);
-    const auto profile = profile_of.find((*fallback)[0].replica.vsegment_id);
+    const auto profile =
+        profile_of.find((*fallback)[0].replica.vsegment_id);
     ASSERT_NE(profile, profile_of.end());
     EXPECT_EQ(profile->second, "alternate");
 }

@@ -18,7 +18,6 @@
 #include <tent/thirdparty/nlohmann/json.h>
 #include <tent/common/status.h>
 #include <tent/common/types.h>
-#include "tent/common/config_view.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -32,7 +31,7 @@ namespace mooncake {
 namespace tent {
 using json = nlohmann::json;
 
-class Config : public ConfigView {
+class Config {
     static const char kDelimiter = '/';
 
    public:
@@ -77,7 +76,7 @@ class Config : public ConfigView {
         return get<std::string>(key, std::string(def));
     }
 
-    bool contains(const std::string& key_path) const override {
+    bool contains(const std::string& key_path) const {
         std::lock_guard<std::mutex> lock(mutex_);
         if (key_path.empty()) return false;
 
@@ -102,14 +101,6 @@ class Config : public ConfigView {
 
         auto flat_it = config_data_.find(key_path);
         return flat_it != config_data_.end() && !flat_it->is_null();
-    }
-
-    json getJson(const std::string& key_path) const override {
-        return get<json>(key_path, json());
-    }
-
-    void setJson(const std::string& key_path, const json& value) override {
-        set(key_path, value);
     }
 
     template <typename T>
@@ -173,10 +164,6 @@ class Config : public ConfigView {
 
     Status loadFile(const std::string& file_path);
 
-    // Atomically writes the current configuration to file_path (temp file
-    // plus replace), so a concurrent reader never observes a partial file.
-    Status saveFile(const std::string& file_path) const override;
-
     std::string dump(int indent = 2) const;
 
     // If key_path resolves to a JSON value, dump it into *out and return true.
@@ -189,7 +176,7 @@ class Config : public ConfigView {
 
     // Return canonical slash-delimited paths for every configured value.
     // Arrays and empty objects are treated as values rather than traversed.
-    std::vector<std::string> paths() const override;
+    std::vector<std::string> paths() const;
 
    private:
     json config_data_;
