@@ -2738,6 +2738,20 @@ Status Device::getTransferStatus(const Batch& batch, int task_id,
     return Status::OK();
 }
 
+Status Device::getTaskTiming(const Batch& batch, int task_id,
+                             ub::TentTaskTiming& timing) const {
+    if (task_id < 0 || static_cast<size_t>(task_id) >= batch.task_list.size()) {
+        return Status::InvalidArgument("Invalid UB task ID" LOC_MARK);
+    }
+    auto snapshot = batch.task_list[task_id]->timingSnapshot();
+    if (!snapshot.has_value()) {
+        return Status::InvalidArgument(
+            "UB task timing requested before terminal state" LOC_MARK);
+    }
+    timing = std::move(*snapshot);
+    return Status::OK();
+}
+
 Status Device::cancelTransferTask(Batch& batch, int task_id) {
     if (task_id < 0 || static_cast<size_t>(task_id) >= batch.task_list.size()) {
         return Status::InvalidArgument("Invalid UB task ID" LOC_MARK);

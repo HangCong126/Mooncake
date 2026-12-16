@@ -98,6 +98,8 @@ class Device final {
         uint64_t legacy_device_mask = ~0ULL);
     Status getTransferStatus(const Batch& batch, int task_id,
                              ub::TransferStatus& status) const;
+    Status getTaskTiming(const Batch& batch, int task_id,
+                         ub::TentTaskTiming& timing) const;
     Status cancelTransferTask(Batch& batch, int task_id);
 
     Status addMemoryBuffer(ub::BufferDesc& desc,
