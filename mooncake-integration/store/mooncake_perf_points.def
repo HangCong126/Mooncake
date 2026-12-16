@@ -13,12 +13,12 @@ PERF_KEY_DEF(GET_BATCH_BUFFER_INTERNAL,      "store_py.cpp::get_batch",         
 // Unused: PERF_KEY_DEF(GET_BATCH_INTO_INTERNAL,        "real_client.cpp::batch_get_into",            "BatchGetIntoInternal")
 
 // === get_buffer_internal 子步骤 ===
-// Unused: PERF_KEY_DEF(GET_INTERNAL_QUERY,             "real_client.cpp::get_buffer_internal",       "Query")
-// Unused: PERF_KEY_DEF(GET_INTERNAL_SELECT_REPLICA,    "real_client.cpp::get_buffer_internal",       "SelectReplica")
-// Unused: PERF_KEY_DEF(GET_INTERNAL_ALLOC_BUFFER,      "real_client.cpp::get_buffer_internal",       "AllocBuffer")
-// Unused: PERF_KEY_DEF(GET_INTERNAL_SSD_READ,          "real_client.cpp::get_buffer_internal",       "SSDRead")
-// Unused: PERF_KEY_DEF(GET_INTERNAL_MEM_READ,          "real_client.cpp::get_buffer_internal",       "MemRead")
-// Unused: PERF_KEY_DEF(GET_INTERNAL_DISK_READ,         "real_client.cpp::get_buffer_internal",       "DiskRead")
+PERF_KEY_DEF(GET_INTERNAL_QUERY,             "real_client.cpp::get_buffer_internal",       "Query")
+PERF_KEY_DEF(GET_INTERNAL_SELECT_REPLICA,    "real_client.cpp::get_buffer_internal",       "SelectReplica")
+PERF_KEY_DEF(GET_INTERNAL_ALLOC_BUFFER,      "real_client.cpp::get_buffer_internal",       "AllocBuffer")
+PERF_KEY_DEF(GET_INTERNAL_SSD_READ,          "real_client.cpp::get_buffer_internal",       "SSDRead")
+PERF_KEY_DEF(GET_INTERNAL_MEM_READ,          "real_client.cpp::get_buffer_internal",       "MemRead")
+PERF_KEY_DEF(GET_INTERNAL_DISK_READ,         "real_client.cpp::get_buffer_internal",       "DiskRead")
 
 // === batch_get_buffer_internal 子步骤 ===
 // Unused: PERF_KEY_DEF(GET_BATCH_INTERNAL_QUERY,       "real_client.cpp::batch_get_buffer_internal", "BatchQuery")
@@ -53,9 +53,9 @@ PERF_KEY_DEF(GET_SINGLE_RELEASE_CACHE,       "client_service.cpp::Get",         
 PERF_KEY_DEF(GET_SINGLE_ASYNC_CACHE,         "client_service.cpp::Get",                    "AsyncCache")
 
 // === Client::Get 内 TransferData ===
-// Unused: PERF_KEY_DEF(GET_SINGLE_TRANSFER_FULL,       "client_service.cpp::TransferData",           "TransferData[G]")
-// Unused: PERF_KEY_DEF(GET_SINGLE_TRANSFER_SUBMIT,     "client_service.cpp::TransferData",           "Submit[G]")
-// Unused: PERF_KEY_DEF(GET_SINGLE_TRANSFER_WAIT,       "client_service.cpp::TransferData",           "Wait[G]")
+PERF_KEY_DEF(GET_SINGLE_TRANSFER_FULL,       "client_service.cpp::TransferData",           "TransferData[G]")
+PERF_KEY_DEF(GET_SINGLE_TRANSFER_SUBMIT,     "client_service.cpp::TransferData",           "Submit[G]")
+PERF_KEY_DEF(GET_SINGLE_TRANSFER_WAIT,       "client_service.cpp::TransferData",           "Wait[G]")
 
 // === Client::BatchGet (批量) ===
 PERF_KEY_DEF(GET_BATCH_FULL,                 "client_service.cpp::BatchGet",               "TransferBatchGet")
@@ -72,9 +72,9 @@ PERF_KEY_DEF(PUT_STORE_PY_PUT_BATCH,         "store_py.cpp::put_batch",        "
 
 // === RealClient核心逻辑层 ===
 // Unused: PERF_KEY_DEF(PUT_INTERNAL_FULL,              "store_py.cpp::put",                          "PutBuffer")
-// Unused: PERF_KEY_DEF(PUT_INTERNAL_ALLOC_BUFFER,      "real_client.cpp::put_internal",              "AllocBuffer")
-// Unused: PERF_KEY_DEF(PUT_INTERNAL_MEM_COPY,          "real_client.cpp::put_internal",              "MemCopy")
-// Unused: PERF_KEY_DEF(PUT_INTERNAL_SPLIT_SLICES,      "real_client.cpp::put_internal",              "SplitSlices")
+PERF_KEY_DEF(PUT_INTERNAL_ALLOC_BUFFER,      "real_client.cpp::put_internal",              "AllocBuffer")
+PERF_KEY_DEF(PUT_INTERNAL_MEM_COPY,          "real_client.cpp::put_internal",              "MemCopy")
+PERF_KEY_DEF(PUT_INTERNAL_SPLIT_SLICES,      "real_client.cpp::put_internal",              "SplitSlices")
 
 PERF_KEY_DEF(PUT_BATCH_INTERNAL_FULL,        "store_py.cpp::put_batch",                    "BatchPutBuffer")
 // Unused: PERF_KEY_DEF(PUT_BATCH_INTERNAL_ALLOC_BUFFER,"real_client.cpp::put_batch_internal",        "AllocBuffer")
@@ -94,9 +94,9 @@ PERF_KEY_DEF(PUT_SINGLE_PUT_END,             "client_service.cpp::Put",         
 PERF_KEY_DEF(PUT_SINGLE_PUT_REVOKE,          "client_service.cpp::Put",                    "PutRevoke")
 
 // === Client::Put 内 TransferData ===
-// Unused: PERF_KEY_DEF(PUT_SINGLE_TRANSFER_FULL,       "client_service.cpp::TransferData",           "TransferData[W]")
-// Unused: PERF_KEY_DEF(PUT_SINGLE_TRANSFER_SUBMIT,     "client_service.cpp::TransferData",           "Submit[W]")
-// Unused: PERF_KEY_DEF(PUT_SINGLE_TRANSFER_WAIT,       "client_service.cpp::TransferData",           "Wait[W]")
+PERF_KEY_DEF(PUT_SINGLE_TRANSFER_FULL,       "client_service.cpp::TransferData",           "TransferData[W]")
+PERF_KEY_DEF(PUT_SINGLE_TRANSFER_SUBMIT,     "client_service.cpp::TransferData",           "Submit[W]")
+PERF_KEY_DEF(PUT_SINGLE_TRANSFER_WAIT,       "client_service.cpp::TransferData",           "Wait[W]")
 
 // === Client::BatchPut (批量) ===
 PERF_KEY_DEF(PUT_BATCH_FULL,                 "client_service.cpp::BatchPut",               "TransferBatchPut")
@@ -315,8 +315,8 @@ PERF_KEY_DEF(QUERY_RPC_TOTAL,     "master_client.cpp::Query",  "QueryRpcTotal")
 
 // === Replica-specific single-read points ===
 // Appended to preserve the numeric identity of all pre-existing PerfKeys.
-// Unused: PERF_KEY_DEF(GET_INTERNAL_NOF_READ,       "real_client.cpp::get_buffer_internal", "NoFRead")
-// Unused: PERF_KEY_DEF(GET_INTERNAL_VSEG_READ,      "real_client.cpp::get_buffer_internal", "VSegRead")
+PERF_KEY_DEF(GET_INTERNAL_NOF_READ,       "real_client.cpp::get_buffer_internal", "NoFRead")
+PERF_KEY_DEF(GET_INTERNAL_VSEG_READ,      "real_client.cpp::get_buffer_internal", "VSegRead")
 // Unused: PERF_KEY_DEF(GET_INTO_INTERNAL_NOF_READ,  "real_client.cpp::get_into_internal",   "NoFRead")
 // Unused: PERF_KEY_DEF(GET_INTO_INTERNAL_VSEG_READ, "real_client.cpp::get_into_internal",   "VSegRead")
 
