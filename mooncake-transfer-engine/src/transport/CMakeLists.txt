@@ -9,7 +9,7 @@ add_library(
   $<TARGET_OBJECTS:rdma_twosided> $<TARGET_OBJECTS:rpc_communicator>)
 target_link_libraries(
   transport PRIVATE JsonCpp::JsonCpp yalantinglibs::yalantinglibs glog::glog
-                    pthread)
+                    pthread SpDiag::spdiag_lib)
 
 if(USE_UB)
   add_subdirectory(kunpeng_transport)
