@@ -221,6 +221,7 @@ class Adapter final : public ub::UrmaAdapter {
         auto ctx = std::make_shared<Context>();
         ctx->info = info_;
         options_.native_probe = !options_.probe;
+        options_.unordered_pool_completions = true;
         // 1113 WorkRequest has no deadline field. Start the physical
         // deadline only when the WR actually reaches the provider.
         if (!options_.send_timeout.count())
@@ -386,6 +387,9 @@ class Adapter final : public ub::UrmaAdapter {
             if (!ids[i].id.id) return invalid();
             peers[i].jetty.type = URMA_JETTY;
             peers[i].jetty.trans_mode = URMA_TM_RM;
+            // Match the RM target import used by the physical UB adapter.
+            // The independent probe imports this same peer descriptor.
+            peers[i].jetty.tp_type = URMA_CTP;
             peers[i].jetty.jetty_id = ids[i].id;
             peers[i].probe_segment = ids[i].probe;
             peers[i].token.token = remote.token;

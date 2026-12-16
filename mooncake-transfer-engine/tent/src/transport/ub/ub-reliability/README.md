@@ -115,7 +115,7 @@ int rc = device->postJettySendWr(&wr, &bad);
 | --- | --- |
 | `postJettySendWr` | READ, WRITE, WRITE_IMM, SEND, SEND_IMM and SEND_INVALIDATE. Supply registered local SGEs and one imported remote SGE for READ/WRITE. Invalidate uses an imported segment. |
 | `postJfrWr`, `postJettyRecvWr` | Receive SGEs refer to registered local memory. Each receive is posted once on the active rail. |
-| `pollJfc` | Returns the number of logical records or a negative error. Preserves FIFO separately for sends and receives. Restores the host cookie even when several WRs share it. |
+| `pollJfc` | Returns the number of logical records or a negative error. Preserves FIFO separately for sends and receives by default. Restores the host cookie even when several WRs share it. |
 | `releaseSegment`, `unimportJetty` | Return `EBUSY` while referenced by a queued operation. |
 
 The library copies descriptors, never payloads. A linked chain is submitted
@@ -153,6 +153,11 @@ the core router. A candidate needs a healthy local rail, a non-isolated
 peer path, JFC space and a free member. Lower topology rank wins. Ties use
 JFC and pool occupancy, in-flight WRs and bytes on the path, then smoothed
 bandwidth from completed transfers. Equivalent candidates rotate.
+
+The TENT adapter imports RM targets with `URMA_CTP`. It enables
+`unordered_pool_completions` for its individually signalled, token-addressed
+WRs. A slow rail cannot hold up a completed slice on another rail. Native
+callers retain FIFO delivery by default, including for reused cookies.
 
 A link rejection with proven zero acceptance can try each other rail once.
 Pool pressure returns `EAGAIN`. TENT retains that unposted WR against the

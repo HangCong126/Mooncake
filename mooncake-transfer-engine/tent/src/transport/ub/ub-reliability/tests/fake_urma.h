@@ -24,7 +24,7 @@ struct Call {
 struct State {
     bool loopback{}, hold_marker{};
     uint32_t next_id{10};
-    int resets{}, sq_busy{};
+    int resets{}, sq_busy{}, non_ctp{};
     std::vector<uint32_t> lengths;
     int live{}, flushes{}, fail_registration{}, fail_create{};
     int reject{}, unknown{}, poll_error{};

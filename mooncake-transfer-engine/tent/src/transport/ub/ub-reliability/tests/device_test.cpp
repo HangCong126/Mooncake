@@ -518,7 +518,11 @@ void testRecoveryNeedsSuccess() {
     CHECK(!f.poll() && f.d->pathState(1, f.target) == PathState::kFaulted);
     state.finish(2, 0, URMA_CR_REM_ACCESS_ABORT_ERR);
     CHECK(!f.poll() && f.d->pathState(1, f.target) == PathState::kFaulted);
-    state.finish(3, 1);
+    // A one-byte WRITE may omit its length, but cannot complete two
+    // bytes. A malformed success must not readmit a quarantined edge.
+    state.finish(3, 2);
+    CHECK(!f.poll() && f.d->pathState(1, f.target) == PathState::kFaulted);
+    state.finish(4, 1);
     CHECK(!f.poll() && f.d->pathState(1, f.target) == PathState::kReady);
 }
 
@@ -555,6 +559,25 @@ void testBusinessDeadline() {
     CHECK(f.probes == 1 && f.d->pathState(1, f.target) == PathState::kReady);
     state.finish(0);
     CHECK(!f.poll() && state.resets == 1);
+}
+
+void testRailFailureDrainsExclusiveMembers() {
+    Fixture f(0, 2);
+    f.write();
+    CHECK(!f.post() && !f.post());
+    CHECK(state.calls[0].rail == 1 && state.calls[1].rail == 2);
+    state.poll_error = -EIO;
+    CHECK(!f.poll() && f.d->pathState(1) == PathState::kDraining);
+    state.finish(1);
+    // The failed port's flush marker and SQ drain are enough. This host
+    // never supplies an external fence. No path probe is needed.
+    CHECK(f.poll() == 2 && !f.probes);
+    CHECK(f.out[0].status == URMA_CR_WR_FLUSH_ERR);
+    CHECK(f.out[1].status == URMA_CR_SUCCESS);
+    CHECK(f.d->pathState(1) == PathState::kRetired);
+    CHECK(!f.post() && state.calls.back().rail == 2);
+    state.finish(2);
+    CHECK(f.poll() == 1);
 }
 
 void testNativeMemberFence() {
@@ -649,6 +672,7 @@ int main() {
     testRecoveryNeedsSuccess();
     testExclusiveFence();
     testBusinessDeadline();
+    testRailFailureDrainsExclusiveMembers();
     testNativeMemberFence();
     testProbeCloseRequiresProof();
     testRollback();

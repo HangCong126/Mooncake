@@ -46,6 +46,9 @@ struct Options {
     std::chrono::milliseconds probe_timeout{1000};
     std::chrono::milliseconds probe_backoff_max{30000};
     uint32_t probe_retire_interval{8};  // Repeated local access failures.
+    // For independent, signalled reads and writes with unique cookies.
+    // TENT matches tokens individually. Native callers retain FIFO by default.
+    bool unordered_pool_completions{false};
     std::chrono::milliseconds refill_interval{50};
 };
 

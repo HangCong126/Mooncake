@@ -409,7 +409,16 @@ void Device::Impl::fault(size_t index) {
         lane.epoch = engine.observePath({lane.rail.id, lane.generation},
                                         PathHealth::kFaulted);
     }
-    if (lane.sends || lane.receives) lane.draining = true;
+    if (lane.sends || lane.receives) {
+        lane.draining = true;
+        // A rail failure can precede any per-WR CQE. Enroll each leased
+        // member in the native fence path even without a host callback.
+        // A local port event provides no evidence against a remote peer.
+        for (auto& item : pending) {
+            auto& p = *item.second;
+            if (p.pooled && p.index == index) failAttempt(p, false);
+        }
+    }
 }
 
 void Device::Impl::complete(size_t index, const urma_cr_t& cr) {
@@ -540,7 +549,23 @@ int Device::pollJfc(int count, urma_cr_t* records) {
     if (d.closed) return -ESHUTDOWN;
     d.progress();
     int out = 0;
-    // Preserve FIFO within each direction, even for reused user_ctx values.
+    // TENT matches independent slices by token. A missing CQE on one rail
+    // must not delay a completed slice on a different rail. Preserve the
+    // native FIFO contract for messages and default standalone callers.
+    if (d.options.unordered_pool_completions && !d.ordered) {
+        if (d.pooled_pending == d.sends.size()) return 0;
+        for (auto it = d.sends.begin(); it != d.sends.end() && out < count;) {
+            const auto& p = **it;
+            if (!p.done) {
+                ++it;
+                continue;
+            }
+            if (p.notify || p.cr.status != URMA_CR_SUCCESS)
+                records[out++] = p.cr;
+            it = d.sends.erase(it);
+        }
+        return out;
+    }
     // A posted receive must never block progress of a completed send.
     while (out < count) {
         auto* first = d.prefer_recv ? &d.receives : &d.sends;

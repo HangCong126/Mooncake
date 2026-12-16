@@ -103,6 +103,7 @@ int urma_delete_jetty(urma_jetty_t* p) {
 
 urma_target_jetty_t* urma_import_jetty(urma_context_t* ctx, urma_rjetty_t* peer,
                                        urma_token_t*) {
+    if (peer->tp_type != URMA_CTP) ++state.non_ctp;
     auto* p = make<urma_target_jetty_t>(ctx);
     p->id = peer->jetty_id;
     return p;

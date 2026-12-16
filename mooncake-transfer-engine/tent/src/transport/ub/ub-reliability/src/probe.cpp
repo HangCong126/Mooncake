@@ -266,7 +266,11 @@ void ProbeChannel::poll(Time now, const Options& options, bool stopping) {
         done = &cr;
     }
     if (done && !ambiguous) {
-        if (!reset && !stopping && now < deadline) {
+        // Some providers omit WRITE lengths. A nonzero length must
+        // match the one-byte probe before it can prove recovery.
+        const bool valid =
+            done->status != URMA_CR_SUCCESS || done->completion_len <= 1;
+        if (!reset && !stopping && now < deadline && valid) {
             edge->observe(done->status, now, options);
             const auto interval = options.probe_retire_interval;
             reset = done->status == URMA_CR_ACK_TIMEOUT_ERR ||
@@ -274,7 +278,7 @@ void ProbeChannel::poll(Time now, const Options& options, bool stopping) {
                      (edge->failures == 1 ||
                       (interval && edge->failures % interval == 0)));
         } else {
-            // A stale result can retire the token, but cannot heal the edge.
+            // Stale or malformed evidence can retire only the token.
             reset = true;
         }
     } else {

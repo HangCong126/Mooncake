@@ -164,6 +164,7 @@ TEST_P(ReliableTransport, TransportSplitsReadWriteAndAggregatesShortTail) {
         ++business;
     }
     EXPECT_EQ(business, 6u);
+    EXPECT_EQ(fake::state.non_ctp, 0);
     EXPECT_EQ(fake::state.live, 0);
 }
 
@@ -245,6 +246,23 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
         fake::state.finish(3, 1);
         ASSERT_TRUE(a->poll(q, 1, early).ok());
         EXPECT_TRUE(early.empty());
+        fake::state.calls.clear();
+
+        // A missing completion on one rail must not block unrelated TENT
+        // tokens or hold their physical credits and segment references.
+        auto second = wr;
+        second.token = 82;
+        ASSERT_TRUE(a->post(j, {wr, second}, accepted).ok());
+        ASSERT_EQ(accepted, 2u);
+        ASSERT_NE(fake::state.calls[0].rail, fake::state.calls[1].rail);
+        fake::state.finish(1, 32);
+        ASSERT_TRUE(a->poll(q, 2, early).ok());
+        EXPECT_EQ(early.size(), 1u);
+        if (!early.empty()) EXPECT_EQ(early.front().token, second.token);
+        fake::state.finish(0, 32);
+        ASSERT_TRUE(a->poll(q, 2, early).ok());
+        EXPECT_EQ(early.size(), 1u);
+        if (!early.empty()) EXPECT_EQ(early.front().token, wr.token);
         fake::state.calls.clear();
     }
     // The second WR repeats a live TENT token.
