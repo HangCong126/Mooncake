@@ -1,0 +1,34 @@
+// Copyright 2026 KVCache.AI
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "ub_reliability/device.h"
+
+#include <deque>
+#include <map>
+
+namespace fake {
+// Captures native calls after logical handles have been translated. Descriptor
+// pointers are valid only until the corresponding logical completion.
+struct Call {
+    uint32_t rail;
+    uint64_t token;
+    urma_jfs_wr_t tx;
+    urma_jfr_wr_t rx;
+    bool receive;
+    bool jfr;
+    urma_jetty_t* jetty{};
+};
+struct State {
+    bool loopback{};
+    std::vector<uint32_t> lengths;
+    int live{}, flushes{}, fail_registration{}, fail_create{};
+    int reject{}, unknown{}, poll_error{};
+    std::vector<Call> calls;
+    std::map<uint32_t, std::deque<urma_cr_t>> cq;
+    void finish(size_t i, uint32_t bytes = 0,
+                urma_cr_status_t status = URMA_CR_SUCCESS);
+};
+extern State state;
+}  // namespace fake
