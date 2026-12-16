@@ -3496,8 +3496,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             return std::chrono::duration_cast<std::chrono::microseconds>(d)
                 .count();
         };
-            breakdown_log ? std::chrono::steady_clock::now()
-                          : std::chrono::steady_clock::time_point{};
         auto checksum_end = breakdown_start;
         auto prepare_end = breakdown_start;
         auto put_start_end = breakdown_start;
