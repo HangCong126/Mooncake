@@ -19,6 +19,7 @@
 #include "config/fileread_worker_pool_config.h"
 #include "config/nof_worker_pool_config.h"
 #include "device/accelerator_registry.h"
+#include "mooncake_logging.h"
 #include "store_diagnostics.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
@@ -1715,7 +1716,9 @@ void TransferEngineOperationState::check_task_status() {
         return;
     }
 
-    // All tasks have reached a terminal state.
+    // All tasks have reached a terminal state.  Per-slice latency is
+    // surfaced at the store layer via breakdown[op.slice] (UbTransferTiming),
+    // so the old transfer_member_latency line is no longer emitted here.
     ErrorCode ec = ErrorCode::OK;
     if (!failed_task_ids.empty()) {
         std::ostringstream oss;
@@ -1729,7 +1732,126 @@ void TransferEngineOperationState::check_task_status() {
         ec = ErrorCode::TRANSFER_FAIL;
     }
 
+    // Completion-path slice timing feeds only the breakdown diagnostics and
+    // costs a full per-slice snapshot per task, so gate it on the hifreq log
+    // sampling switch (MC_HIFREQ_LOG_SAMPLE_RATE): rate 0 disables collection
+    // entirely, otherwise collect for sampled requests and always on failure
+    // so error paths keep their diagnostics.
+    const bool timing_enabled = logging::HiFreqLogSampleRate() > 0.0;
+    if (timing_enabled && (collect_timing_ || ec != ErrorCode::OK)) {
+        if (engine_.isUsingTent()) {
+            collect_tent_timing();
+        } else {
+            collect_ub_timing();
+        }
+    }
     set_result_internal(ec);
+}
+
+void TransferEngineOperationState::collect_tent_timing() {
+    if (tent_engine_ == nullptr) return;
+    TentTransferTiming timing;
+    bool has_any = false;
+    for (size_t i = 0; i < batch_size_; ++i) {
+        Transport::TaskPhaseTiming phase;
+        std::vector<Transport::SliceTiming> slices;
+        // One engine timing snapshot supplies both views; the previous
+        // phase + slice calls each fetched (and walked) it separately.
+        auto status = engine_.getTaskTimingView(batch_id_, i, phase, slices);
+        if (!status.ok()) continue;
+        // Task-level stamps share one clock domain across tasks (steady ns),
+        // so earliest-first / latest-last aggregation is valid.
+        if (phase.start_ts > 0 &&
+            (timing.start_ns == 0 || phase.start_ts < timing.start_ns))
+            timing.start_ns = phase.start_ts;
+        if (phase.dispatch_ts > 0 &&
+            (timing.dispatch_ns == 0 || phase.dispatch_ts < timing.dispatch_ns))
+            timing.dispatch_ns = phase.dispatch_ts;
+        if (phase.first_post_ts > 0 &&
+            (timing.first_post_ns == 0 ||
+             phase.first_post_ts < timing.first_post_ns))
+            timing.first_post_ns = phase.first_post_ts;
+        if (phase.terminal_ts > timing.terminal_ns)
+            timing.terminal_ns = phase.terminal_ts;
+        for (const auto& t : slices) {
+            if (t.post_ts <= 0) continue;
+            has_any = true;
+            timing.total_bytes += t.length;
+            UbSliceTiming rec;
+            rec.offset = t.offset;
+            rec.bytes = t.length;
+            rec.peer_nic_path = t.peer_nic_path;
+            rec.post_ts = t.post_ts;
+            rec.done_ts = t.done_ts;
+            rec.queued_ns = t.queued_ns;
+            rec.dequeued_ns = t.dequeued_ns;
+            rec.route_ready_ns = t.route_ready_ns;
+            rec.path_selected_ns = t.path_selected_ns;
+            rec.segments_ready_ns = t.segments_ready_ns;
+            rec.post_returned_ns = t.post_returned_ns;
+            rec.attempt = t.attempt;
+            rec.defer_count = t.defer_count;
+            timing.slices.push_back(std::move(rec));
+        }
+    }
+    if (!has_any) return;
+    // ready_ts is taken in the TENT (steady) clock domain so propagate_us is
+    // a valid difference against terminal_ns.
+    timing.ready_ns = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    tent_timing_ = std::move(timing);
+}
+
+void TransferEngineOperationState::collect_ub_timing() {
+    UbTransferTiming timing;
+    bool has_any = false;
+    for (size_t i = 0; i < batch_size_; ++i) {
+        std::vector<Transport::SliceTiming> timings;
+        auto s = engine_.getSliceTimings(batch_id_, i, timings);
+        if (!s.ok()) continue;
+        for (const auto& t : timings) {
+            if (t.post_ts <= 0) continue;
+            has_any = true;
+            if (timing.submit_ts == 0 || t.post_ts < timing.submit_ts) {
+                // submit_ts is the task-level stamp; for multi-task batches
+                // take the earliest post as a lower-bound proxy.
+            }
+            if (timing.first_post_ts == 0 || t.post_ts < timing.first_post_ts)
+                timing.first_post_ts = t.post_ts;
+            if (t.done_ts > timing.last_done_ts)
+                timing.last_done_ts = t.done_ts;
+            const int64_t wire_ns =
+                (t.done_ts > 0) ? t.done_ts - t.post_ts : 0;
+            if (timing.slice_count == 0 || wire_ns > timing.wire_max_ns)
+                timing.wire_max_ns = wire_ns;
+            if (timing.slice_count == 0 || wire_ns < timing.wire_min_ns)
+                timing.wire_min_ns = wire_ns;
+            timing.wire_sum_ns += wire_ns;
+            timing.slice_count++;
+            timing.total_bytes += t.length;
+            timing.slices.push_back(UbSliceTiming{
+                t.offset, t.length, t.peer_nic_path, t.post_ts, t.done_ts});
+        }
+    }
+    if (has_any) {
+        // Pull submit_ts from the first task's TransferTask (via batch).
+        // getSliceTimings does not expose it; read it through the batch
+        // descriptor directly.  For single-task batches (the common case)
+        // this is exact.
+        auto& batch_desc = Transport::toBatchDesc(batch_id_);
+        if (!batch_desc.task_list.empty()) {
+            timing.submit_ts = batch_desc.task_list[0].submit_ts;
+        }
+        timing.ready_ts = [] {
+            struct timespec now;
+            clock_gettime(CLOCK_REALTIME, &now);
+            return static_cast<int64_t>(now.tv_sec) * 1000000000ll +
+                   now.tv_nsec;
+        }();
+        ub_timing_ = std::move(timing);
+    }
 }
 
 void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
@@ -1981,12 +2103,20 @@ ErrorCode TransferFuture::wait() {
 
 ErrorCode TransferFuture::get() { return wait(); }
 
-TransferStrategy TransferFuture::strategy() const {
-    return state_->get_strategy();
-}
-
 std::optional<NofTransferTiming> TransferFuture::nofTiming() const {
     return state_->nof_timing();
+}
+
+std::optional<UbTransferTiming> TransferFuture::ubTiming() const {
+    return state_->ub_timing();
+}
+
+std::optional<TentTransferTiming> TransferFuture::tentTiming() const {
+    return state_->tent_timing();
+}
+
+TransferStrategy TransferFuture::strategy() const {
+    return state_->get_strategy();
 }
 
 // ============================================================================
@@ -2975,8 +3105,13 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         end_phase(&TransferEngineTrace::engine_submit_us);
     }
 
+    // Decide once, on the submitting (request) thread, whether this batch
+    // pays for slice-timing collection; see check_task_status() for how the
+    // flag combines with the failure path.
+    const bool collect_timing = logging::ShouldSampleHiFreqLog(
+        logging::CurrentTraceId());
     auto state = std::make_shared<TransferEngineOperationState>(
-        engine_, batch_id, batch_size);
+        engine_, batch_id, batch_size, /*trace_id=*/0, collect_timing);
     if (trace) {
         trace->submit_end = std::chrono::steady_clock::now();
         trace->state_create_us = ElapsedUs(phase_start, trace->submit_end);

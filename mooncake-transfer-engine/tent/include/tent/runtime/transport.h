@@ -121,6 +121,14 @@ class Transport {
             "getTransferStatus not implemented" LOC_MARK);
     }
 
+    // Observability-only: per-slice timing snapshot for a task that has
+    // reached a terminal state. Transports without timing support return
+    // NotImplemented. Never affects transfer behaviour.
+    virtual Status getTaskTiming(SubBatchRef batch, int task_id,
+                                 TentTaskTiming& timing) {
+        return Status::NotImplemented("getTaskTiming not implemented" LOC_MARK);
+    }
+
     virtual Status retryTransferTask(SubBatchRef batch, int task_id,
                                      const Request& request) {
         return Status::NotImplemented(

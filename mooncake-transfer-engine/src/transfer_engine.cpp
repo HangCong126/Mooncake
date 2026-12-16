@@ -318,6 +318,18 @@ Status TransferEngine::getSliceTimings(BatchID batch_id, size_t task_id,
     return impl_->getSliceTimings(batch_id, task_id, timings);
 }
 
+Status TransferEngine::getTaskTimingView(
+    BatchID batch_id, size_t task_id, Transport::TaskPhaseTiming& timing,
+    std::vector<Transport::SliceTiming>& slices) {
+    timing = Transport::TaskPhaseTiming{};
+    auto s = impl_->getSliceTimings(batch_id, task_id, slices);
+    if (!s.ok()) return s;
+    auto& batch_desc = *((Transport::BatchDesc*)(batch_id));
+    if (task_id < batch_desc.task_list.size())
+        timing.start_ts = batch_desc.task_list[task_id].submit_ts;
+    return Status::OK();
+}
+
 Status TransferEngine::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
     stats.clear();
     return Status::OK();
@@ -1115,10 +1127,98 @@ Status TransferEngine::getSliceTimings(
     BatchID batch_id, size_t task_id,
     std::vector<Transport::SliceTiming>& timings) {
     if (use_tent_) {
-        return Status::InvalidArgument(
-            "getSliceTimings is not supported for TENT transports");
+        mooncake::tent::TentTaskTiming task_timing;
+        auto status = impl_tent_->getTaskTiming(batch_id, task_id, task_timing);
+        if (!status.ok()) return Status::Context(status.ToString());
+        timings.clear();
+        timings.reserve(task_timing.slices.size());
+        for (const auto& s : task_timing.slices) {
+            Transport::SliceTiming timing;
+            timing.peer_nic_path = "seg" + std::to_string(s.remote_segment_id) +
+                                   "/dev" + std::to_string(s.remote_device_id);
+            timing.length = s.length;
+            timing.offset = s.offset;
+            timing.post_ts = static_cast<int64_t>(s.posted_ns);
+            timing.done_ts = static_cast<int64_t>(s.done_ns);
+            timing.queued_ns = s.queued_ns;
+            timing.dequeued_ns = s.dequeued_ns;
+            timing.route_ready_ns = s.route_ready_ns;
+            timing.path_selected_ns = s.path_selected_ns;
+            timing.segments_ready_ns = s.segments_ready_ns;
+            timing.post_returned_ns = s.post_returned_ns;
+            timing.attempt = s.attempt;
+            timing.defer_count = s.defer_count;
+            timings.push_back(std::move(timing));
+        }
+        return Status::OK();
     }
     return impl_->getSliceTimings(batch_id, task_id, timings);
+}
+
+Status TransferEngine::getTaskPhaseTiming(BatchID batch_id, size_t task_id,
+                                          Transport::TaskPhaseTiming& timing) {
+    timing = Transport::TaskPhaseTiming{};
+    if (use_tent_) {
+        mooncake::tent::TentTaskTiming task_timing;
+        auto status = impl_tent_->getTaskTiming(batch_id, task_id, task_timing);
+        if (!status.ok()) return Status::Context(status.ToString());
+        timing.start_ts = static_cast<int64_t>(task_timing.start_ns);
+        timing.dispatch_ts = static_cast<int64_t>(task_timing.dispatch_ns);
+        timing.first_post_ts = static_cast<int64_t>(task_timing.first_post_ns);
+        timing.terminal_ts = static_cast<int64_t>(task_timing.terminal_ns);
+        return Status::OK();
+    }
+    auto& batch_desc = *((Transport::BatchDesc*)(batch_id));
+    if (task_id >= batch_desc.task_list.size())
+        return Status::InvalidArgument("Task ID out of range");
+    timing.start_ts = batch_desc.task_list[task_id].submit_ts;
+    return Status::OK();
+}
+
+Status TransferEngine::getTaskTimingView(
+    BatchID batch_id, size_t task_id, Transport::TaskPhaseTiming& timing,
+    std::vector<Transport::SliceTiming>& slices) {
+    timing = Transport::TaskPhaseTiming{};
+    if (use_tent_) {
+        // Fetch the engine timing record once and translate both views from
+        // the same snapshot (getSliceTimings + getTaskPhaseTiming each fetch
+        // it separately).
+        mooncake::tent::TentTaskTiming task_timing;
+        auto status = impl_tent_->getTaskTiming(batch_id, task_id, task_timing);
+        if (!status.ok()) return Status::Context(status.ToString());
+        timing.start_ts = static_cast<int64_t>(task_timing.start_ns);
+        timing.dispatch_ts = static_cast<int64_t>(task_timing.dispatch_ns);
+        timing.first_post_ts = static_cast<int64_t>(task_timing.first_post_ns);
+        timing.terminal_ts = static_cast<int64_t>(task_timing.terminal_ns);
+        slices.clear();
+        slices.reserve(task_timing.slices.size());
+        for (const auto& s : task_timing.slices) {
+            Transport::SliceTiming slice;
+            slice.peer_nic_path = "seg" +
+                                  std::to_string(s.remote_segment_id) +
+                                  "/dev" + std::to_string(s.remote_device_id);
+            slice.length = s.length;
+            slice.offset = s.offset;
+            slice.post_ts = static_cast<int64_t>(s.posted_ns);
+            slice.done_ts = static_cast<int64_t>(s.done_ns);
+            slice.queued_ns = s.queued_ns;
+            slice.dequeued_ns = s.dequeued_ns;
+            slice.route_ready_ns = s.route_ready_ns;
+            slice.path_selected_ns = s.path_selected_ns;
+            slice.segments_ready_ns = s.segments_ready_ns;
+            slice.post_returned_ns = s.post_returned_ns;
+            slice.attempt = s.attempt;
+            slice.defer_count = s.defer_count;
+            slices.push_back(std::move(slice));
+        }
+        return Status::OK();
+    }
+    auto s = impl_->getSliceTimings(batch_id, task_id, slices);
+    if (!s.ok()) return s;
+    auto& batch_desc = *((Transport::BatchDesc*)(batch_id));
+    if (task_id < batch_desc.task_list.size())
+        timing.start_ts = batch_desc.task_list[task_id].submit_ts;
+    return Status::OK();
 }
 
 Status TransferEngine::getNicLoadStats(std::vector<NicLoadStats>& stats) const {

@@ -623,6 +623,21 @@ class RealJfc final : public Jfc {
     Status retainSegments(uint32_t jetty_id,
                           std::span<const WorkRequest> requests) {
         std::lock_guard<std::mutex> lock(inflight_mutex_);
+        if (requests.size() == 1) {
+            // Single-WR post (the common case): emplace() is the duplicate
+            // check, so no scratch set is allocated.
+            const WorkRequest& request = requests.front();
+            if (!inflight_segments_
+                     .emplace(
+                         request.token,
+                         InflightSegments{request.local_segment,
+                                          request.remote_segment, jetty_id})
+                     .second) {
+                return Status::InvalidArgument(
+                    "work request token is already in flight on this JFC");
+            }
+            return Status::OK();
+        }
         std::unordered_set<uint64_t> new_tokens;
         new_tokens.reserve(requests.size());
         for (const WorkRequest& request : requests) {
@@ -2376,10 +2391,14 @@ class RealUrmaAdapter final : public BondingUrmaAdapter {
             outcome.evidence = PostEvidence::kProviderReported;
             return outcome;
         };
-        std::shared_ptr<RuntimeLease> runtime;
-        const Status runtime_status = getRuntime(runtime);
-        if (!runtime_status.ok()) return fail(runtime_status);
-        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        // Hot path: no getRuntime(). A RealJetty owns its RealContext, which
+        // retains the runtime lease, and shutdown() refuses while any lease
+        // copy is alive, so a valid Jetty already proves the runtime is up.
+        // Skipping it keeps the post off the adapter mutex that every poll
+        // used to take as well. The caller's `jetty` and `requests` own the
+        // objects for the whole call, so raw-pointer casts are safe and avoid
+        // shared_ptr reference-count traffic.
+        auto* real_jetty = dynamic_cast<RealJetty*>(jetty.get());
         if (!real_jetty || !real_jetty->valid())
             return fail(invalidHandle("Jetty"));
         // RM requests are accepted here with their explicit per-WR target
@@ -2392,9 +2411,15 @@ class RealUrmaAdapter final : public BondingUrmaAdapter {
             return outcome;
         }
 
-        std::vector<NativeWorkRequest> batch;
-        if (!single) batch.resize(requests.size());
-        auto native_requests = single ? std::span(single, 1) : std::span(batch);
+        // The common post carries one WR; keep it on the stack. postOne()
+        // passes its own inline buffer via `single`.
+        NativeWorkRequest inline_request{};
+        std::unique_ptr<NativeWorkRequest[]> heap_requests;
+        NativeWorkRequest* native_requests = single ? single : &inline_request;
+        if (!single && requests.size() > 1) {
+            heap_requests.reset(new NativeWorkRequest[requests.size()]());
+            native_requests = heap_requests.get();
+        }
 
         std::lock_guard<std::mutex> jetty_lock(real_jetty->mutex());
         const bool rm_mode = real_jetty->rmMode();
@@ -2441,10 +2466,10 @@ class RealUrmaAdapter final : public BondingUrmaAdapter {
                     Status::InvalidArgument("invalid work request length"));
             }
 
-            auto local = std::dynamic_pointer_cast<RealLocalSegment>(
-                request.local_segment);
-            auto remote = std::dynamic_pointer_cast<RealRemoteSegment>(
-                request.remote_segment);
+            const auto* local = dynamic_cast<const RealLocalSegment*>(
+                request.local_segment.get());
+            const auto* remote = dynamic_cast<const RealRemoteSegment*>(
+                request.remote_segment.get());
             if (!local || !local->valid())
                 return fail(invalidHandle("LocalSegment"));
             if (!remote || !remote->valid()) {
@@ -2515,7 +2540,7 @@ class RealUrmaAdapter final : public BondingUrmaAdapter {
 
         urma_jfs_wr_t* bad_wr = nullptr;
         const int rc = urma_post_jetty_send_wr(
-            real_jetty->native(), &native_requests.front().base(), &bad_wr);
+            real_jetty->native(), &native_requests[0].base(), &bad_wr);
         if (rc == URMA_SUCCESS) {
             outcome.posted_count = requests.size();
             outcome.evidence = PostEvidence::kProviderReported;
@@ -2528,7 +2553,7 @@ class RealUrmaAdapter final : public BondingUrmaAdapter {
         // evidence channel (not a fabricated count) carries that fact.
         bool position_reported = false;
         if (bad_wr != nullptr) {
-            for (size_t i = 0; i < native_requests.size(); ++i) {
+            for (size_t i = 0; i < requests.size(); ++i) {
                 if (bad_wr == &native_requests[i].base()) {
                     outcome.posted_count = i;
                     position_reported = true;
@@ -2693,9 +2718,11 @@ class RealUrmaAdapter final : public BondingUrmaAdapter {
         mooncake::transfer_diag::Scope perf_scope_SD_TENT_POLL(
             PerfKey::SD_TENT_POLL);
         completions.clear();
-        std::shared_ptr<RuntimeLease> runtime;
-        CHECK_STATUS(getRuntime(runtime));
-        auto real_jfc = std::dynamic_pointer_cast<RealJfc>(jfc);
+        // Hot path: no getRuntime(), for the same reason as post(): a valid
+        // RealJfc owns its RealContext and therefore the runtime lease.
+        // Pollers spin on this call, so taking the adapter mutex here made
+        // every post contend with them.
+        auto* real_jfc = dynamic_cast<RealJfc*>(jfc.get());
         if (!real_jfc || !real_jfc->valid()) return invalidHandle("Jfc");
         if (max_completions == 0 ||
             max_completions > static_cast<size_t>(INT_MAX)) {

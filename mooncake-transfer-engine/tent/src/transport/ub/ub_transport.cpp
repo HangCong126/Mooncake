@@ -154,6 +154,22 @@ Status UbTransport::getTransferStatus(SubBatchRef batch, int task_id,
     return device_->getTransferStatus(*wrapper->batch, task_id, status);
 }
 
+Status UbTransport::getTaskTiming(SubBatchRef batch, int task_id,
+                                  TentTaskTiming& timing) {
+    auto* ub_batch = dynamic_cast<UbSubBatch*>(batch);
+    if (!ub_batch || task_id < 0 ||
+        static_cast<size_t>(task_id) >= ub_batch->task_list.size()) {
+        return Status::InvalidArgument("Invalid UB task ID" LOC_MARK);
+    }
+    auto snapshot = ub_batch->task_list[task_id]->timingSnapshot();
+    if (!snapshot.has_value()) {
+        return Status::InvalidArgument(
+            "UB task timing requested before terminal state" LOC_MARK);
+    }
+    timing = std::move(snapshot.value());
+    return Status::OK();
+}
+
 Status UbTransport::cancelTransferTask(SubBatchRef batch, int task_id) {
     auto* wrapper = dynamic_cast<UbSubBatch*>(batch);
     if (!wrapper) {

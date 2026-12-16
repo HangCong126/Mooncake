@@ -1805,11 +1805,14 @@ std::string UbWorkers::localLocationOf(const PendingSlice& pending) const {
 
 std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
     const PendingSlice& pending, const std::string& location) const {
+    // Runs once per slice and a host has only a handful of UB devices, so a
+    // linear scan of `ordered` replaces the per-call hash set/map. A device
+    // keeps the rank of its first (best) appearance in the memory entry's
+    // priority lists; devices only found in contexts_ rank last.
     std::vector<LocalDeviceCandidate> ordered;
-    std::unordered_set<NicId> seen;
-    std::unordered_map<NicId, size_t> device_rank;
+    ordered.reserve(contexts_.size());
 
-    auto append = [&](NicId id) {
+    auto append = [&](NicId id, size_t rank) {
         auto found = context_by_topology_id_.find(id);
         if (found == context_by_topology_id_.end() || !found->second ||
             !found->second->active()) {
@@ -1818,31 +1821,22 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
         const bool allowed = pending.device_mask == ~0ULL ||
                              (id >= 0 && id < 64 &&
                               (pending.device_mask & (uint64_t{1} << id)) != 0);
-        if (allowed && seen.insert(id).second) {
-            const auto rank = device_rank.find(id);
-            ordered.push_back({id, rank == device_rank.end()
-                                       ? kUbDevicePriorityRanks
-                                       : rank->second});
+        if (!allowed) return;
+        for (const auto& existing : ordered) {
+            if (existing.id == id) return;
         }
+        ordered.push_back({id, rank});
     };
     if (local_topology_) {
         const auto device_lists = local_topology_->deviceLists(location);
         for (size_t rank = 0;
              rank < kUbDevicePriorityRanks && rank < device_lists.size();
              ++rank) {
-            for (auto id : device_lists[rank]) {
-                auto [it, inserted] = device_rank.emplace(id, rank);
-                if (!inserted) it->second = std::min(it->second, rank);
-                append(id);
-            }
+            for (auto id : device_lists[rank]) append(id, rank);
         }
     }
     for (const auto& context : contexts_) {
-        if (context) {
-            device_rank.try_emplace(context->topologyId(),
-                                    kUbDevicePriorityRanks);
-            append(context->topologyId());
-        }
+        if (context) append(context->topologyId(), kUbDevicePriorityRanks);
     }
     // Snapshot inflight bytes before sorting. The live counters change on
     // other posting/polling threads; reading them inside the comparator makes
@@ -1855,20 +1849,24 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
             inflight_snapshot[candidate.id] = found->second->inflightBytes();
         }
     }
-    std::stable_sort(
-        ordered.begin(), ordered.end(), [&](const auto& lhs, const auto& rhs) {
-            if (lhs.topology_rank != rhs.topology_rank)
-                return lhs.topology_rank < rhs.topology_rank;
-            auto lhs_inflight = inflight_snapshot.find(lhs.id);
-            auto rhs_inflight = inflight_snapshot.find(rhs.id);
-            const uint64_t lhs_inflight_bytes =
-                lhs_inflight == inflight_snapshot.end() ? 0
-                                                        : lhs_inflight->second;
-            const uint64_t rhs_inflight_bytes =
-                rhs_inflight == inflight_snapshot.end() ? 0
-                                                        : rhs_inflight->second;
-            return lhs_inflight_bytes < rhs_inflight_bytes;
-        });
+    if (ordered.size() > 1) {
+        std::stable_sort(ordered.begin(), ordered.end(),
+                         [&](const auto& lhs, const auto& rhs) {
+                             if (lhs.topology_rank != rhs.topology_rank)
+                                 return lhs.topology_rank < rhs.topology_rank;
+                             auto lhs_inflight = inflight_snapshot.find(lhs.id);
+                             auto rhs_inflight = inflight_snapshot.find(rhs.id);
+                             const uint64_t lhs_inflight_bytes =
+                                 lhs_inflight == inflight_snapshot.end()
+                                     ? 0
+                                     : lhs_inflight->second;
+                             const uint64_t rhs_inflight_bytes =
+                                 rhs_inflight == inflight_snapshot.end()
+                                     ? 0
+                                     : rhs_inflight->second;
+                             return lhs_inflight_bytes < rhs_inflight_bytes;
+                         });
+    }
     return ordered;
 }
 
@@ -2265,11 +2263,13 @@ Status UbWorkers::chooseAndResolveEndpoint(
                 LOC_MARK);
         }
     }
-    std::stable_sort(rails.begin(), rails.end(),
-                     [&](const RailCandidate& lhs, const RailCandidate& rhs) {
-                         return betterUbPathScore(railScore(lhs),
-                                                  railScore(rhs));
-                     });
+    if (rails.size() > 1) {
+        std::stable_sort(rails.begin(), rails.end(),
+                         [&](const RailCandidate& lhs, const RailCandidate& rhs) {
+                             return betterUbPathScore(railScore(lhs),
+                                                      railScore(rhs));
+                         });
+    }
 
     // Phase 2: resolve lazily in the order produced by
     // ubResolutionAttemptOrder(), which takes the best rail of each local
@@ -2534,10 +2534,12 @@ Status UbWorkers::chooseAndResolveEndpoint(
         return first_error;
     }
 
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [](const Candidate& lhs, const Candidate& rhs) {
-                         return betterUbPathScore(lhs.score, rhs.score);
-                     });
+    if (candidates.size() > 1) {
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [](const Candidate& lhs, const Candidate& rhs) {
+                             return betterUbPathScore(lhs.score, rhs.score);
+                         });
+    }
     std::vector<UbPostPath> ordered_paths;
     ordered_paths.reserve(candidates.size());
     for (const auto& candidate : candidates) {

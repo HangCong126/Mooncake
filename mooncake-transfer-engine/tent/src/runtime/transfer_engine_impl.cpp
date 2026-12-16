@@ -3786,6 +3786,51 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
     return Status::OK();
 }
 
+namespace {
+inline uint64_t steadyTimePointNs(std::chrono::steady_clock::time_point tp) {
+    if (tp == std::chrono::steady_clock::time_point{}) return 0;
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            tp.time_since_epoch())
+            .count());
+}
+}  // namespace
+
+Status TransferEngineImpl::getTaskTiming(BatchID batch_id, size_t task_id,
+                                         TentTaskTiming& timing) {
+    if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);
+    std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+    if (!isBatchAlive(batch_id))
+        return Status::InvalidArgument("Batch is not alive" LOC_MARK);
+    Batch* batch = (Batch*)(batch_id);
+    if (task_id >= batch->task_list.size())
+        return Status::InvalidArgument("Invalid task ID" LOC_MARK);
+    // Requests may be merged/derived; attribute timing to the physical owner.
+    size_t owner_id = task_id;
+    const auto& public_task = batch->task_list[task_id];
+    if (public_task.derived) {
+        if (public_task.physical_owner_task_id >= batch->task_list.size())
+            return Status::InvalidArgument(
+                "derived task has no owner" LOC_MARK);
+        owner_id = public_task.physical_owner_task_id;
+    }
+    const auto& task = batch->task_list[owner_id];
+    if (task.type == UNSPEC || task.sub_task_id < 0)
+        return Status::InvalidArgument("Task has no transport" LOC_MARK);
+    auto& transport = transport_list_[task.type];
+    auto& sub_batch = batch->sub_batch[task.type];
+    if (!transport || !sub_batch)
+        return Status::InvalidArgument("Transport not available" LOC_MARK);
+    TentTaskTiming slice_timing;
+    CHECK_STATUS(
+        transport->getTaskTiming(sub_batch, task.sub_task_id, slice_timing));
+    slice_timing.start_ns = steadyTimePointNs(task.start_time);
+    slice_timing.dispatch_ns = steadyTimePointNs(task.dispatch_time);
+    slice_timing.first_post_ns = steadyTimePointNs(task.post_time);
+    timing = std::move(slice_timing);
+    return Status::OK();
+}
+
 Status TransferEngineImpl::getTransferStatus(
     BatchID batch_id, std::vector<TransferStatus>& status_list) {
     if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);

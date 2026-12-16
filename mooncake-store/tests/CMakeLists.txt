@@ -79,6 +79,7 @@ function(add_ha_test name)
 endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
+add_store_test(breakdown_format_test breakdown_format_test.cpp)
 add_store_test(vsegment_test vsegment_test.cpp)
 add_store_test(vsegment_reconcile_pending_test
                vsegment_reconcile_pending_test.cpp)

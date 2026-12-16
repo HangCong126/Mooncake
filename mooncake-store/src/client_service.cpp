@@ -9,6 +9,7 @@
 #include "segment.h"
 #include "nof/nof_runtime.h"
 #include "store_diagnostics.h"
+#include "request_timing.h"
 
 #include <csignal>
 #include <algorithm>
@@ -1892,7 +1893,13 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             !etcd_connstring_.empty()) {
             LOG(WARNING) << "Query: SLOT_NOT_OWNED for key=" << object_key
                          << ", refreshing slot routing and retrying once";
+            const auto reroute_start = std::chrono::steady_clock::now();
             TryLoadRoutingOnce();
+            g_request_timing.query_retry_us +=
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - reroute_start)
+                    .count();
+            ++g_request_timing.query_retry_count;
             result = master_client_.GetReplicaList(object_key);
             if (result) {
                 LOG(INFO) << "Query: re-route retry succeeded for key="
@@ -1959,7 +1966,13 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                     PerfKey::CVM_BATCH_QUERY_ROUTE_REFRESH,
                     SpDiag::PerfLevel::MODULE);
                 pt_refresh.Start();
+                const auto reroute_start = std::chrono::steady_clock::now();
                 TryLoadRoutingOnce();
+                g_request_timing.query_retry_us +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - reroute_start)
+                        .count();
+                ++g_request_timing.query_retry_count;
                 pt_refresh.End(0);
                 response =
                     master_client_.BatchGetReplicaList(object_keys, tenant_id);
@@ -3070,7 +3083,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         nof_observe_delay_max_us,
                         timing->complete_to_observe_us);
                     MC_LOG(INFO)
-                        << "batch_get_nof_task_breakdown trace_id="
+                        << "breakdown[batch_get_nof_task] trace_id="
                         << trace_id << " task_index=" << index
                         << " lane=" << timing->lane
                         << " sub_io_count=" << timing->sub_io_count
@@ -3238,7 +3251,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     ++success_count;
                 }
             }
-            MC_LOG(INFO) << "batch_get_data_breakdown trace_id=" << trace_id
+            MC_LOG(INFO) << "breakdown[batch_get_data] trace_id=" << trace_id
                          << " keys=" << object_keys.size()
                          << " pending=" << pending_transfers.size()
                          << " bytes=" << submitted_bytes
@@ -3256,7 +3269,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     return sum / static_cast<int64_t>(nof_timing_count);
                 };
                 MC_LOG(INFO)
-                    << "batch_get_nof_wait_breakdown trace_id=" << trace_id
+                    << "breakdown[batch_get_nof_wait] trace_id=" << trace_id
                     << " nof_tasks=" << nof_timing_count
                     << " sub_ios=" << nof_sub_io_count
                     << " ready_before_wait=" << ready_before_wait
@@ -3473,9 +3486,16 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                               std::vector<Slice>& slices,
                                               const ReplicateConfig& config) {
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+        // Engine identity for the breakdown marker, captured before any early
+        // return so failures are attributed to the real engine too.
+        g_request_timing.tent_engine = transfer_engine_->isUsingTent();
         const bool breakdown_log =
             ShouldSampleStoreTransferDiagnostics(trace_id);
-        const auto breakdown_start =
+        const auto breakdown_start = std::chrono::steady_clock::now();
+        const auto stash_us = [](auto d) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(d)
+                .count();
+        };
             breakdown_log ? std::chrono::steady_clock::now()
                           : std::chrono::steady_clock::time_point{};
         auto checksum_end = breakdown_start;
@@ -3498,7 +3518,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             }
             object_checksum = *checksum_result;
         }
-        if (breakdown_log) checksum_end = std::chrono::steady_clock::now();
+        checksum_end = std::chrono::steady_clock::now();
+        g_request_timing.checksum_us =
+            stash_us(checksum_end - breakdown_start);
 
         // Prepare slice lengths
         std::vector<size_t> slice_lengths;
@@ -3515,7 +3537,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (hot_cache_) {
             hot_cache_->RemoveHotKey(key);
         }
-        if (breakdown_log) prepare_end = std::chrono::steady_clock::now();
+        prepare_end = std::chrono::steady_clock::now();
+        g_request_timing.prepare_us =
+            stash_us(prepare_end - checksum_end);
 
         // Start put operation
         SpDiag::PerfPoint pt_start(PerfKey::PUT_SINGLE_PUT_START,
@@ -3531,7 +3555,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 master_client_.PutStart(key, slice_lengths, client_cfg);
         }
         pt_start.End(start_result ? 0 : -1);
-        if (breakdown_log) put_start_end = std::chrono::steady_clock::now();
+        put_start_end = std::chrono::steady_clock::now();
+        g_request_timing.put_start_us =
+            stash_us(put_start_end - prepare_end);
         if (!start_result) {
             ErrorCode err = start_result.error();
             if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
@@ -3551,6 +3577,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         }
 
         PutStartResult& put_start = start_result.value();
+        g_request_timing.replicas = put_start.replicas.size();
         ReplicaTransferSummary transfer_summary;
         for (const auto& replica : put_start.replicas) {
             transfer_summary.RecordAllocatedReplica(replica);
@@ -3636,7 +3663,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (metrics_) {
             metrics_->transfer_metric.put_latency_us.observe(us_put);
         }
-        if (breakdown_log) transfer_end = std::chrono::steady_clock::now();
+        transfer_end = std::chrono::steady_clock::now();
+        g_request_timing.transfer_us =
+            stash_us(transfer_end - put_start_end);
 
         // 方案二被动层：上报坏端点（不改变写语义——FLEXIBLE 部分成功仍成功）。
         // 放在 put_latency 指标采集之后，避免上报 RPC 耗时污染写延迟统计。
@@ -3660,7 +3689,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 return tl::unexpected(err);
             }
         }
-        if (breakdown_log) put_end_end = std::chrono::steady_clock::now();
+        put_end_end = std::chrono::steady_clock::now();
+        g_request_timing.put_end_us =
+            stash_us(put_end_end - transfer_end);
 
         if (finalize_decision.revoke_type.has_value()) {
             SpDiag::PerfPoint pt_revoke(PerfKey::PUT_SINGLE_PUT_REVOKE,
@@ -3675,7 +3706,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 return tl::unexpected(revoke_result.error());
             }
         }
-        if (breakdown_log) revoke_end = std::chrono::steady_clock::now();
+        revoke_end = std::chrono::steady_clock::now();
+        g_request_timing.revoke_us =
+            stash_us(revoke_end - put_end_end);
 
         if (!finalize_decision.success) {
             pt_full.End(-1);
@@ -3689,7 +3722,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     .count();
             };
             MC_LOG(INFO)
-                << "client_put_breakdown trace_id=" << trace_id
+                << "breakdown[put_client] trace_id=" << trace_id
                 << " key=" << key << " slices=" << slices.size()
                 << " replicas=" << start_result.value().replicas.size()
                 << " checksum_us=" << elapsed_us(breakdown_start, checksum_end)
@@ -3772,13 +3805,18 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         const ObjectKey& key, std::vector<Slice>& slices,
         const ReplicateConfig& config, bool enable_upsert_from_diagnostics) {
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+        // Engine identity for the breakdown marker, captured before any early
+        // return so failures are attributed to the real engine too.
+        g_request_timing.tent_engine = transfer_engine_->isUsingTent();
         const bool breakdown_log =
             (enable_upsert_from_diagnostics &&
              mooncake::logging::ShouldSampleHiFreqLog(trace_id)) ||
             mooncake::transfer_diag::enabled();
-        const auto breakdown_start =
-            breakdown_log ? std::chrono::steady_clock::now()
-                          : std::chrono::steady_clock::time_point{};
+        const auto breakdown_start = std::chrono::steady_clock::now();
+        const auto stash_us = [](auto d) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(d)
+                .count();
+        };
         auto checksum_end = breakdown_start;
         auto prepare_end = breakdown_start;
         auto query_end = breakdown_start;
@@ -3795,7 +3833,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             }
             object_checksum = *checksum_result;
         }
-        if (breakdown_log) checksum_end = std::chrono::steady_clock::now();
+        checksum_end = std::chrono::steady_clock::now();
+        g_request_timing.checksum_us =
+            stash_us(checksum_end - breakdown_start);
 
         // Prepare slice lengths
         std::vector<size_t> slice_lengths;
@@ -3812,7 +3852,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (hot_cache_) {
             hot_cache_->RemoveHotKey(key);
         }
-        if (breakdown_log) prepare_end = std::chrono::steady_clock::now();
+        prepare_end = std::chrono::steady_clock::now();
+        g_request_timing.prepare_us =
+            stash_us(prepare_end - checksum_end);
 
         // Start upsert operation
         SpDiag::PerfPoint pt_query(PerfKey::UPSERT_FROM_INTERNAL_QUERY,
@@ -3825,7 +3867,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (enable_upsert_from_diagnostics) {
             pt_query.End(start_result ? 0 : -1);
         }
-        if (breakdown_log) query_end = std::chrono::steady_clock::now();
+        query_end = std::chrono::steady_clock::now();
+        g_request_timing.query_us =
+            stash_us(query_end - prepare_end);
         if (!start_result) {
             ErrorCode err = start_result.error();
             if (err == ErrorCode::NO_AVAILABLE_HANDLE) {
@@ -3846,6 +3890,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
 
         // Record transfer latency
         PutStartResult& upsert_start = start_result.value();
+        g_request_timing.replicas = upsert_start.replicas.size();
         auto t0 = std::chrono::steady_clock::now();
 
         // Handle disk replicas first
@@ -3916,7 +3961,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (metrics_) {
             metrics_->transfer_metric.put_latency_us.observe(us);
         }
-        if (breakdown_log) transfer_end = std::chrono::steady_clock::now();
+        transfer_end = std::chrono::steady_clock::now();
+        g_request_timing.transfer_us =
+            stash_us(transfer_end - query_end);
 
         ReportFailedEndpointsToMasters(failed_endpoints);
         const auto finalize_decision =
@@ -3943,7 +3990,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             return tl::unexpected(finalize_decision.error);
         }
 
-        if (breakdown_log) finalize_end = std::chrono::steady_clock::now();
+        finalize_end = std::chrono::steady_clock::now();
+        g_request_timing.finalize_us =
+            stash_us(finalize_end - transfer_end);
         // Success-side invalidation: a concurrent read between the pre-upsert
         // RemoveHotKey() and UpsertEnd could have read the old value and
         // submitted an async hot-cache fill with a still-valid token.
@@ -3952,8 +4001,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (hot_cache_) {
             hot_cache_->RemoveHotKey(key);
         }
+        cache_invalidate_end = std::chrono::steady_clock::now();
+        g_request_timing.cache_invalidate_us =
+            stash_us(cache_invalidate_end - finalize_end);
         if (breakdown_log) {
-            cache_invalidate_end = std::chrono::steady_clock::now();
             auto elapsed_us = [](auto begin, auto end) {
                 return std::chrono::duration_cast<std::chrono::microseconds>(
                            end - begin)
@@ -3992,7 +4043,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     .count());
             if (mooncake::logging::ShouldSampleHiFreqLog(trace_id))
                 MC_LOG(INFO)
-                    << "upsert_from_breakdown trace_id=" << trace_id
+                    << "breakdown[upsert_from_client] trace_id=" << trace_id
                     << " key=" << key << " slices=" << slices.size()
                     << " replicas=" << upsert_start.replicas.size()
                     << " checksum_us="
@@ -5585,7 +5636,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         .count();
                 };
                 MC_LOG(INFO)
-                    << "client_batch_put_breakdown trace_id=" << trace_id
+                    << "breakdown[batch_put_client] trace_id=" << trace_id
                     << " keys=" << keys.size() << " bytes=" << total_bytes
                     << " prepare_us="
                     << elapsed_us(breakdown_start, prepare_end)
@@ -7603,6 +7654,24 @@ ErrorCode Client::TransferData(
     const auto transfer_start =
         breakdown_log ? std::chrono::steady_clock::now()
                       : std::chrono::steady_clock::time_point{};
+    // TransferData 读写共函数：读写分别记入 GET_SINGLE_/PUT_SINGLE_
+    // TRANSFER_* 键，避免流量互相污染。SUBMIT/WAIT 拆分用于区分
+    // RDMA 提交阻塞与传输等待。
+    const bool is_read = (op_code == TransferRequest::READ);
+    const bool is_vsegment = replica_descriptor.is_vsegment_replica();
+    SpDiag::PerfPoint pt_full(is_read ? PerfKey::GET_SINGLE_TRANSFER_FULL
+                                     : PerfKey::PUT_SINGLE_TRANSFER_FULL,
+                              SpDiag::PerfLevel::KEY_MODULE);
+    SpDiag::PerfPoint pt_submit(is_read ? PerfKey::GET_SINGLE_TRANSFER_SUBMIT
+                                       : PerfKey::PUT_SINGLE_TRANSFER_SUBMIT,
+                                SpDiag::PerfLevel::MODULE);
+    SpDiag::PerfPoint pt_wait(is_read ? PerfKey::GET_SINGLE_TRANSFER_WAIT
+                                     : PerfKey::PUT_SINGLE_TRANSFER_WAIT,
+                              SpDiag::PerfLevel::MODULE);
+    SpDiag::PerfPoint pt_vsegment_wait(
+        is_read ? PerfKey::VSEGMENT_READ_WAIT : PerfKey::VSEGMENT_WRITE_WAIT,
+        SpDiag::PerfLevel::MODULE);
+    pt_full.Start();
     std::optional<TransferFuture> future;
     std::vector<std::string> endpoints;
     if (replica_descriptor.is_vsegment_replica()) {
@@ -7621,12 +7690,22 @@ ErrorCode Client::TransferData(
         }();
         if (!plan) return plan.error;
         for (const auto& request : plan.requests) endpoints.push_back(request.endpoint);
+        SpDiag::PerfPoint pt_vsegment_submit(
+            is_read ? PerfKey::VSEGMENT_READ_SUBMIT
+                    : PerfKey::VSEGMENT_WRITE_SUBMIT,
+            SpDiag::PerfLevel::MODULE);
+        pt_submit.Start();
+        pt_vsegment_submit.Start();
         future = [&]() {
             mooncake::transfer_diag::Scope stage(PerfKey::SD_VSEG_SUBMIT);
             return transfer_submitter_->submitVSegment(plan, op_code);
         }();
+        pt_vsegment_submit.End(future ? 0 : -1);
+        pt_submit.End(future ? 0 : -1);
     } else {
+        pt_submit.Start();
         auto submitted = SubmitSingleTransfer(replica_descriptor, slices, op_code, intent);
+        pt_submit.End(submitted ? 0 : -1);
         if (!submitted) return submitted.error();
         future.emplace(std::move(*submitted));
     }
@@ -7634,18 +7713,40 @@ ErrorCode Client::TransferData(
         if (failed_endpoints) failed_endpoints->insert(endpoints.begin(), endpoints.end());
         return ErrorCode::TRANSFER_FAIL;
     }
-    const auto submit_end =
-        breakdown_log ? std::chrono::steady_clock::now()
-                      : std::chrono::steady_clock::time_point{};
+    // Only meaningful when timing was captured for this request; failures may
+    // still emit at the real layer, so never publish a garbage value.
+    const auto submit_end = std::chrono::steady_clock::now();
+    g_request_timing.read_submit_us =
+        breakdown_log
+            ? std::chrono::duration_cast<std::chrono::microseconds>(
+                  submit_end - transfer_start)
+                  .count()
+            : 0;
     const TransferStrategy strategy = future->strategy();
+    VLOG(1) << "Using transfer strategy: " << strategy;
+
     path_trace.mark("plan_and_submit");
-    auto result = future->get();
+    pt_wait.Start();
+    if (is_vsegment) pt_vsegment_wait.Start();
+    const auto result = future->get();
     path_trace.mark("future_get");
     const auto wait_end =
         breakdown_log ? std::chrono::steady_clock::now()
                       : std::chrono::steady_clock::time_point{};
+    // Feed the per-request timing stash for the breakdown[op] line.
+    if (strategy == TransferStrategy::TRANSFER_ENGINE) {
+        if (auto tent = future->tentTiming(); tent.has_value()) {
+            g_request_timing.tent_timing = std::move(tent);
+        } else {
+            g_request_timing.ub_timing = future->ubTiming();
+        }
+    }
     if (result != ErrorCode::OK && failed_endpoints)
         failed_endpoints->insert(endpoints.begin(), endpoints.end());
+    const int pt_status = (result == ErrorCode::OK) ? 0 : -1;
+    if (is_vsegment) pt_vsegment_wait.End(pt_status);
+    pt_wait.End(pt_status);
+    pt_full.End(pt_status);
     if (breakdown_log) {
         size_t bytes = 0;
         for (const auto& slice : slices) bytes += slice.size;
@@ -7659,16 +7760,17 @@ ErrorCode Client::TransferData(
                        end - begin)
                 .count();
         };
-        MC_LOG(INFO) << "transfer_data_breakdown trace_id=" << trace_id
-                     << " op="
-                     << (op_code == TransferRequest::WRITE ? "write" : "read")
-                     << " replica=" << replica_kind
-                     << " strategy=" << strategy
-                     << " slices=" << slices.size() << " bytes=" << bytes
-                     << " submit_us=" << elapsed_us(transfer_start, submit_end)
-                     << " wait_us=" << elapsed_us(submit_end, wait_end)
-                     << " total_us=" << elapsed_us(transfer_start, wait_end)
-                     << " status=" << static_cast<int>(result);
+        // Inner-layer detail; the outer breakdown[op] tree is the primary
+        // per-request record, so keep this at debug level.
+        VLOG(1) << "breakdown[transfer_data] trace_id=" << trace_id
+                << " op="
+                << (op_code == TransferRequest::WRITE ? "write" : "read")
+                << " replica=" << replica_kind << " strategy=" << strategy
+                << " slices=" << slices.size() << " bytes=" << bytes
+                << " submit_us=" << elapsed_us(transfer_start, submit_end)
+                << " wait_us=" << elapsed_us(submit_end, wait_end)
+                << " total_us=" << elapsed_us(transfer_start, wait_end)
+                << " status=" << static_cast<int>(result);
     }
     path_trace.mark("diagnostics_and_finish");
     return result;

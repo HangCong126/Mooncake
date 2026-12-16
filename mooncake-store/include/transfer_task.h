@@ -87,15 +87,65 @@ inline std::ostream& operator<<(std::ostream& os,
     }
 }
 
-/**
- * @brief Per-object NoF timing, captured for sampled high-frequency traces.
- *
- * The first three phases form a non-overlapping decomposition of total_us:
- * queue_to_first_submit_us + first_to_last_submit_us +
- * last_submit_to_complete_us ~= total_us.  Completion timings overlap the
- * submit span because completions may arrive while later sub-I/Os are still
- * being admitted to the qpair.
- */
+// Per-slice record for the UB/transfer-engine path.  All timestamps are
+// CLOCK_REALTIME nanoseconds stamped by the TE (Slice::ts at post,
+// Slice::done_ts at completion processing, TransferTask::submit_ts at
+// submit entry).  wire_ns = done_ts - post_ts includes the CQE poll
+// pickup latency; the URMA completion record itself carries no hardware
+// timestamp.
+struct UbSliceTiming {
+    uint64_t offset = 0;  // byte offset within the request buffer
+    uint64_t bytes = 0;
+    std::string peer_nic_path;  // dst "ip:port@device" (TENT: seg<id>/dev<id>)
+    int64_t post_ts = 0;
+    int64_t done_ts = 0;
+    // TENT prepare sub-phase timestamps (steady-clock ns, same domain as the
+    // TENT transfer stamps). All zero on the classic path.
+    uint64_t queued_ns = 0;
+    uint64_t dequeued_ns = 0;
+    uint64_t route_ready_ns = 0;
+    uint64_t path_selected_ns = 0;
+    uint64_t segments_ready_ns = 0;
+    uint64_t post_returned_ns = 0;
+    uint32_t attempt = 0;
+    uint32_t defer_count = 0;
+};
+
+// Batch-level aggregate for the UB/transfer-engine path.  Valid only after
+// the future completes; the store-side polling thread fills it at the
+// terminal-state point (check_task_status) before setting the result.
+struct UbTransferTiming {
+    int64_t submit_ts = 0;     // TE submit entry (first task)
+    int64_t first_post_ts = 0; // earliest slice post
+    int64_t last_done_ts = 0;  // latest slice completion
+    int64_t ready_ts = 0;      // result set (future signaled)
+    uint64_t slice_count = 0;
+    uint64_t total_bytes = 0;
+    // Per-slice wire time (done_ts - post_ts) in ns.
+    int64_t wire_max_ns = 0;
+    int64_t wire_min_ns = 0;
+    int64_t wire_sum_ns = 0;
+    // Per-slice records (offset, bytes, peer, timestamps).
+    std::vector<UbSliceTiming> slices;
+};
+
+// TENT-native task timing. Unlike UbTransferTiming this carries the task-level
+// phase stamps so the caller can decompose the thick TENT submit span:
+//   admit      = dispatch_ns - start_ns
+//   queue_prep = first_post_ns - dispatch_ns
+//   wire_span  = terminal_ns - first_post_ns
+//   propagate  = ready_ns - terminal_ns
+// All timestamps are steady-clock nanoseconds (same domain as TENT's own
+// stamps); only differences are meaningful.
+struct TentTransferTiming {
+    int64_t start_ns = 0;       // request submit (runtime TaskInfo)
+    int64_t dispatch_ns = 0;    // initial dispatch (left admission queue)
+    int64_t first_post_ns = 0;  // first slice posted
+    int64_t terminal_ns = 0;    // task terminal state
+    int64_t ready_ns = 0;       // observed by the store (collect time)
+    uint64_t total_bytes = 0;
+    std::vector<UbSliceTiming> slices;
+};
 struct NofTransferTiming {
     int32_t worker_index = -1;
     uint32_t lane = 0;
@@ -188,6 +238,16 @@ class OperationState {
 
     // Available only for sampled NoF operations after completion.
     virtual std::optional<NofTransferTiming> nof_timing() const {
+        return std::nullopt;
+    }
+
+    // Per-batch UB transfer-engine timing.  Valid after completion.
+    virtual std::optional<UbTransferTiming> ub_timing() const {
+        return std::nullopt;
+    }
+
+    // Per-batch TENT task timing. Valid after completion (TENT engine only).
+    virtual std::optional<TentTransferTiming> tent_timing() const {
         return std::nullopt;
     }
 
@@ -391,13 +451,15 @@ struct TransferEngineTrace {
 class TransferEngineOperationState : public OperationState {
    public:
     TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
-                                 size_t batch_size, uint64_t trace_id = 0)
+                                 size_t batch_size, uint64_t trace_id = 0,
+                                 bool collect_timing = false)
         : OperationState(trace_id),
           engine_(engine),
           tent_engine_(engine.getTentEngine().get()),
           batch_id_(batch_id),
           batch_size_(batch_size),
-          start_ts_(getCurrentTimeInMilli()) {}
+          start_ts_(getCurrentTimeInMilli()),
+          collect_timing_(collect_timing) {}
 
     ~TransferEngineOperationState();
     void log_wait_return();
@@ -408,6 +470,14 @@ class TransferEngineOperationState : public OperationState {
 
     TransferStrategy get_strategy() const override {
         return TransferStrategy::TRANSFER_ENGINE;
+    }
+
+    std::optional<UbTransferTiming> ub_timing() const override {
+        return ub_timing_;
+    }
+
+    std::optional<TentTransferTiming> tent_timing() const override {
+        return tent_timing_;
     }
 
     // Must be called before the state is shared with any waiter.
@@ -425,6 +495,8 @@ class TransferEngineOperationState : public OperationState {
 
     void set_result_internal(ErrorCode error_code);
 
+    void collect_ub_timing();
+    void collect_tent_timing();
     void log_trace(ErrorCode error_code) const;
 
     TransferEngine& engine_;
@@ -432,6 +504,11 @@ class TransferEngineOperationState : public OperationState {
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    // Diagnostic slice-timing collection decision, sampled once at submit
+    // time from the request trace id (same switch as hifreq logs).
+    const bool collect_timing_;
+    std::optional<UbTransferTiming> ub_timing_;
+    std::optional<TentTransferTiming> tent_timing_;
     std::unique_ptr<TransferEngineTrace> trace_;
 };
 
@@ -481,6 +558,12 @@ class TransferFuture {
      * after completion (empty for every other strategy)
      */
     std::optional<NofTransferTiming> nofTiming() const;
+
+    // Returns per-batch UB transfer-engine timing after get()/wait()
+    // completes.  Contains submit/post/completion timestamps, per-slice
+    // wire-time aggregates and per-slice records (offset, bytes, peer).
+    std::optional<UbTransferTiming> ubTiming() const;
+    std::optional<TentTransferTiming> tentTiming() const;
 
     /**
      * @brief Create another future that observes the same operation

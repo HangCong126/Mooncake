@@ -25,6 +25,7 @@
 
 #include "mooncake_logging.h"
 #include "mutex.h"
+#include "request_timing.h"
 #include "rpc_service.h"
 #include "store_diagnostics.h"
 #include "types.h"
@@ -1655,8 +1656,10 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     const bool breakdown_log = mooncake::logging::ShouldSampleHiFreqLog(
                                    mooncake::logging::CurrentTraceId()) &&
                                mooncake::logging::ShouldLog(google::INFO);
-    const auto t0 = breakdown_log ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point{};
+    // Timing capture is unconditional: the breakdown[get_buffer] main line is
+    // emitted on failures regardless of the sampling roll, so its query
+    // sub-fields must be populated in every case. Only log emission is sampled.
+    const auto t0 = std::chrono::steady_clock::now();
     // SpDiag 统计：Query 三段下钻（与 query_rpc_breakdown trace 字段同区
     // 间）——RouteSwitch（路由解析/切换）、RpcCall（InvokeRoutedWithSlotRetry
     // 内首段 RPC，见其 rpc_stat_key 参数）、RpcTotal（路由+RPC 全程）。统
@@ -1672,17 +1675,17 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
         SpDiag::PerfPoint pt_switch(PerfKey::QUERY_ROUTE_SWITCH,
                                     SpDiag::PerfLevel::MODULE);
         pt_switch.Start();
-        const auto t_switch = breakdown_log
-                                  ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point{};
+        const auto t_switch = std::chrono::steady_clock::now();
         switch_err = SwitchToSubmaster(tenant_id, object_key);
-        if (breakdown_log)
-            switch_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t_switch)
-                            .count();
+        switch_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_switch)
+                        .count();
         pt_switch.End(switch_err == ErrorCode::OK ? 0 : -1);
     }
     if (switch_err != ErrorCode::OK) {
+        // Route failure still contributes its window to the request's query
+        // sub-segments (the main line emits on failure).
+        AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
         timer.LogResponse("error_code=", switch_err);
         pt_total.End(-1);
         if (breakdown_log)
@@ -1702,10 +1705,18 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::GetReplicaList,
                                   GetReplicaListResponse>(
-            breakdown_log ? &timing : nullptr, tenant_id, object_key,
+            &timing, tenant_id, object_key,
             /*rpc_stat_key=*/static_cast<uint32_t>(PerfKey::QUERY_RPC_CALL),
             object_key, tenant_id, trace_id, client_id_);
     timer.LogResponseExpected(result);
+    // Accumulate into the request stash (Client::Query may re-route and call
+    // this twice, and InvokeRoutedWithSlotRetry may retry internally).
+    const int64_t query_retry_us = timing.route_refresh_us +
+                                   timing.retry_switch_us + timing.rpc_retry_us +
+                                   timing.backoff_us;
+    AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
+                          query_retry_us,
+                          timing.retry_count + timing.backoff_count);
 
     if (breakdown_log) {
         const char* status = "ok";
@@ -1751,11 +1762,18 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     // Single-master mode (routing not loaded): use the original batch path.
     if (partition_router_.Size() == 0) {
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+        const auto t_rpc = std::chrono::steady_clock::now();
         auto result =
             invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
                              GetReplicaListResponse>(object_keys.size(),
                                                      object_keys, tenant_id,
                                                      trace_id, client_id_);
+        AccumulateQueryTiming(
+            g_request_timing, 0,
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_rpc)
+                .count(),
+            0, 0);
         timer.LogResponse("result=", result.size(), " operations");
         return result;
     }
@@ -1764,15 +1782,27 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
         object_keys.size(),
         tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
 
+    auto us_since = [](auto begin) -> int64_t {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - begin)
+            .count();
+    };
+    int64_t route_us = 0;
+    int64_t rpc_us = 0;
+
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+    const auto t_group = std::chrono::steady_clock::now();
     auto groups = GroupKeysBySubmaster(object_keys, tenant_id);
+    route_us += us_since(t_group);
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchGetReplicaList: " << indices.size()
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
+        const auto t_switch = std::chrono::steady_clock::now();
         SwitchToSubmasterByAddress(submaster);
+        route_us += us_since(t_switch);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -1780,10 +1810,12 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             group_keys.push_back(object_keys[idx]);
         }
 
+        const auto t_rpc = std::chrono::steady_clock::now();
         auto group_result =
             invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
                              GetReplicaListResponse>(
                 group_keys.size(), group_keys, tenant_id, trace_id, client_id_);
+        rpc_us += us_since(t_rpc);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -1791,6 +1823,7 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
 
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
+    const auto t_retry = std::chrono::steady_clock::now();
     RetryBatchOnStaleRoute<GetReplicaListResponse>(
         tenant_id, object_keys, results,
         [this, &results, tenant_id, trace_id](
@@ -1814,6 +1847,9 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             }
             return all_ok;
         });
+    const int64_t retry_us = us_since(t_retry);
+    AccumulateQueryTiming(g_request_timing, route_us, rpc_us, retry_us,
+                          retry_us > 0 ? 1 : 0);
 
     timer.LogResponse("result=", results.size(), " operations");
     return results;
@@ -2193,8 +2229,14 @@ tl::expected<PutStartResult, ErrorCode> MasterClient::UpsertStart(
     ScopedVLogTimer timer(1, "MasterClient::UpsertStart");
     timer.LogRequest("key=", key, ", slice_count=", slice_lengths.size());
 
+    const auto t_switch = std::chrono::steady_clock::now();
     ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), key);
+    const int64_t switch_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_switch)
+            .count();
     if (switch_err != ErrorCode::OK) {
+        AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
         timer.LogResponse("error_code=", switch_err);
         return tl::make_unexpected(switch_err);
     }
@@ -2205,12 +2247,20 @@ tl::expected<PutStartResult, ErrorCode> MasterClient::UpsertStart(
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+    RoutedCallTiming timing;
     auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertStart,
                                             PutStartResult>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
-        client_id_, key, total_slice_length, config, tenant_id_.value(),
-        trace_id);
+        &timing, tenant_id_.value(), key, /*rpc_stat_key=*/0, client_id_, key,
+        total_slice_length, config, tenant_id_.value(), trace_id);
     timer.LogResponseExpected(result);
+    // The upsert "query" phase is the UpsertStart RPC: expose the same
+    // route/rpc/retry sub-segments the read side reports.
+    const int64_t query_retry_us = timing.route_refresh_us +
+                                   timing.retry_switch_us + timing.rpc_retry_us +
+                                   timing.backoff_us;
+    AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
+                          query_retry_us,
+                          timing.retry_count + timing.backoff_count);
     return result;
 }
 

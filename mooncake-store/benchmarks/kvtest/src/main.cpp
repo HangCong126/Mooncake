@@ -14,6 +14,8 @@
 
 #include <glog/logging.h>
 
+#include "glog_compat.h"
+
 #include <atomic>
 #include <chrono>
 #include <csignal>

@@ -75,6 +75,38 @@ using ub::parseTransportType;
 using ub::IntentType;
 using ub::Request;
 
+// Observability-only per-slice timing snapshot for a terminal task.
+// Timestamps are steady_clock nanoseconds since epoch (the same clock the UB
+// transport stamps internally). All fields except `offset`/`length` may be 0
+// when the corresponding checkpoint was not recorded.
+struct TentSliceTiming {
+    uint64_t offset{0};          // byte offset within the task request
+    size_t length{0};            // slice length in bytes
+    uint64_t queued_ns{0};       // enqueued onto a worker queue
+    uint64_t dequeued_ns{0};     // dequeued by a posting worker
+    uint64_t route_ready_ns{0};  // route / remote metadata resolved
+    uint64_t path_selected_ns{0};  // endpoint + quota selected
+    uint64_t segments_ready_ns{0};  // local + remote segments ready
+    uint64_t posted_ns{0};       // post committed to the device
+    uint64_t post_returned_ns{0};  // post call returned
+    uint64_t done_ns{0};         // completion resolved (terminal)
+    uint32_t attempt{0};         // posting attempt ordinal
+    uint32_t defer_count{0};     // capacity-pressure deferrals
+    uint64_t remote_segment_id{LOCAL_SEGMENT_ID};
+    int remote_device_id{-1};
+    int local_topology_id{-1};
+};
+
+// Observability-only task timing snapshot. Task-level stamps are filled from
+// the runtime TaskInfo; slice-level data comes from the transport.
+struct TentTaskTiming {
+    uint64_t start_ns{0};       // request submit
+    uint64_t dispatch_ns{0};    // initial dispatch (left admission queue)
+    uint64_t first_post_ns{0};  // first slice posted
+    uint64_t terminal_ns{0};    // task reached a terminal state
+    std::vector<TentSliceTiming> slices;
+};
+
 using ub::TransferStatusEnum;
 using ub::INITIAL;
 using ub::PENDING;

@@ -58,6 +58,8 @@ class UbTransport final : public Transport {
         SubBatchRef batch, const std::vector<Request>& request_list) override;
     Status getTransferStatus(SubBatchRef batch, int task_id,
                              TransferStatus& status) override;
+    Status getTaskTiming(SubBatchRef batch, int task_id,
+                         TentTaskTiming& timing) override;
 
     bool supportsCancellation() const override { return true; }
     Status cancelTransferTask(SubBatchRef batch, int task_id) override;

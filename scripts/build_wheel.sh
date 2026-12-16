@@ -211,11 +211,20 @@ if [ -f ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so ]; then
     cp ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so mooncake-wheel/mooncake/libtransfer_engine.so
 fi
 
+# Copy libtent_metrics.so whenever the build produced it: any TENT-enabled
+# build (USE_TENT=ON) makes engine.so/store.so take a DT_NEEDED on it, and
+# auditwheel must find the library inside the wheel. Mirrors the CMake
+# install(TARGETS tent_metrics) co-location rule in
+# mooncake-integration/CMakeLists.txt.
+if [ -f "${BUILD_DIR}/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so" ]; then
+    echo "Copying libtent_metrics.so..."
+    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so" mooncake-wheel/mooncake/
+fi
+
 # Copy TENT artifacts for the memfabric wheel.
 if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
     echo "Copying TENT libraries and Python extension..."
     cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/libtent_shared.so" mooncake-wheel/mooncake/
-    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so" mooncake-wheel/mooncake/
     cp "${BUILD_DIR}"/mooncake-transfer-engine/tent/src/python/tent.cpython-*.so mooncake-wheel/mooncake/
 fi
 

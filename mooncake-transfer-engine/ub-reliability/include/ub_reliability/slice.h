@@ -892,6 +892,40 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
         return slices_;
     }
 
+    // Observability-only: build the per-slice timing snapshot for a terminal
+    // task. Returns nullopt until the task has reached a terminal state.
+    // Lock order: task mutex -> slice mutex. No path takes the reverse order
+    // (a slice notifies its task only after releasing its own lock).
+    [[nodiscard]] std::optional<TentTaskTiming> timingSnapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!terminal_notified_) return std::nullopt;
+        TentTaskTiming timing;
+        timing.terminal_ns = terminal_ns_;
+        timing.slices.reserve(slices_.size());
+        for (const auto& slice : slices_) {
+            const auto snap = slice->snapshot();
+            const auto& spec = slice->spec();
+            TentSliceTiming entry;
+            entry.offset = spec.request_offset;
+            entry.length = spec.length;
+            entry.queued_ns = snap.queued_ns;
+            entry.dequeued_ns = snap.dequeued_ns;
+            entry.route_ready_ns = snap.route_ready_ns;
+            entry.path_selected_ns = snap.path_selected_ns;
+            entry.segments_ready_ns = snap.segments_ready_ns;
+            entry.posted_ns = snap.posted_ns;
+            entry.post_returned_ns = snap.post_returned_ns;
+            entry.done_ns = snap.terminal_ns;
+            entry.attempt = snap.attempt;
+            entry.defer_count = snap.defer_count;
+            entry.remote_segment_id = snap.path.remote_segment_id;
+            entry.remote_device_id = snap.path.remote_device_id;
+            entry.local_topology_id = snap.path.local_topology_id;
+            timing.slices.push_back(std::move(entry));
+        }
+        return timing;
+    }
+
    private:
     friend class UbSlice;
 

@@ -301,10 +301,19 @@ class TransferEngine {
     Status getBatchTransferStatus(BatchID batch_id, TransferStatus& status);
 
     // Read-only per-slice timing samples of one task (observability). Valid
-    // only after the task reached a terminal state. Not supported for TENT
-    // transports or scheduler-owned batches.
+    // only after the task reached a terminal state. Under TENT (UB rail) the
+    // TENT timing snapshot is translated; classic scheduler-owned batches are
+    // not supported.
     Status getSliceTimings(BatchID batch_id, size_t task_id,
                            std::vector<Transport::SliceTiming>& timings);
+    Status getTaskPhaseTiming(BatchID batch_id, size_t task_id,
+                              Transport::TaskPhaseTiming& timing);
+    // Single-snapshot variant of getTaskPhaseTiming + getSliceTimings. Under
+    // TENT the engine timing record is fetched once instead of twice, so
+    // callers that need both views do not pay two full per-slice walks.
+    Status getTaskTimingView(BatchID batch_id, size_t task_id,
+                             Transport::TaskPhaseTiming& timing,
+                             std::vector<Transport::SliceTiming>& slices);
 
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
 

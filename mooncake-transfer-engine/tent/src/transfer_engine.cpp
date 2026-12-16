@@ -184,6 +184,11 @@ Status TransferEngine::getTransferStatus(BatchID batch_id, size_t task_id,
     return impl_->getTransferStatus(batch_id, task_id, task_status);
 }
 
+Status TransferEngine::getTaskTiming(BatchID batch_id, size_t task_id,
+                                     TentTaskTiming& timing) {
+    return impl_->getTaskTiming(batch_id, task_id, timing);
+}
+
 Status TransferEngine::getTransferStatus(
     BatchID batch_id, std::vector<TransferStatus>& status_list) {
     return impl_->getTransferStatus(batch_id, status_list);

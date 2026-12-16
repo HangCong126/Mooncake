@@ -617,6 +617,10 @@ class Transport {
         volatile bool is_finished = false;
         uint64_t total_bytes = 0;
         BatchID batch_id = 0;
+        // CLOCK_REALTIME ns stamped when the task enters submitTransfer.
+        // Used with Slice::ts (post) and Slice::done_ts (completion) to
+        // derive per-request TE queue / wire / teardown segments.
+        volatile int64_t submit_ts = 0;
 
         // Pointer to the transport that handles this task, set by
         // MultiTransport::submitTransfer(). Used to delegate
@@ -676,6 +680,26 @@ class Transport {
         uint64_t length = 0;
         int64_t post_ts = 0;
         int64_t done_ts = 0;
+        uint64_t offset = 0;
+        // Optional prepare sub-phase timestamps (steady-clock ns). Only the
+        // TENT UB rail fills these today; the classic path leaves them zero.
+        uint64_t queued_ns = 0;
+        uint64_t dequeued_ns = 0;
+        uint64_t route_ready_ns = 0;
+        uint64_t path_selected_ns = 0;
+        uint64_t segments_ready_ns = 0;
+        uint64_t post_returned_ns = 0;
+        uint32_t attempt = 0;
+        uint32_t defer_count = 0;
+    };
+
+    // Task-level phase timestamps (clock domain is transport-defined; only
+    // differences are meaningful). Classic engine fills start_ts only.
+    struct TaskPhaseTiming {
+        int64_t start_ts = 0;       // request submit
+        int64_t dispatch_ts = 0;    // initial dispatch
+        int64_t first_post_ts = 0;  // first slice posted
+        int64_t terminal_ts = 0;    // task reached terminal state
     };
 
     struct BatchDesc {

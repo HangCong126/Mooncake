@@ -790,6 +790,10 @@ class RealClient : public PyClient {
         std::chrono::steady_clock::time_point t_query;
         std::chrono::steady_clock::time_point t_prep;
         std::chrono::system_clock::time_point t0_wall;
+        // Metadata-query RPC sub-segments, snapshotted right after BatchQuery.
+        int64_t query_route_us = 0;
+        int64_t query_rpc_us = 0;
+        int64_t query_retry_us = 0;
     };
 
     // Dependency-injected overload used to verify routing decisions without

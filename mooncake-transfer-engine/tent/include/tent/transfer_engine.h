@@ -357,6 +357,12 @@ class TransferEngine {
     Status getTransferStatus(BatchID batch_id,
                              std::vector<TransferStatus>& status_list);
 
+    // Observability-only: per-slice + task-level timing snapshot for a
+    // terminal task. Derived/merged tasks are attributed to their physical
+    // owner. Transports without timing support return NotImplemented.
+    Status getTaskTiming(BatchID batch_id, size_t task_id,
+                         TentTaskTiming& timing);
+
     Status getTransferStatus(BatchID batch_id, TransferStatus& overall_status);
 
     // Drive one progress step on a batch and return its aggregated status.
