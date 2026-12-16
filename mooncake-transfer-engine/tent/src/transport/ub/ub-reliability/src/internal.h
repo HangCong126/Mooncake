@@ -84,7 +84,7 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     bool ordered{}, stopping{}, closed{};
     uint64_t peer_epoch{}, sequence{};
     Clock::time_point next_probe{};
-    PooledReliability core;
+    PooledReliability engine;
 
     std::unordered_map<urma_target_seg_t*, std::shared_ptr<Segment>> segments;
     std::unordered_map<urma_target_jetty_t*, std::shared_ptr<Target>> targets;

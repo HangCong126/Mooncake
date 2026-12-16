@@ -317,7 +317,7 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
             in_use_before = bucket.in_use;
             // LIFO scan: newest returned member first; JFC credit matching
             // happens inside the LIFO order (non-blocking reservation).
-            auto slot = ub_core::reserveLane(
+            auto slot = ub_reliability::core::reserveLane(
                 bucket.prefilling ? 0 : bucket.idle.size(), 0, [&](size_t i) {
                     auto token =
                         credits_->tryReserve(bucket.idle[i]->jfc_index, 1);
@@ -1501,7 +1501,7 @@ ClaimVerdict SendJettyPool::tryClaimPost(
         return ClaimVerdict{ClaimClosed::kMemberRetired};
     }
     const PoolMember& member = *request.member;
-    return ClaimVerdict{ub_core::checkClaim(
+    return ClaimVerdict{ub_reliability::core::checkClaim(
         stopping_,
         member.pool_key == pool_key && member.state == PoolMemberState::kInUse,
         member.lane.lane_generation, request.lane_generation,

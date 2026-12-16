@@ -1,11 +1,11 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_core/pooled_host_api.h"
+#include "ub_reliability/core/pooled_host_api.h"
 
 #include <utility>
 
-namespace mooncake::ub_core {
+namespace mooncake::ub_reliability::core {
 
 bool PooledReliability::publishPath(const PathPublication& path) {
     if (path.id == 0 || path.generation == 0 || path.evidence_epoch == 0 ||
@@ -319,4 +319,4 @@ uint64_t PooledReliability::lateCompletions() const {
     return late_completions_;
 }
 
-}  // namespace mooncake::ub_core
+}  // namespace mooncake::ub_reliability::core

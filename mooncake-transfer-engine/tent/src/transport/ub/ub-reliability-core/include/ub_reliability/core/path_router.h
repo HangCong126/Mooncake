@@ -3,12 +3,12 @@
 
 #pragma once
 
-#include "ub_core/path_score.h"
+#include "ub_reliability/core/path_score.h"
 
 #include <optional>
 #include <vector>
 
-namespace mooncake::ub_core {
+namespace mooncake::ub_reliability::core {
 
 // Observations only. The adapter supplies facts in inventory order and can
 // reserve exactly one requested entry. It never returns a preferred path.
@@ -86,4 +86,4 @@ class PathRouter final {
                                Inventory& inventory);
 };
 
-}  // namespace mooncake::ub_core
+}  // namespace mooncake::ub_reliability::core

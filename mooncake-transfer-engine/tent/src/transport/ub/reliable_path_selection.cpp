@@ -45,8 +45,8 @@ Status UbWorkers::routeTransfer(const PendingSlice& pending, Route& route,
                     publication_revision, peer_endpoint_epoch);
     if (graph && !route.adjacency().peer_eid_unmatched) {
         const auto inspect = [&](size_t begin, size_t count,
-                                 ub_core::PathFacts* out) {
-            constexpr auto batch = ub_core::PathRouter::kBatch;
+                                 ub_reliability::core::PathFacts* out) {
+            constexpr auto batch = ub_reliability::core::PathRouter::kBatch;
             std::array<UbPostPath, batch> paths;
             std::array<QuotaAvailability, batch> capacity;
             std::array<double, batch> bandwidth;
@@ -109,7 +109,7 @@ Status UbWorkers::routeTransfer(const PendingSlice& pending, Route& route,
             }
         };
         bool expired = false;
-        const auto decision = ub_core::PathRouter::select(
+        const auto decision = ub_reliability::core::PathRouter::select(
             graph->edges.size(), pending.slice->snapshot().retry_count, inspect,
             [&](size_t index) {
                 const auto& edge = graph->edges[index];
@@ -133,7 +133,7 @@ Status UbWorkers::routeTransfer(const PendingSlice& pending, Route& route,
             table_only = true;
             return Status::OK();
         }
-        using ub_core::Blocked;
+        using ub_reliability::core::Blocked;
         if (!expired && !decision.stale && decision.blocked != Blocked::kNone) {
             plan.reason = decision.blocked == Blocked::kQuota
                               ? DeferReason::kQuota

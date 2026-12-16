@@ -90,7 +90,7 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails,
             !rail.jetty.jfs_cfg.depth || rail.jetty.jetty_grp ||
             rail.jfr.trans_mode != URMA_TM_RM ||
             rail.jetty.jfs_cfg.trans_mode != URMA_TM_RM ||
-            !impl->core.publishPath(
+            !impl->engine.publishPath(
                 {rail.id, 1, 1, true, PathHealth::kEligible})) {
             impl->release();
             return {};

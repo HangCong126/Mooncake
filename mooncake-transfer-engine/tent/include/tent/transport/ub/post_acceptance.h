@@ -3,8 +3,8 @@
 
 #pragma once
 
-#include "ub_core/post_acceptance.h"
+#include "ub_reliability/core/post_acceptance.h"
 
 namespace mooncake::tent::ub::pooled {
-using ub_core::PostAcceptance;
+using ub_reliability::core::PostAcceptance;
 }  // namespace mooncake::tent::ub::pooled

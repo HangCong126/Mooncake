@@ -10,9 +10,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "ub_core/post_acceptance.h"
+#include "ub_reliability/core/post_acceptance.h"
 
-namespace mooncake::ub_core {
+namespace mooncake::ub_reliability::core {
 
 // Host-neutral contract for a physical, non-bonding, pooled send path. The
 // host owns its RPC, WR format, poller, business quota and buffer lifetime.
@@ -208,4 +208,4 @@ class PooledReliability final {
     uint64_t late_completions_{0};
 };
 
-}  // namespace mooncake::ub_core
+}  // namespace mooncake::ub_reliability::core

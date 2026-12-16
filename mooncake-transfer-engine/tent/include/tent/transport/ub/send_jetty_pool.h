@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "tent/common/status.h"
-#include "ub_core/lane.h"
+#include "ub_reliability/core/lane.h"
 #include "tent/transport/ub/admission.h"
 #include "tent/transport/ub/jfc.h"
 #include "tent/transport/ub/native_budget.h"
@@ -272,7 +272,7 @@ struct LeaseWithCredit {
 // check total for a future multi-owner / background-retirement model and pin
 // the intended verdicts in unit tests. They must not be read as evidence of a
 // current race, and no extra lock is needed on their account.
-using ub_core::ClaimClosed;
+using ub_reliability::core::ClaimClosed;
 
 inline const char* claimClosedName(ClaimClosed closed) noexcept {
     switch (closed) {

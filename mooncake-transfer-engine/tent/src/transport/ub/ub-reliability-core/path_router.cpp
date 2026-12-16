@@ -1,12 +1,12 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_core/path_router.h"
+#include "ub_reliability/core/path_router.h"
 
 #include <algorithm>
 #include <array>
 
-namespace mooncake::ub_core {
+namespace mooncake::ub_reliability::core {
 namespace {
 
 struct Ranked {
@@ -134,4 +134,4 @@ ResolutionPlan PathRouter::planResolution(const std::vector<PathFacts>& rails,
     return plan;
 }
 
-}  // namespace mooncake::ub_core
+}  // namespace mooncake::ub_reliability::core

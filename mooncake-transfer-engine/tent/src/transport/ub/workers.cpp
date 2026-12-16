@@ -1850,7 +1850,7 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
                 candidate.inflight_bytes = found->second->inflightBytes();
             }
         }
-        ub_core::PathRouter::orderLocalPorts(ordered);
+        ub_reliability::core::PathRouter::orderLocalPorts(ordered);
     }
     return ordered;
 }
@@ -2016,7 +2016,7 @@ Status UbWorkers::resolveRoute(const PendingSlice& pending, Route& route,
     Status first_error = Status::DeviceNotFound(
         "No ready UB endpoint for any posting path" LOC_MARK);
 
-    std::vector<ub_core::PathFacts> rails;
+    std::vector<ub_reliability::core::PathFacts> rails;
     rails.reserve(combinations);
     bool health_screened_out = false;
     // Declared adjacency is a static configuration fence and runs before any
@@ -2116,7 +2116,7 @@ Status UbWorkers::resolveRoute(const PendingSlice& pending, Route& route,
         // Rail pause is GONE here (design §7.2): the pause state was a local
         // substitute for isolation, and keeping both would double-penalize a
         // path that PLM already excludes.
-        ub_core::PathFacts facts;
+        ub_reliability::core::PathFacts facts;
         if (probe_manager_ != nullptr) {
             facts.healthy =
                 route.probe_peer_id != LOCAL_SEGMENT_ID
@@ -2146,7 +2146,7 @@ Status UbWorkers::resolveRoute(const PendingSlice& pending, Route& route,
                                  remote_id};
         rails.push_back(facts);
     }
-    const auto resolution = ub_core::PathRouter::planResolution(
+    const auto resolution = ub_reliability::core::PathRouter::planResolution(
         rails, snapshot.retry_count, local_devices.size(),
         prepared ? static_cast<size_t>(params_.max_endpoints) : 0);
     const size_t counted_denied =
@@ -2470,9 +2470,9 @@ Status UbWorkers::resolveRoute(const PendingSlice& pending, Route& route,
         return first_error;
     }
 
-    const auto choice = ub_core::PathRouter::select(
+    const auto choice = ub_reliability::core::PathRouter::select(
         candidates.size(), snapshot.retry_count,
-        [&](size_t begin, size_t count, ub_core::PathFacts* out) {
+        [&](size_t begin, size_t count, ub_reliability::core::PathFacts* out) {
             for (size_t i = 0; i < count; ++i) {
                 const auto& entry = candidates[begin + i];
                 const auto cap = quota_->availability(
@@ -2496,7 +2496,8 @@ Status UbWorkers::resolveRoute(const PendingSlice& pending, Route& route,
             return true;
         });
     if (!choice.index) {
-        const bool pool_busy = choice.blocked == ub_core::Blocked::kPool;
+        const bool pool_busy =
+            choice.blocked == ub_reliability::core::Blocked::kPool;
         if (plan) {
             plan->reason =
                 pool_busy ? DeferReason::kPoolIdle : DeferReason::kQuota;

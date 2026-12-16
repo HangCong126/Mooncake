@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "internal.h"
-#include "ub_core/lane.h"
-#include "ub_core/path_router.h"
+#include "ub_reliability/core/lane.h"
+#include "ub_reliability/core/path_router.h"
 
 #include <algorithm>
 #include <new>
@@ -110,7 +110,7 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
         ++lane.receives;
     } else {
         const size_t count = p->pooled ? lane.slots.size() : 1;
-        auto slot = ub_core::reserveLane(count, lane.cursor, [&](size_t i) {
+        auto slot = core::reserveLane(count, lane.cursor, [&](size_t i) {
             return lane.slots[i].outstanding < rail.jetty.jfs_cfg.depth;
         });
         if (!slot) return {};
@@ -124,10 +124,10 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
 
 bool Device::Impl::claimPost(const Candidate& path, const Lease& lease) {
     const auto& lane = lanes[active];
-    return ub_core::checkClaim(
-               stopping, lane.eligible && lane.rail.id == path.id,
-               lane.generation, lease.context_incarnation, lane.epoch,
-               lease.lane_generation) == ub_core::ClaimClosed::kNone;
+    return core::checkClaim(stopping, lane.eligible && lane.rail.id == path.id,
+                            lane.generation, lease.context_incarnation,
+                            lane.epoch,
+                            lease.lane_generation) == core::ClaimClosed::kNone;
 }
 
 void Device::Impl::releaseUnused(Lease lease) {
@@ -185,9 +185,9 @@ std::optional<size_t> Device::Impl::selectPath(bool peer_handshake) const {
     const size_t start = lanes[active].eligible || lanes[active].awaiting_peer
                              ? active
                              : active + 1;
-    return ub_core::PathRouter::select(
+    return core::PathRouter::select(
                lanes.size(), start,
-               [&](size_t begin, size_t count, ub_core::PathFacts* out) {
+               [&](size_t begin, size_t count, core::PathFacts* out) {
                    for (size_t i = 0; i < count; ++i) {
                        const auto& lane = lanes[begin + i];
                        auto& facts = out[i];
@@ -253,9 +253,9 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
                     op,         p.get(),
                     nullptr,    LengthPolicy::kSuccessImpliesFullLength};
         auto result =
-            core.submit({lane.rail.id, lane.generation}, req, *this, *this);
+            engine.submit({lane.rail.id, lane.generation}, req, *this, *this);
         if (result.code != SubmitCode::kSubmitted) return EAGAIN;
-        if (auto rejected = core.progress(result.token, true)) {
+        if (auto rejected = engine.progress(result.token, true)) {
             if (pending.erase(result.token)) queue.pop_back();
             releaseUnused(std::move(rejected->lease));
             // A retry is legal only for proven zero acceptance. Queue pressure
@@ -321,8 +321,8 @@ void Device::Impl::fault(size_t index) {
     }
     if (lane.eligible) {
         lane.eligible = false;
-        lane.epoch = core.observePath({lane.rail.id, lane.generation},
-                                      PathHealth::kFaulted);
+        lane.epoch = engine.observePath({lane.rail.id, lane.generation},
+                                        PathHealth::kFaulted);
     }
     if (lane.sends || lane.receives) lane.draining = true;
 }
@@ -345,8 +345,8 @@ void Device::Impl::complete(size_t index, const urma_cr_t& cr) {
     if (!length_ok && cr.status == URMA_CR_SUCCESS)
         p.cr.status = URMA_CR_LOC_LEN_ERR;
     bool success = p.cr.status == URMA_CR_SUCCESS;
-    core.onCompletion(p.token, success, std::nullopt);
-    if (!success || core.needsFence(p.token)) fault(index);
+    engine.onCompletion(p.token, success, std::nullopt);
+    if (!success || engine.needsFence(p.token)) fault(index);
 }
 
 void Device::Impl::settle(AttemptToken token) {
@@ -354,7 +354,7 @@ void Device::Impl::settle(AttemptToken token) {
     if (it == pending.end()) return;
     auto& p = *it->second;
     auto& lane = lanes[p.index];
-    auto settlement = core.progress(token, lane.eligible);
+    auto settlement = engine.progress(token, lane.eligible);
     if (!settlement) return;
     if (settlement->execution == Execution::kUnknown) {
         p.cr = {};
@@ -396,8 +396,8 @@ void Device::Impl::progress() {
             } else if (!lane.eligible) {
                 // Only idle soft faults recover in place. Never revive a
                 // Jetty that entered provider error or had ambiguous DMA.
-                lane.epoch = core.observePath({lane.rail.id, lane.generation},
-                                              PathHealth::kEligible);
+                lane.epoch = engine.observePath({lane.rail.id, lane.generation},
+                                                PathHealth::kEligible);
                 lane.eligible = lane.epoch != 0;
             }
         }
@@ -430,12 +430,12 @@ void Device::Impl::progress() {
                 fenced = false;
         }
         if (!fenced) continue;
-        const auto tokens = core.openAttempts();
+        const auto tokens = engine.openAttempts();
         for (auto token : tokens) {
             auto it = pending.find(token);
             if (it == pending.end() || &lanes[it->second->index] != &lane)
                 continue;
-            core.onFence(token);
+            engine.onFence(token);
             settle(token);
         }
     }
@@ -539,8 +539,8 @@ int Device::activate(PathId id, uint64_t peer_epoch) {
         // under the lock so a stale acknowledgment cannot redirect traffic.
         if (d.selectPath(true) != i) return ESTALE;
         if (lane.awaiting_peer) {
-            lane.epoch = d.core.observePath({id, lane.generation},
-                                            PathHealth::kEligible);
+            lane.epoch = d.engine.observePath({id, lane.generation},
+                                              PathHealth::kEligible);
             if (!lane.epoch) return EIO;
             lane.awaiting_peer = false;
             lane.eligible = true;
@@ -557,7 +557,7 @@ int Device::activate(PathId id, uint64_t peer_epoch) {
 void Device::Impl::stop() {
     if (stopping) return;
     stopping = true;
-    core.beginStop();
+    engine.beginStop();
     for (size_t i = 0; i < lanes.size(); ++i) fault(i);
 }
 

@@ -12,15 +12,15 @@ if(USE_UB_RELIABILITY)
   add_library(tent_ub_portable INTERFACE)
   target_link_libraries(tent_ub_portable INTERFACE ub_reliability_portable)
 else()
-  set(UB_CORE_TARGET tent_ub_portable)
-  include(ub-core/portable.cmake)
+  set(UB_RELIABILITY_CORE_TARGET tent_ub_portable)
+  include(ub-reliability-core/portable.cmake)
 endif()
 
 target_include_directories(
   tent_ub_portable
   INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../../include>)
 target_compile_features(tent_ub_portable INTERFACE cxx_std_20)
-target_link_libraries(tent_interface INTERFACE ub_core_headers)
+target_link_libraries(tent_interface INTERFACE ub_reliability_core_headers)
 
 add_library(
   tent_ub_pool STATIC
@@ -81,8 +81,9 @@ endif()
 
 # Both builds of urma_adapter.cpp include the inline SpDiag instrumentation.
 add_library(tent_ub_adapter_deps INTERFACE)
-target_link_libraries(tent_ub_adapter_deps INTERFACE tent_status
-                                                     ub_core_headers Urma::urma)
+target_link_libraries(
+  tent_ub_adapter_deps INTERFACE tent_status ub_reliability_core_headers
+                                 Urma::urma)
 if(TARGET SpDiag::spdiag_lib)
   target_link_libraries(tent_ub_adapter_deps INTERFACE SpDiag::spdiag_lib)
 endif()

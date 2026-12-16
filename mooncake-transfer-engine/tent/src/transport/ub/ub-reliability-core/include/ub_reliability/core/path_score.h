@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <limits>
 
-namespace mooncake::ub_core {
+namespace mooncake::ub_reliability::core {
 
 // Lexicographic path score. Capacity is a hard preference, topology locality
 // remains the primary policy choice, and live pressure breaks ties before
@@ -66,4 +66,4 @@ struct PathScore {
     return lhs.remote_device_id < rhs.remote_device_id;
 }
 
-}  // namespace mooncake::ub_core
+}  // namespace mooncake::ub_reliability::core

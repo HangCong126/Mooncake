@@ -97,8 +97,10 @@ TEST(UbPathSelectionTest, LedgerDrivesTheScoreTieBreak) {
     };
     // Same topology and same quota pressure: only the ledger separates them,
     // and the loaded path must lose.
-    EXPECT_TRUE(ub_core::betterPathScore(score_of(calm), score_of(busy)));
-    EXPECT_FALSE(ub_core::betterPathScore(score_of(busy), score_of(calm)));
+    EXPECT_TRUE(
+        ub_reliability::core::betterPathScore(score_of(calm), score_of(busy)));
+    EXPECT_FALSE(
+        ub_reliability::core::betterPathScore(score_of(busy), score_of(calm)));
 }
 
 // ---------------------------------------------------------------------------

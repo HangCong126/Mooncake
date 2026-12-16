@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "ub_core/path_score.h"
+#include "ub_reliability/core/path_score.h"
 
 #include <array>
 #include <atomic>
@@ -26,7 +26,7 @@ struct DeviceStats {
     uint64_t graph_builds{0};
 };
 
-using ub_core::PathScore;
+using ub_reliability::core::PathScore;
 
 // Each host populates its own edge handles. The graph owns neither a host
 // endpoint nor a native handle. The host evaluates live gates before post.

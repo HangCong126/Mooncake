@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace mooncake::ub_core {
+namespace mooncake::ub_reliability::core {
 
 // Probe at most one complete turn while the host holds its pool lock.
 // The host supplies the physical credit reservation. Start at zero for
@@ -41,4 +41,4 @@ inline ClaimClosed checkClaim(bool stopping, bool live, uint64_t generation,
     return ClaimClosed::kNone;
 }
 
-}  // namespace mooncake::ub_core
+}  // namespace mooncake::ub_reliability::core

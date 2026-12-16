@@ -20,7 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "ub_core/path_router.h"
+#include "ub_reliability/core/path_router.h"
 #include "tent/common/status.h"
 #include "tent/transport/ub/buffers.h"
 #include "tent/transport/ub/completion_record.h"
@@ -307,7 +307,7 @@ class UbWorkers final : public gate::Sink {
         // recovery cooldown). Every other reason is bumped by its release site.
         uint64_t expire_ns{0};
     };
-    using LocalDeviceCandidate = ub_core::LocalPort;
+    using LocalDeviceCandidate = ub_reliability::core::LocalPort;
 
     // popPending distinguishes "took an item", "the deferred set has wake-ups
     // to reflow" and "posting stopped" so the posting loop never sleeps on a
