@@ -710,7 +710,7 @@ if(USE_UB)
                                "${UB_RELIABILITY_DIR}/src/control_executor.cpp"
                                "${UB_RELIABILITY_DIR}/src/tombstone.cpp"
                                "${UB_RELIABILITY_DIR}/src/jfc.cpp"
-                               "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
+                               "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
   target_link_libraries(tent_ub_post_claim_test PRIVATE tent_common gtest
                                                             gtest_main)
   target_include_directories(tent_ub_post_claim_test
@@ -780,7 +780,7 @@ if(USE_UB)
     "${UB_RELIABILITY_DIR}/src/tombstone.cpp"
     "${UB_RELIABILITY_DIR}/src/jfc.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/path_load_ledger.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
+    "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
   target_link_libraries(tent_ub_path_selection_test PRIVATE tent_common gtest
                                                               gtest_main)
   target_include_directories(tent_ub_path_selection_test
@@ -846,7 +846,7 @@ if(USE_UB)
   # separate milestone targets, so these link only the PLM implementation.
   add_executable(
     tent_ub_probe_plm_test ub_probe_plm_test.cpp
-                           "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
+                           "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
   target_link_libraries(tent_ub_probe_plm_test PRIVATE tent_common gtest
                                                        gtest_main)
   target_include_directories(tent_ub_probe_plm_test
@@ -855,7 +855,7 @@ if(USE_UB)
 
   add_executable(
     tent_ub_probe_campaign_test ub_probe_campaign_test.cpp
-                                "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
+                                "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
   target_link_libraries(tent_ub_probe_campaign_test PRIVATE tent_common gtest
                                                             gtest_main)
   target_include_directories(tent_ub_probe_campaign_test
@@ -866,7 +866,7 @@ if(USE_UB)
   # shutdown drain (design §14.2 #4-8, #10, #16).
   add_executable(
     tent_ub_probe_scheduler_test
-    ub_probe_scheduler_test.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp"
+    ub_probe_scheduler_test.cpp "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_scheduler.cpp")
   target_link_libraries(tent_ub_probe_scheduler_test PRIVATE tent_common gtest
                                                              gtest_main)
@@ -879,7 +879,7 @@ if(USE_UB)
   # application, campaign priority.
   add_executable(
     tent_ub_probe_test_mode_test ub_probe_test_mode_test.cpp
-                                 "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
+                                 "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
   target_link_libraries(tent_ub_probe_test_mode_test PRIVATE tent_common gtest
                                                              gtest_main)
   target_include_directories(tent_ub_probe_test_mode_test

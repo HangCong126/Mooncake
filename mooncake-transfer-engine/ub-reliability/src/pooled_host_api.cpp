@@ -3,7 +3,6 @@
 
 #include "ub_reliability/pooled_host_api.h"
 
-#include <algorithm>
 #include <utility>
 
 namespace mooncake::ub_reliability {
@@ -51,100 +50,79 @@ bool PooledReliability::eligible(const Candidate& path) const {
            it->second.generation == path.generation;
 }
 
-std::vector<Candidate> PooledReliability::rankPaths(
-    std::span<const Candidate> candidates) const {
-    std::vector<Candidate> ranked;
-    {
-        std::lock_guard lock(mutex_);
-        if (stopping_) return ranked;
-        ranked.reserve(candidates.size());
-        for (const auto& candidate : candidates) {
-            if (eligible(candidate)) ranked.push_back(candidate);
-        }
-    }
-    std::sort(ranked.begin(), ranked.end(), [](const Candidate& lhs,
-                                                 const Candidate& rhs) {
-        if (betterPathScore(lhs.score, rhs.score)) return true;
-        if (betterPathScore(rhs.score, lhs.score)) return false;
-        return lhs.id < rhs.id;
-    });
-    return ranked;
-}
-
-SubmitResult PooledReliability::submit(std::span<const Candidate> candidates,
+SubmitResult PooledReliability::submit(const Candidate& path,
                                        const Request& request,
+                                       PooledLanePool& lane_pool,
                                        PooledHost& host) {
     if (request.host_attempt_id == 0) return {};
-    auto ranked = rankPaths(candidates);
-    for (const auto& path : ranked) {
-        {
-            std::lock_guard lock(mutex_);
-            if (stopping_) return {SubmitCode::kStopping, 0, 0};
-        }
-        PooledLanePool* lane_pool = host.lanePoolFor(path, request);
-        if (lane_pool == nullptr) continue;
-        auto leased = lane_pool->tryLease(path, request);
-        if (!leased) continue;
-        if (!leased->valid()) {
-            lane_pool->releaseUnused(std::move(*leased));
-            host.abandonAttempt(request);
-            return {SubmitCode::kUnavailable, 0, 0};
-        }
-        bool still_eligible = false;
-        {
-            std::lock_guard lock(mutex_);
-            still_eligible = !stopping_ && eligible(path);
-        }
-        if (!still_eligible) {
-            lane_pool->releaseUnused(std::move(*leased));
-            host.abandonAttempt(request);
-            return {SubmitCode::kUnavailable, 0, 0};
-        }
-        if (!lane_pool->claimPost(path, *leased)) {
-            lane_pool->releaseUnused(std::move(*leased));
-            host.abandonAttempt(request);
-            return {SubmitCode::kUnavailable, 0, 0};
-        }
-        AttemptToken token = 0;
-        Lease post_lease;
-        {
-            std::lock_guard lock(mutex_);
-            if (!stopping_ && eligible(path)) {
-                token = next_token_++;
-                Attempt attempt;
-                attempt.request = request;
-                attempt.path = path.id;
-                attempt.path_generation = path.generation;
-                attempt.lease = std::move(*leased);
-                attempt.lane_pool = lane_pool;
-                post_lease = attempt.lease;
-                attempts_.emplace(token, std::move(attempt));
-            }
-        }
-        if (token == 0) {
-            lane_pool->releaseUnused(std::move(*leased));
-            host.abandonAttempt(request);
-            return {SubmitCode::kUnavailable, 0, 0};
-        }
-        // Registration precedes native post, so an inline CQE finds its token.
-        PostAcceptance acceptance = PostAcceptance::kUnknown;
-        try {
-            acceptance = host.post(token, path, request, post_lease);
-        } catch (...) {
-            // A throwing post gives no trustworthy acceptance evidence.
-        }
-        {
-            std::lock_guard lock(mutex_);
-            auto it = attempts_.find(token);
-            if (it != attempts_.end()) {
-                it->second.post_returned = true;
-                it->second.acceptance = acceptance;
-            }
-        }
-        return {SubmitCode::kSubmitted, token, path.id};
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) return {SubmitCode::kStopping, 0, 0};
+        if (!eligible(path)) return {SubmitCode::kUnavailable, 0, 0};
     }
-    std::lock_guard lock(mutex_);
-    return {stopping_ ? SubmitCode::kStopping : SubmitCode::kUnavailable, 0, 0};
+    auto leased = lane_pool.tryLease(path, request);
+    if (!leased) {
+        std::lock_guard lock(mutex_);
+        return {stopping_ ? SubmitCode::kStopping : SubmitCode::kUnavailable,
+                0, 0};
+    }
+    if (!leased->valid()) {
+        lane_pool.releaseUnused(std::move(*leased));
+        host.abandonAttempt(request);
+        return {SubmitCode::kUnavailable, 0, 0};
+    }
+    bool still_eligible = false;
+    {
+        std::lock_guard lock(mutex_);
+        still_eligible = !stopping_ && eligible(path);
+    }
+    if (!still_eligible) {
+        lane_pool.releaseUnused(std::move(*leased));
+        host.abandonAttempt(request);
+        return {SubmitCode::kUnavailable, 0, 0};
+    }
+    if (!lane_pool.claimPost(path, *leased)) {
+        lane_pool.releaseUnused(std::move(*leased));
+        host.abandonAttempt(request);
+        return {SubmitCode::kUnavailable, 0, 0};
+    }
+    AttemptToken token = 0;
+    Lease post_lease;
+    {
+        std::lock_guard lock(mutex_);
+        if (!stopping_ && eligible(path)) {
+            token = next_token_++;
+            Attempt attempt;
+            attempt.request = request;
+            attempt.path = path.id;
+            attempt.path_generation = path.generation;
+            attempt.lease = std::move(*leased);
+            attempt.lane_pool = &lane_pool;
+            post_lease = attempt.lease;
+            attempts_.emplace(token, std::move(attempt));
+        }
+    }
+    if (token == 0) {
+        lane_pool.releaseUnused(std::move(*leased));
+        host.abandonAttempt(request);
+        return {SubmitCode::kUnavailable, 0, 0};
+    }
+    // Registration precedes native post, so an inline CQE finds its token.
+    PostAcceptance acceptance = PostAcceptance::kUnknown;
+    try {
+        acceptance = host.post(token, path, request, post_lease);
+    } catch (...) {
+        // A throwing post gives no trustworthy acceptance evidence.
+    }
+    {
+        std::lock_guard lock(mutex_);
+        auto it = attempts_.find(token);
+        if (it != attempts_.end()) {
+            it->second.post_returned = true;
+            it->second.acceptance = acceptance;
+        }
+    }
+    return {SubmitCode::kSubmitted, token, path.id};
 }
 
 void PooledReliability::onCompletion(AttemptToken token, bool success,
@@ -206,8 +184,7 @@ bool PooledReliability::needsFenceLocked(const Attempt& a) const {
            a.faulted || stopping_;
 }
 
-bool PooledReliability::requestFence(AttemptToken token, PooledHost& host) {
-    (void)host;
+bool PooledReliability::requestFence(AttemptToken token) {
     Lease lease;
     PooledLanePool* lane_pool = nullptr;
     {

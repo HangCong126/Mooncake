@@ -25,48 +25,10 @@ if(USE_UB)
                                PRIVATE TENT_UB_MOCK_ADAPTER=1)
   endif()
 
-  # TENT runtime contains RC, unpooled and bonding behavior. It owns the
-  # provider integration and consumes only the reusable pooled core.
-  add_library(tent_ub_runtime STATIC
-              admission.cpp
-              attempt_gate.cpp
-              bootstrap.cpp
-              buffers.cpp
-              cold_resolve_scheduler.cpp
-              completion_record.cpp
-              context.cpp
-              device.cpp
-              endpoint.cpp
-              endpoint_store.cpp
-              identity_import.cpp
-              jetty_pool.cpp
-              jetty_refill_worker.cpp
-              node_target_quota.cpp
-              path_load_ledger.cpp
-              path_registry.cpp
-              pooled_plane.cpp
-              probe_bootstrap.cpp
-              probe_link_manager.cpp
-              probe_peer_coordinator.cpp
-              probe_peer_handshake.cpp
-              probe_peer_registry.cpp
-              probe_peer_source.cpp
-              probe_poster_urma.cpp
-              probe_provider_standalone.cpp
-              probe_scheduler.cpp
-              probe_topology.cpp
-              quota.cpp
-              rail_monitor.cpp
-              sha256.cpp
-              target_registry.cpp
-              workers.cpp)
-  target_link_libraries(tent_ub_runtime
-                        PUBLIC ub_reliability_portable ub_reliability_pool)
-  if(TARGET mooncake_common)
-    target_link_libraries(tent_ub_runtime PRIVATE mooncake_common)
-  endif()
-  set_target_properties(tent_ub_runtime
-                        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  # Preserve the existing TENT target name for consumers. The runtime itself
+  # now lives in ub_reliability_device; only the TENT provider stays here.
+  add_library(tent_ub_runtime INTERFACE)
+  target_link_libraries(tent_ub_runtime INTERFACE ub_reliability_device)
 
   add_library(tent_xport_ub STATIC ub_transport.cpp)
   # The module itself is host-neutral; the TENT host adapter in

@@ -4,7 +4,7 @@
 // Module-owned pooled data plane for ub_reliability::PooledReliability.
 //
 // Every pooled attempt enters the portable core through PooledReliability::
-// submit(). The core owns path eligibility/ranking, attempt registration,
+// submit(). The core rechecks path eligibility and owns attempt registration,
 // post ordering, completion evidence aggregation, fence decisions and the
 // final lease disposition. Module-owned lane capabilities (Jetty pool lease,
 // shared-JFC credit, post-right claim and async drain) live in
@@ -15,7 +15,6 @@
 #include "ub_reliability/pooled_plane.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <limits>
 #include <optional>
@@ -307,9 +306,6 @@ void PooledPlane::submitPooled(
     ub_reliability::Candidate candidate;
     if (pathIdFor(path, candidate.id)) {
         candidate.generation = path.endpoint_generation;
-        // TENT already selected and scored the path; the core ranking only
-        // needs a comparable score when several candidates are offered.
-        candidate.score = ub_reliability::PathScore{};
     }
 
     ub_reliability::Request request;
@@ -326,9 +322,8 @@ void PooledPlane::submitPooled(
     request.length_policy =
         ub_reliability::LengthPolicy::kSuccessImpliesFullLength;
 
-    std::array<ub_reliability::Candidate, 1> candidates{candidate};
     ub_reliability::SubmitResult result =
-        core_.submit(candidates, request, *this);
+        core_.submit(candidate, request, lane_service_, *this);
 
     if (result.code == ub_reliability::SubmitCode::kSubmitted) {
         std::shared_ptr<UbWorkers::BusinessRecord> record;
@@ -392,15 +387,6 @@ void PooledPlane::submitPooled(
     workers_.deferPending(
         pending, DeferReason::kPathUnavailable, a.epochs.path,
         deadlineAfter(steadyNowNs(), kTimedDeferNs));
-}
-
-ub_reliability::PooledLanePool* PooledPlane::lanePoolFor(
-    const ub_reliability::Candidate& path,
-    const ub_reliability::Request& request) {
-    (void)path;
-    auto* a = static_cast<Attempt*>(request.host_cookie);
-    if (a == nullptr || !a->lane.pool) return nullptr;
-    return &lane_service_;
 }
 
 void PooledPlane::abandonAttempt(
@@ -696,7 +682,7 @@ void PooledPlane::markTimeout(
         // fence-eligible so the provider can prove old DMA stopped.
         core_.reportFault(token);
     }
-    (void)core_.requestFence(token, *this);
+    (void)core_.requestFence(token);
 }
 
 void PooledPlane::onFenceProven(
@@ -771,7 +757,7 @@ void PooledPlane::finalizeRecord(
             PostAcceptance::kNotAccepted;
     if ((timed_out || contradictory_not_accepted) &&
         core_.needsFence(token)) {
-        (void)core_.requestFence(token, *this);
+        (void)core_.requestFence(token);
     }
 }
 

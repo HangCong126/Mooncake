@@ -66,8 +66,10 @@ class Device final {
    public:
     struct Batch;
 
+    // The host supplies its provider adapter. TENT chooses its default native
+    // adapter in UbTransport; this module does not link a host-specific factory.
     explicit Device(
-        std::shared_ptr<ub::UrmaAdapter> adapter = nullptr,
+        std::shared_ptr<ub::UrmaAdapter> adapter,
         std::shared_ptr<ub::ProbeResourceProvider> probe_provider = nullptr,
         std::shared_ptr<ub::ProbePoster> probe_poster = nullptr,
         ub::ProbePeerDescriptorSource* probe_peer_source = nullptr);

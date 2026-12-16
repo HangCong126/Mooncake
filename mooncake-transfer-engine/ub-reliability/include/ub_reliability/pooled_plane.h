@@ -5,7 +5,7 @@
 // core (ub_reliability::PooledReliability).
 //
 // Layering contract:
-//   * the portable core (pooled_host_api.h) owns path eligibility/ranking,
+//   * the portable core (pooled_host_api.h) rechecks path eligibility and owns
 //     attempt registration, post ordering, completion evidence aggregation,
 //     fence decisions and lease settlement verdicts. It has no TENT types;
 //   * the module-owned JettyLaneService (ub-reliability) owns the pooled send
@@ -140,12 +140,9 @@ class PooledPlane final : public ub_reliability::PooledHost {
                                         ub_reliability::PathId& out);
 
     // ---- ub_reliability::PooledHost ---------------------------------------
-    // The host only binds the module lane service, performs the native WR
-    // post and undoes host-side business reservations. Leasing, shared-JFC
-    // credit, claim gating and async drain are owned by JettyLaneService.
-    ub_reliability::PooledLanePool* lanePoolFor(
-        const ub_reliability::Candidate& path,
-        const ub_reliability::Request& request) override;
+    // The host performs the native WR post and undoes business reservations.
+    // Leasing, shared-JFC credit, claim gating and async drain are owned by
+    // JettyLaneService, which is passed directly to core_.submit().
     ub_reliability::PostAcceptance post(
         ub_reliability::AttemptToken token,
         const ub_reliability::Candidate& path,

@@ -292,8 +292,7 @@ struct Device::Impl {
          std::shared_ptr<ub::ProbeResourceProvider> injected_probe_provider,
          std::shared_ptr<ub::ProbePoster> injected_probe_poster,
          ub::ProbePeerDescriptorSource* injected_peer_source)
-        : adapter(injected ? std::move(injected)
-                           : ub::createDefaultUrmaAdapter()),
+        : adapter(std::move(injected)),
           probe_peer_source(injected_peer_source),
           probe_provider(std::move(injected_probe_provider)),
           probe_poster(std::move(injected_probe_poster)) {}

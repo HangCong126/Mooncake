@@ -7,12 +7,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <unordered_map>
 #include <vector>
 
 #include "ub_reliability/post_acceptance.h"
-#include "ub_reliability/reliable_device.h"
 
 namespace mooncake::ub_reliability {
 
@@ -45,7 +43,6 @@ struct PathPublication {
 struct Candidate {
     PathId id{0};
     uint64_t generation{0};
-    PathScore score{};
 };
 
 struct Request {
@@ -78,14 +75,13 @@ struct Lease {
 
 // Module-owned pooled send-lane service. The physical send Jetty pool, shared
 // JFC credit ledger, post-right claim and provider-verifiable async drain are
-// reliability-module capabilities; a host binds its paths/attempts to this
-// service instead of reimplementing pooling. Called outside core locks.
+// reliability-module capabilities; the adapter passes this service with its
+// already selected path. Called outside core locks.
 class PooledLanePool {
    public:
     virtual ~PooledLanePool() = default;
     // Acquire one send lane (Jetty + JFC credit + lane identity) for the
-    // candidate. std::nullopt means the candidate currently cannot be served
-    // (capacity/stopping); the core tries the next candidate.
+    // already selected physical path. std::nullopt means it cannot be served.
     virtual std::optional<Lease> tryLease(const Candidate& path,
                                           const Request& request) = 0;
     // Final gate under the pool's synchronization immediately before native
@@ -101,19 +97,14 @@ class PooledLanePool {
     virtual bool requestFence(AttemptToken token, const Lease& lease) = 0;
 };
 
-// What the transport host uniquely owns: binding a candidate/attempt to the
-// module lane service, constructing and posting the host's native WR, and
-// undoing host-side business reservations when an attempt never posted. All
+// What the transport host uniquely owns: constructing and posting the native
+// WR, and undoing business reservations when an attempt never posted. All
 // callbacks run outside core locks on the thread calling into the core.
 // post may deliver a CQE inline through PooledReliability::onCompletion before
 // returning its acceptance verdict.
 class PooledHost {
    public:
     virtual ~PooledHost() = default;
-    // Return the module lane service serving this candidate, or nullptr if
-    // the host cannot bind one (the core tries the next candidate).
-    virtual PooledLanePool* lanePoolFor(const Candidate& path,
-                                        const Request& request) = 0;
     // Construct the host WR over the leased module lane, publish the host
     // attempt record and perform the native post. Must not throw; a throwing
     // post is treated as kUnknown acceptance by the core.
@@ -122,8 +113,7 @@ class PooledHost {
                                 const Lease& lease) = 0;
     // Undo host-side business reservations (task permit/outstanding/quota,
     // business defer/retry) after the lane service returned an unused lease.
-    // submit stops trying candidates after this callback; those request-level
-    // reservations are no longer valid for a later native post.
+    // The selected path is not retried with the same request after rollback.
     // Must not release the pooled lane itself: the core already called
     // PooledLanePool::releaseUnused().
     virtual void abandonAttempt(const Request& request) = 0;
@@ -155,10 +145,8 @@ struct Settlement {
 class PooledReliability final {
    public:
     bool publishPath(const PathPublication& path);
-    [[nodiscard]] std::vector<Candidate> rankPaths(
-        std::span<const Candidate> candidates) const;
-    SubmitResult submit(std::span<const Candidate> candidates,
-                        const Request& request, PooledHost& host);
+    SubmitResult submit(const Candidate& selected_path, const Request& request,
+                        PooledLanePool& lane_pool, PooledHost& host);
 
     void onCompletion(AttemptToken token, bool success,
                       std::optional<uint64_t> completed_length);
@@ -167,7 +155,7 @@ class PooledReliability final {
     void onHandlerExit(AttemptToken token);
     void reportFault(AttemptToken token);
     [[nodiscard]] bool needsFence(AttemptToken token) const;
-    bool requestFence(AttemptToken token, PooledHost& host);
+    bool requestFence(AttemptToken token);
     // pool_open is a snapshot. When applying kReturn, the host's pool must
     // recheck its own stop/error epoch under the pool lock and retire if stale.
     [[nodiscard]] std::optional<Settlement> tryFinalize(AttemptToken token,

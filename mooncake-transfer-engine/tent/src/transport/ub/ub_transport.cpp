@@ -76,7 +76,8 @@ UbTransport::UbTransport(
     std::shared_ptr<ub::ProbePoster> probe_poster,
     ub::ProbePeerDescriptorSource* probe_peer_source)
     : device_(std::make_unique<ub_reliability::Device>(
-          std::move(adapter), std::move(probe_provider), std::move(probe_poster),
+          adapter ? std::move(adapter) : ub::createDefaultUrmaAdapter(),
+          std::move(probe_provider), std::move(probe_poster),
           probe_peer_source)) {}
 
 UbTransport::~UbTransport() = default;
