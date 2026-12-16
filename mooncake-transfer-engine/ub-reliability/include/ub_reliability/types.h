@@ -180,6 +180,35 @@ struct Request {
     IntentType intent_type = IntentType::INTENT_UNSPEC;
 };
 
+// Observability-only timing snapshots for a terminal task. The transport
+// records slice checkpoints; the host runtime fills the task-level stamps.
+// Timestamps use steady_clock nanoseconds since epoch.
+struct TentSliceTiming {
+    uint64_t offset{0};
+    size_t length{0};
+    uint64_t queued_ns{0};
+    uint64_t dequeued_ns{0};
+    uint64_t route_ready_ns{0};
+    uint64_t path_selected_ns{0};
+    uint64_t segments_ready_ns{0};
+    uint64_t posted_ns{0};
+    uint64_t post_returned_ns{0};
+    uint64_t done_ns{0};
+    uint32_t attempt{0};
+    uint32_t defer_count{0};
+    uint64_t remote_segment_id{LOCAL_SEGMENT_ID};
+    int remote_device_id{-1};
+    int local_topology_id{-1};
+};
+
+struct TentTaskTiming {
+    uint64_t start_ns{0};
+    uint64_t dispatch_ns{0};
+    uint64_t first_post_ns{0};
+    uint64_t terminal_ns{0};
+    std::vector<TentSliceTiming> slices;
+};
+
 enum TransferStatusEnum {
     INITIAL,
     PENDING,
