@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/endpoint_store.h"
+#include "tent/transport/ub/endpoint_store.h"
 
 #include <chrono>
 #include <iterator>
@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 namespace {

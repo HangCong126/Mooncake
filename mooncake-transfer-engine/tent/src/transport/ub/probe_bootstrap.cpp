@@ -1,13 +1,13 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/probe_bootstrap.h"
+#include "tent/transport/ub/probe_bootstrap.h"
 
 #include <limits>
 #include <optional>
 #include <unordered_set>
 
-#include "ub_reliability/thirdparty/nlohmann/json.h"
+#include "tent/thirdparty/nlohmann/json.h"
 
 namespace mooncake::tent::ub {
 namespace {

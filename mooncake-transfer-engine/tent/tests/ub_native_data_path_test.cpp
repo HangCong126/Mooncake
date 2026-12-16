@@ -20,23 +20,23 @@
 
 #include "tent/runtime/segment_manager.h"
 #include "tent/runtime/segment_registry.h"
-#include "ub_reliability/buffers.h"
-#include "ub_reliability/cold_resolve_scheduler.h"
-#include "ub_reliability/context.h"
-#include "ub_reliability/endpoint_store.h"
-#include "ub_reliability/node_target_quota.h"
-#include "ub_reliability/quota.h"
-#include "ub_reliability/params.h"
-#include "ub_reliability/rail_monitor.h"
-#include "ub_reliability/topology_attrs.h"
-#include "ub_reliability/task_trace.h"
+#include "tent/transport/ub/buffers.h"
+#include "tent/transport/ub/cold_resolve_scheduler.h"
+#include "tent/transport/ub/context.h"
+#include "tent/transport/ub/endpoint_store.h"
+#include "tent/transport/ub/node_target_quota.h"
+#include "tent/transport/ub/quota.h"
+#include "tent/transport/ub/params.h"
+#include "tent/transport/ub/rail_monitor.h"
+#include "tent/transport/ub/topology_attrs.h"
+#include "tent/transport/ub/task_trace.h"
 #include "tent/transport/ub/ub_probe_views.h"
 #include "tent/transport/ub/ub_transport.h"
-#include "ub_reliability/workers.h"
+#include "tent/transport/ub/workers.h"
 #include "ub_fake_topology.h"
 #include "ub_fake_urma.h"
 
-#include "ub_reliability/jetty_pool.h"
+#include "../src/transport/ub/jetty_pool.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -4793,7 +4793,7 @@ TEST(UbRmPoolTest, PerContextProfilesKeepHeterogeneousPriorityAndMask) {
     // table. Hold the first WR in flight so the next WR must use an alternate.
     // Initial bootstrap can publish another endpoint just after the first
     // write completes. Prime until a full write reuses the same table.
-    ub_reliability::DeviceStats warmed{};
+    ub::DeviceStats warmed{};
     bool warm = false;
     const auto warm_deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
@@ -5005,29 +5005,31 @@ TEST(UbColdResolveSchedulerTest, QueuedResolveRetainsRemoteSegmentSnapshot) {
     };
     auto executor = std::make_shared<DeferredExecutor>();
     std::shared_ptr<AsyncColdResolveScheduler> scheduler;
+    std::weak_ptr<const SegmentDesc> snapshot;
     bool resolved = false;
     ASSERT_TRUE(
         AsyncColdResolveScheduler::create(
             executor,
             [&](const EndpointResolveRequest& request,
                 std::shared_ptr<UbEndpoint>&) {
-                EXPECT_EQ(request.remote_segment->name, "peer");
-                EXPECT_TRUE(
-                    request.remote_segment->getMemory().buffers.empty());
+                EXPECT_EQ(request.remote_segment->name(), "peer");
+                auto pinned = snapshot.lock();
+                EXPECT_EQ(request.remote_segment->identity(), pinned.get());
+                EXPECT_TRUE(pinned && pinned->getMemory().buffers.empty());
                 resolved = true;
                 return Status::OK();
             },
             1, 0, scheduler)
             .ok());
 
-    std::weak_ptr<const SegmentDesc> snapshot;
     {
         auto segment = std::make_shared<SegmentDesc>();
         segment->type = SegmentType::Memory;
         segment->name = "peer";
         snapshot = segment;
         EndpointResolveRequest request;
-        request.remote_segment = std::move(segment);
+        request.remote_segment =
+            std::make_shared<TentSegmentView>(std::move(segment));
         ASSERT_TRUE(scheduler->request(request));
     }
 

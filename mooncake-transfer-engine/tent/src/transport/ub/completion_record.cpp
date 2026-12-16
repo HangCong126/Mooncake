@@ -10,7 +10,7 @@
 //   2. is hardware responsibility provably over?         (evidence + owners)
 //   3. who, if anyone, already disposed of the owners?   (one claim per exit)
 
-#include "ub_reliability/completion_record.h"
+#include "tent/transport/ub/completion_record.h"
 
 #include <cstdio>
 

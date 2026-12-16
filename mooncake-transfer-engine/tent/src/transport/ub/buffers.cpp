@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/buffers.h"
+#include "tent/transport/ub/buffers.h"
 
 #include <algorithm>
 #include <chrono>
@@ -10,9 +10,9 @@
 #include <sstream>
 #include <unordered_set>
 
-#include "ub_reliability/thirdparty/nlohmann/json.h"
+#include "tent/thirdparty/nlohmann/json.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 namespace {

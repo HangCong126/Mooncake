@@ -34,12 +34,6 @@
 namespace mooncake {
 namespace tent {
 using json = nlohmann::json;
-// Generic buffer/device DTOs are owned by the host-neutral reliability module;
-// TENT keeps the historical names as aliases.
-using ub::DeviceDesc;
-using ub::Region;
-using ub::BufferDesc;
-using ub::SegmentType;
 
 struct FileBufferDesc {
     std::string path;

@@ -13,7 +13,7 @@
 
 #include <gtest/gtest.h>
 #include <future>
-#include "ub_reliability/jetty_drain_controller.h"
+#include "tent/transport/ub/jetty_drain_controller.h"
 
 #include <array>
 #include <atomic>
@@ -28,16 +28,16 @@
 #include "tent/runtime/segment_manager.h"
 #include "tent/transport/ub/ub_probe_views.h"
 #include "tent/runtime/segment_registry.h"
-#include "ub_reliability/admission.h"
-#include "ub_reliability/buffers.h"
-#include "ub_reliability/context.h"
-#include "ub_reliability/endpoint_store.h"
-#include "ub_reliability/native_budget.h"
-#include "ub_reliability/quota.h"
-#include "ub_reliability/rail_monitor.h"
-#include "ub_reliability/send_jetty_pool.h"
-#include "ub_reliability/topology_attrs.h"
-#include "ub_reliability/workers.h"
+#include "tent/transport/ub/admission.h"
+#include "tent/transport/ub/buffers.h"
+#include "tent/transport/ub/context.h"
+#include "tent/transport/ub/endpoint_store.h"
+#include "tent/transport/ub/native_budget.h"
+#include "tent/transport/ub/quota.h"
+#include "tent/transport/ub/rail_monitor.h"
+#include "tent/transport/ub/send_jetty_pool.h"
+#include "tent/transport/ub/topology_attrs.h"
+#include "tent/transport/ub/workers.h"
 #include "ub_fake_topology.h"
 #include "ub_fake_urma.h"
 

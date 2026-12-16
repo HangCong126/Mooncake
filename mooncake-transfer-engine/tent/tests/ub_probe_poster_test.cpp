@@ -19,7 +19,7 @@
 
 #include <memory>
 
-#include "ub_reliability/probe_poster_urma.h"
+#include "tent/transport/ub/probe_poster_urma.h"
 #include "ub_fake_urma.h"
 
 namespace mooncake {

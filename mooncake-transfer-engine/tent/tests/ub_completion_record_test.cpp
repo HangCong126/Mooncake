@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <string>
 
-#include "ub_reliability/completion_record.h"
+#include "tent/transport/ub/completion_record.h"
 
 namespace mooncake::tent::ub {
 namespace {

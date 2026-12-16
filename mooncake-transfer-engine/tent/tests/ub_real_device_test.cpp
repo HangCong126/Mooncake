@@ -42,12 +42,12 @@
 #include "tent/runtime/segment_manager.h"
 #include "tent/runtime/topology.h"
 #include "tent/thirdparty/nlohmann/json.h"
-#include "ub_reliability/context.h"
-#include "ub_reliability/jfc.h"
-#include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/context.h"
+#include "tent/transport/ub/jfc.h"
+#include "tent/transport/ub/topology_attrs.h"
 #include "tent/transport/ub/ub_transport.h"
-#include "ub_reliability/jetty_pool.h"
-#include "ub_reliability/urma_adapter.h"
+#include "../src/transport/ub/jetty_pool.h"
+#include "tent/transport/ub/urma_adapter.h"
 
 namespace mooncake::tent::ub {
 namespace {

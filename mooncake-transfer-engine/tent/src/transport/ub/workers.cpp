@@ -2,8 +2,8 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/workers.h"
-#include "ub_reliability/workers_internal.h"
+#include "tent/transport/ub/workers.h"
+#include "tent/transport/ub/workers_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -25,15 +25,15 @@
 #include <glog/logging.h>
 #include "mooncake_logging.h"
 
-#include "ub_reliability/cold_resolve_scheduler.h"
+#include "tent/transport/ub/cold_resolve_scheduler.h"
 
-#include "ub_reliability/endpoint.h"
-#include "ub_reliability/device_selection.h"
-#include "ub_reliability/task_trace.h"
-#include "ub_reliability/jetty_lane_service.h"
-#include "ub_reliability/pooled_plane.h"
+#include "tent/transport/ub/endpoint.h"
+#include "tent/transport/ub/device_selection.h"
+#include "tent/transport/ub/task_trace.h"
+#include "tent/transport/ub/jetty_lane_service.h"
+#include "tent/transport/ub/pooled_plane.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -1695,7 +1695,7 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                     orderedRemoteDevices(*segment, *buffer, parsed->buffer);
                 if (path_registry_) {
                     parsed->ready_paths = std::make_unique<
-                        ub_reliability::ReadyPaths<ReadyPath>>();
+                        ub::ReadyPaths<ReadyPath>>();
                 }
                 if (probe_topology_) {
                     parsed->probe_peer_id =
@@ -3796,16 +3796,8 @@ void UbWorkers::registerPooledTimeoutRetire(
 
 void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
                                     uint64_t retirement_epoch) {
-    // S1-3: the drain controller proved the hardware retirement fence
-    // (marker + empty software SQ + successful finishDrain). Settle the
-    // matching record through the same gate path a proven timeout fence
-    // used; the fence evidence then settles TIMEOUT and finalizes once
-    // (§6.7). Only a record the timeout scan already marked is settled: the
-    // proof alone is fence evidence, never timeout evidence (R4/IN-11), so
-    // a record that is still unmarked (its drain was started by the fault
-    // path) keeps waiting for its natural error completion. Idempotent: a
-    // record that already settled through a natural CQE is not registered
-    // any more and this call is a no-op.
+    // Match the proven hardware fence to its lane and retirement epoch.
+    // A natural completion may already have removed the record.
     std::shared_ptr<BusinessRecord> record;
     {
         std::lock_guard<std::mutex> lock(records_mutex_);
@@ -3828,28 +3820,21 @@ void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
         retirement_epoch != record->pooled_identity.lease_epoch + 1) {
         return;
     }
-    // Gate stores the proof until the last concurrent handler leaves.
-    if (!record->core.timed_out.load(std::memory_order_acquire)) {
-        // R4: the timeout scan never claimed this record, so the proof belongs
-        // to a retirement the fault path started (retireFaulted after a real
-        // error completion). The record settles through its natural error
-        // completion; claiming the provisional TIMEOUT here would decide the
-        // record as timed out and swallow the real fault's side effects
-        // (IN-11). The proof is fence evidence, never timeout evidence by
-        // itself.
+    const bool timed_out = record->core.timed_out.load(std::memory_order_acquire);
+    if (record->pooled_core_token != 0 && pooled_plane_) {
+        // A real CQE contradicting zero acceptance also requests a drain.
+        // Pass that proof to the core without manufacturing a timeout.
+        const bool contradiction =
+            record->core.post_returned.load(std::memory_order_acquire) &&
+            record->core.acceptance.load(std::memory_order_relaxed) ==
+                PostAcceptance::kNotAccepted &&
+            record->core.wr_terminal.load(std::memory_order_acquire);
+        if (timed_out || contradiction) pooled_plane_->onFenceProven(record);
         return;
     }
-    // Production always arrives here already marked: the timeout scan
-    // claimed the provisional TIMEOUT before beginAsyncRetire() registered
-    // the drain (the scan is the only timed_out writer on this path).
-    // The erase and the "is this record still mine?" check happen in one
-    // critical section: if a drained completion already claimed and disposed
-    // of the record, this proof must not release the owners again (IN-4).
-    // onOwners erases only after handler and resource settlement.
-    if (record->pool && record->pooled_core_token != 0 && pooled_plane_) {
-        pooled_plane_->onFenceProven(record);
-        return;
-    }
+    // A fault-initiated drain alone never claims a legacy timeout. Let its
+    // natural error completion deliver the fault and settle the record.
+    if (!timed_out) return;
     gate::onFenceProven(record->core, *this, gate_ctx_);
 }
 

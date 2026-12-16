@@ -2,17 +2,17 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/probe_bootstrap.h"
-#include "ub_reliability/probe_link_manager.h"
-#include "ub_reliability/probe_peer_coordinator.h"
-#include "ub_reliability/probe_peer_registry.h"
-#include "ub_reliability/probe_peer_source.h"
-#include "ub_reliability/probe_peer_handshake.h"
-#include "ub_reliability/probe_poster_urma.h"
-#include "ub_reliability/probe_provider_standalone.h"
-#include "ub_reliability/probe_topology.h"
-#include "ub_reliability/probe_scheduler.h"
-#include "ub_reliability/device.h"
+#include "tent/transport/ub/probe_bootstrap.h"
+#include "tent/transport/ub/probe_link_manager.h"
+#include "tent/transport/ub/probe_peer_coordinator.h"
+#include "tent/transport/ub/probe_peer_registry.h"
+#include "tent/transport/ub/probe_peer_source.h"
+#include "tent/transport/ub/probe_peer_handshake.h"
+#include "tent/transport/ub/probe_poster_urma.h"
+#include "tent/transport/ub/probe_provider_standalone.h"
+#include "tent/transport/ub/probe_topology.h"
+#include "tent/transport/ub/probe_scheduler.h"
+#include "tent/transport/ub/device.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,45 +35,37 @@
 
 #include <glog/logging.h>
 
-#include "ub_reliability/nic_path.h"
-#include "ub_reliability/thirdparty/nlohmann/json.h"
-#include "ub_reliability/admission.h"
-#include "ub_reliability/bootstrap.h"
-#include "ub_reliability/buffers.h"
-#include "ub_reliability/context.h"
-#include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/nic_path.h"
+#include "tent/thirdparty/nlohmann/json.h"
+#include "tent/transport/ub/admission.h"
+#include "tent/transport/ub/bootstrap.h"
+#include "tent/transport/ub/buffers.h"
+#include "tent/transport/ub/context.h"
+#include "tent/transport/ub/topology_attrs.h"
 
-#include "ub_reliability/jetty_pool.h"
-#include "ub_reliability/cold_resolve_scheduler.h"
-#include "ub_reliability/device_selection.h"
-#include "ub_reliability/endpoint.h"
-#include "ub_reliability/endpoint_store.h"
-#include "ub_reliability/identity_import.h"
-#include "ub_reliability/native_budget.h"
-#include "ub_reliability/node_target_quota.h"
-#include "ub_reliability/params.h"
-#include "ub_reliability/path_registry.h"
-#include "ub_reliability/send_jetty_pool.h"
-#include "ub_reliability/target_registry.h"
-#include "ub_reliability/tombstone.h"
-#include "ub_reliability/quota.h"
-#include "ub_reliability/rail_monitor.h"
-#include "ub_reliability/task_trace.h"
-#include "ub_reliability/slice.h"
-#include "ub_reliability/urma_adapter.h"
-#include "ub_reliability/workers.h"
+#include "jetty_pool.h"
+#include "tent/transport/ub/cold_resolve_scheduler.h"
+#include "tent/transport/ub/device_selection.h"
+#include "tent/transport/ub/endpoint.h"
+#include "tent/transport/ub/endpoint_store.h"
+#include "tent/transport/ub/identity_import.h"
+#include "tent/transport/ub/native_budget.h"
+#include "tent/transport/ub/node_target_quota.h"
+#include "tent/transport/ub/params.h"
+#include "tent/transport/ub/path_registry.h"
+#include "tent/transport/ub/send_jetty_pool.h"
+#include "tent/transport/ub/target_registry.h"
+#include "tent/transport/ub/tombstone.h"
+#include "tent/transport/ub/quota.h"
+#include "tent/transport/ub/rail_monitor.h"
+#include "tent/transport/ub/task_trace.h"
+#include "tent/transport/ub/slice.h"
+#include "tent/transport/ub/urma_adapter.h"
+#include "tent/transport/ub/workers.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
-namespace mooncake::ub_reliability {
-
-using ub::BatchID;
-using ub::BufferDesc;
-using ub::MemoryOptions;
-using ub::NicLoadStats;
-using ub::Request;
-using ub::SegmentID;
-using ub::TransferStatus;
+namespace mooncake::tent::ub {
 
 namespace {
 
@@ -1818,7 +1810,7 @@ struct Device::Impl {
                 // The virtual device is the host-facing identity. Keep
                 // physical descriptors for RM v2 import and peer gates.
                 transport_attrs["logical_device"] =
-                    ub_reliability::kDeviceName;
+                    ub::kDeviceName;
             }
             segment.setTransportAttrs(ub::TransportType::UB,
                                       transport_attrs.dump());
@@ -2887,10 +2879,10 @@ ub::ColdResolveStats Device::ubAsyncBootstrapStats() const {
     return stats;
 }
 
-ub_reliability::DeviceStats Device::reliableDeviceStats() const {
+ub::DeviceStats Device::reliableDeviceStats() const {
     std::shared_lock<std::shared_mutex> lock(impl_->lifecycle_mutex);
     return impl_->workers ? impl_->workers->reliableDeviceStats()
-                          : ub_reliability::DeviceStats{};
+                          : ub::DeviceStats{};
 }
 
 double Device::getEstimatedBandwidth() const {
@@ -2921,7 +2913,7 @@ Status Device::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
 
     const auto device_stats = impl_->quota->allDeviceStats();
     if (impl_->runtime_mode == ub::UbRuntimeMode::kRmPooled) {
-        NicLoadStats logical{ub_reliability::kDeviceName};
+        NicLoadStats logical{ub::kDeviceName};
         bool active = false;
         for (const auto& device : device_stats) {
             const auto context = impl_->context_by_topology_id.find(
@@ -2960,4 +2952,4 @@ Status Device::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
     return Status::OK();
 }
 
-}  // namespace mooncake::ub_reliability
+}  // namespace mooncake::tent::ub

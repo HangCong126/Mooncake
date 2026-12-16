@@ -12,12 +12,12 @@
 #include <utility>
 #include <vector>
 
-#include "ub_reliability/admission.h"
-#include "ub_reliability/jfc.h"
-#include "ub_reliability/native_budget.h"
-#include "ub_reliability/send_jetty_pool.h"
-#include "ub_reliability/tombstone.h"
-#include "ub_reliability/urma_adapter.h"
+#include "tent/transport/ub/admission.h"
+#include "tent/transport/ub/jfc.h"
+#include "tent/transport/ub/native_budget.h"
+#include "tent/transport/ub/send_jetty_pool.h"
+#include "tent/transport/ub/tombstone.h"
+#include "tent/transport/ub/urma_adapter.h"
 #include "ub_fake_urma.h"
 
 namespace mooncake::tent::ub {

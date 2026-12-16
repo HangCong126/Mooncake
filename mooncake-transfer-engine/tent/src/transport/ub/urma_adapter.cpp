@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "ub_reliability/urma_adapter.h"
+#include "tent/transport/ub/urma_adapter.h"
 #include "mooncake_logging.h"
 
 #include <algorithm>
@@ -38,7 +38,7 @@
 
 #include <glog/logging.h>
 
-#include "ub_reliability/device_selection.h"
+#include "tent/transport/ub/device_selection.h"
 
 #ifdef TENT_UB_MOCK_ADAPTER
 #include "loopback_urma_adapter.h"
@@ -47,6 +47,7 @@
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 #include <urma_api.h>
 #include <urma_ubagg.h>
+#include "bonding/native_policy.h"
 #endif
 
 namespace mooncake {
@@ -350,39 +351,6 @@ DeviceCapabilities convertCapabilities(const urma_device_attr_t& attr) {
             attr.dev_cap.priority_info[i].tp_type.value;
     }
     return result;
-}
-
-bondp_bonding_mode_t nativeBondingMode(BondingMode mode) {
-    switch (mode) {
-        case BondingMode::kBalance: return BONDP_BONDING_MODE_BALANCE;
-        case BondingMode::kStandalone:
-            return BONDP_BONDING_MODE_STANDALONE;
-        case BondingMode::kActiveBackup:
-            return BONDP_BONDING_MODE_ACTIVE_BACKUP;
-    }
-    return BONDP_BONDING_MODE_STANDALONE;
-}
-
-bondp_bonding_level_t nativeBondingLevel(BondingLevel level) {
-    return level == BondingLevel::kIodie ? BONDP_BONDING_LEVEL_IODIE
-                                         : BONDP_BONDING_LEVEL_PORT;
-}
-
-const char* bondingModeName(BondingMode mode) {
-    switch (mode) {
-        case BondingMode::kBalance: return "BALANCE";
-        case BondingMode::kStandalone: return "STANDALONE";
-        case BondingMode::kActiveBackup: return "ACTIVE-BACKUP";
-    }
-    return "UNKNOWN";
-}
-
-const char* bondingLevelName(BondingLevel level) {
-    switch (level) {
-        case BondingLevel::kIodie: return "IODIE";
-        case BondingLevel::kPort: return "PORT";
-    }
-    return "UNKNOWN";
 }
 
 bool deviceIsActive(const urma_device_attr_t& attr) {

@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "ub_reliability/probe_link_manager.h"
+#include "tent/transport/ub/probe_link_manager.h"
 #include "ub_pool_test_support.h"
 #include "ub_probe_test_support.h"
 
@@ -305,9 +305,8 @@ TEST(UbPostClaimTest, ClaimIsPureRead) {
     ASSERT_TRUE(fixture.pool().returnOnce(std::move(leased.lease), true).ok());
 }
 
-// §8.2 claim anchor: the fault epoch is the only thing the claim review can
-// compare, and it moves on isolation (and only then).
-TEST(UbPostClaimTest, ClaimAnchorMovesOnlyOnIsolation) {
+// A business fault invalidates older claims before probe confirmation.
+TEST(UbPostClaimTest, ClaimAnchorMovesWhenVerificationStarts) {
     using namespace probe_test;
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());
@@ -323,9 +322,17 @@ TEST(UbPostClaimTest, ClaimAnchorMovesOnlyOnIsolation) {
     EXPECT_TRUE(plm.businessPathUsable(path));
 
     plm.onBusinessPathError(path, BusinessErrorKind::kPathFault, clock.now());
-    // The path was isolated between the snapshot and the review: the claim is
-    // refused and the attempt rolls back (kPathUnavailable).
-    EXPECT_NE(plm.businessFaultEpoch(path), snapshot);
+    const auto pending = plm.businessFaultEpoch(path);
+    EXPECT_NE(pending, snapshot);
+    EXPECT_TRUE(plm.businessPathUsable(path));
+
+    uint64_t sequence = 0;
+    auto probe = postNext(plm, sequence, clock.now());
+    ASSERT_TRUE(probe);
+    plm.onPostResult(probe->record, ProbePostOutcome::kAccepted, clock.now());
+    ASSERT_TRUE(plm.onProbeCompletion(
+        makeCompletion(probe->token, CompletionCategory::TIMEOUT),
+        clock.now()));
     EXPECT_FALSE(plm.businessPathUsable(path));
 }
 

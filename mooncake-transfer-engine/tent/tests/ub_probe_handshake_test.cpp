@@ -21,8 +21,9 @@
 #include <utility>
 #include <vector>
 
-#include "ub_reliability/probe_peer_handshake.h"
-#include "ub_reliability/probe_provider_standalone.h"
+#include "tent/runtime/topology.h"
+#include "tent/transport/ub/probe_peer_handshake.h"
+#include "tent/transport/ub/probe_provider_standalone.h"
 #include "ub_fake_urma.h"
 
 namespace mooncake {

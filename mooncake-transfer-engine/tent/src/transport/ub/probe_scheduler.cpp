@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "ub_reliability/probe_scheduler.h"
+#include "tent/transport/ub/probe_scheduler.h"
 
 #include <chrono>
 #include <utility>
 
 #include <glog/logging.h>
 
-#include "ub_reliability/slice.h"
+#include "tent/transport/ub/slice.h"
 
 namespace mooncake {
 namespace tent {

@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/bootstrap.h"
+#include "tent/transport/ub/bootstrap.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "ub_reliability/sha256.h"
+#include "tent/transport/ub/sha256.h"
 
 namespace mooncake::tent::ub {
 namespace {

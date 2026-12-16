@@ -1,13 +1,13 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/endpoint.h"
-#include "ub_reliability/target_registry.h"
+#include "tent/transport/ub/endpoint.h"
+#include "tent/transport/ub/target_registry.h"
 
-#include "ub_reliability/bootstrap.h"
-#include "ub_reliability/device_selection.h"
+#include "tent/transport/ub/bootstrap.h"
+#include "tent/transport/ub/device_selection.h"
 
-#include "ub_reliability/jetty_pool.h"
+#include "jetty_pool.h"
 
 #include <algorithm>
 #include <cassert>
@@ -925,6 +925,10 @@ Status UbEndpoint::finishRetireLocked() {
             "UB endpoint retains RM targets whose unimport failed" LOC_MARK);
         return retire_status_;
     }
+    // A cached endpoint can outlive its native resources. Once fully
+    // retired it must no longer pin the context's shared receive target.
+    local_target_ref_ = UbLocalPortTargetRef{};
+    local_target_registry_.reset();
     retire_status_ = Status::OK();
     peer_ = UbBootstrapDesc{};
     peer_generation_.store(0, std::memory_order_release);

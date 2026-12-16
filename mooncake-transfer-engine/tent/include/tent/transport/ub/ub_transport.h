@@ -11,19 +11,16 @@
 
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/transport.h"
-#include "ub_reliability/cold_resolve_scheduler.h"
-#include "ub_reliability/path_registry.h"
-#include "ub_reliability/reliable_device.h"
-#include "ub_reliability/probe_resources.h"
-#include "ub_reliability/probe_stats.h"
-
-namespace mooncake::ub_reliability {
-class Device;
-}  // namespace mooncake::ub_reliability
+#include "tent/transport/ub/cold_resolve_scheduler.h"
+#include "tent/transport/ub/path_registry.h"
+#include "tent/transport/ub/reliable_device.h"
+#include "tent/transport/ub/probe_resources.h"
+#include "tent/transport/ub/probe_stats.h"
 
 namespace mooncake::tent {
 
 namespace ub {
+class Device;
 class ProbePeerDescriptorSource;
 }  // namespace ub
 
@@ -106,10 +103,10 @@ class UbTransport final : public Transport {
     // C03 async bootstrap counters (requested/enqueued/coalesced/completed/
     // failed/dropped). All zero for runtimes without the seam.
     [[nodiscard]] ub::ColdResolveStats ubAsyncBootstrapStats() const;
-    [[nodiscard]] ub_reliability::DeviceStats reliableDeviceStats() const;
+    [[nodiscard]] ub::DeviceStats reliableDeviceStats() const;
 
    private:
-    std::unique_ptr<ub_reliability::Device> device_;
+    std::unique_ptr<ub::Device> device_;
 };
 
 }  // namespace mooncake::tent

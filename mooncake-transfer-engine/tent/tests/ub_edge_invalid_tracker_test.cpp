@@ -3,7 +3,7 @@
 
 #include <gtest/gtest.h>
 
-#include "ub_reliability/edge_invalid_tracker.h"
+#include "tent/transport/ub/edge_invalid_tracker.h"
 
 namespace mooncake::tent::ub {
 namespace {

@@ -23,16 +23,18 @@
 #include <thread>
 #include <vector>
 
-#include "ub_reliability/bootstrap.h"
-#include "ub_reliability/device_selection.h"
-#include "ub_reliability/node_target_quota.h"
-#include "ub_reliability/quota.h"
-#include "ub_reliability/params.h"
-#include "ub_reliability/rail_monitor.h"
-#include "ub_reliability/sha256.h"
-#include "ub_reliability/slice.h"
-#include "ub_reliability/urma_adapter.h"
-#include "ub_reliability/workers.h"
+#include "tent/common/config.h"
+#include "tent/runtime/topology.h"
+#include "tent/transport/ub/bootstrap.h"
+#include "tent/transport/ub/device_selection.h"
+#include "tent/transport/ub/node_target_quota.h"
+#include "tent/transport/ub/quota.h"
+#include "tent/transport/ub/params.h"
+#include "tent/transport/ub/rail_monitor.h"
+#include "tent/transport/ub/sha256.h"
+#include "tent/transport/ub/slice.h"
+#include "tent/transport/ub/urma_adapter.h"
+#include "tent/transport/ub/workers.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -1732,7 +1734,7 @@ TEST(UbQuotaTest, ScoresProjectedPressureAndFallsBackAtomically) {
 }
 
 TEST(UbReliableDeviceTest, ScansPublishedEdgesAndRejectsStaleGraphs) {
-    using Paths = ub_reliability::ReadyPaths<int>;
+    using Paths = ub::ReadyPaths<int>;
     Paths device;
     auto graph = std::make_shared<Paths::Graph>();
     graph->locality = "cpu:0";

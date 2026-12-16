@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/probe_topology.h"
+#include "tent/transport/ub/probe_topology.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,11 +9,11 @@
 
 #include <glog/logging.h>
 
-#include "ub_reliability/device_selection.h"
-#include "ub_reliability/probe_peer_registry.h"
-#include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/device_selection.h"
+#include "tent/transport/ub/probe_peer_registry.h"
+#include "tent/transport/ub/topology_attrs.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake {
 namespace tent {

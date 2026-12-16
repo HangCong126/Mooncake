@@ -11,11 +11,11 @@
 #include <vector>
 
 #include "tent/runtime/segment.h"
-#include "ub_reliability/params.h"
-#include "ub_reliability/probe_peer_registry.h"
-#include "ub_reliability/probe_peer_source.h"
-#include "ub_reliability/probe_topology.h"
-#include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/params.h"
+#include "tent/transport/ub/probe_peer_registry.h"
+#include "tent/transport/ub/probe_peer_source.h"
+#include "tent/transport/ub/probe_topology.h"
+#include "tent/transport/ub/topology_attrs.h"
 #include "tent/transport/ub/ub_probe_views.h"
 
 namespace mooncake::tent::ub {

@@ -32,10 +32,11 @@
 #include <utility>
 #include <vector>
 
-#include "ub_reliability/probe_link_manager.h"
-#include "ub_reliability/probe_resources.h"
-#include "ub_reliability/probe_types.h"
-#include "ub_reliability/slice.h"
+#include "tent/runtime/topology.h"
+#include "tent/transport/ub/probe_link_manager.h"
+#include "tent/transport/ub/probe_resources.h"
+#include "tent/transport/ub/probe_types.h"
+#include "tent/transport/ub/slice.h"
 
 namespace mooncake {
 namespace tent {

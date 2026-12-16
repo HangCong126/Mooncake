@@ -11,9 +11,9 @@
 #include "loopback_urma_adapter.h"
 #include "tent/common/config.h"
 #include "tent/transport/ub/ub_probe_views.h"
-#include "ub_reliability/device.h"
+#include "tent/transport/ub/device.h"
 
-namespace mooncake::ub_reliability {
+namespace mooncake::tent::ub {
 namespace {
 
 using namespace mooncake::tent;
@@ -151,4 +151,4 @@ TEST(UbDeviceHostTest, InstallsAndTransfersWithoutTentRuntime) {
 }
 
 }  // namespace
-}  // namespace mooncake::ub_reliability
+}  // namespace mooncake::tent::ub

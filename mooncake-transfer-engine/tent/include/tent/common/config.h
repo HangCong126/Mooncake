@@ -18,7 +18,7 @@
 #include <tent/thirdparty/nlohmann/json.h>
 #include <tent/common/status.h>
 #include <tent/common/types.h>
-#include "ub_reliability/config_view.h"
+#include "tent/common/config_view.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -32,7 +32,7 @@ namespace mooncake {
 namespace tent {
 using json = nlohmann::json;
 
-class Config : public ub::UbConfigView {
+class Config : public ConfigView {
     static const char kDelimiter = '/';
 
    public:
@@ -104,8 +104,6 @@ class Config : public ub::UbConfigView {
         return flat_it != config_data_.end() && !flat_it->is_null();
     }
 
-    // ub::UbConfigView overrides: expose the same nested/flat lookup
-    // semantics to the host-neutral reliability module.
     json getJson(const std::string& key_path) const override {
         return get<json>(key_path, json());
     }

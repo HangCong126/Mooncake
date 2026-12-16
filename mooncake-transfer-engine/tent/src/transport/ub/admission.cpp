@@ -4,7 +4,7 @@
 // JFC credit ledger, ported from the pooling side (M-1). See admission.h for
 // why the process-wide permit ledger was removed (D-6/R-3).
 
-#include "ub_reliability/admission.h"
+#include "tent/transport/ub/admission.h"
 
 #include <string>
 #include <limits>

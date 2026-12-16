@@ -39,9 +39,9 @@
 #include "tent/runtime/topology.h"
 #include "tent/thirdparty/nlohmann/json.h"
 #include "tent/runtime/tcp_data_plane.h"
-#include "ub_reliability/bootstrap_types.h"
+#include "tent/transport/ub/bootstrap_types.h"
 #ifdef USE_UB
-#include "ub_reliability/probe_bootstrap.h"
+#include "tent/transport/ub/probe_bootstrap.h"
 #endif
 
 namespace mooncake {

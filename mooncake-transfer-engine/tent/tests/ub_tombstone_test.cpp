@@ -15,7 +15,7 @@
 #include <thread>
 #include <utility>
 
-#include "ub_reliability/tombstone.h"
+#include "tent/transport/ub/tombstone.h"
 #include "ub_pool_test_support.h"
 
 namespace mooncake::tent::ub {

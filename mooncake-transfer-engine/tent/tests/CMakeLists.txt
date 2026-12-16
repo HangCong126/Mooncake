@@ -678,19 +678,9 @@ if(USE_UB)
   # fake adapter needs no provider or NIC.
   # Tombstone table and recovery budgets (design §7.2): unproven destruction
   # is recorded, never TTL-evicted, and gates the native budget release.
-  add_executable(
-    tent_ub_tombstone_test
-    ub_tombstone_test.cpp "${UB_RELIABILITY_DIR}/src/native_budget.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/admission.cpp"
-    "${UB_RELIABILITY_DIR}/src/send_jetty_pool.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_retire_worker.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_refill_worker.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_refill_coordinator.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_drain_controller.cpp"
-    "${UB_RELIABILITY_DIR}/src/control_executor.cpp"
-    "${UB_RELIABILITY_DIR}/src/tombstone.cpp" "${UB_RELIABILITY_DIR}/src/jfc.cpp")
-  target_link_libraries(tent_ub_tombstone_test PRIVATE tent_common gtest
-                                                       gtest_main)
+  add_executable(tent_ub_tombstone_test ub_tombstone_test.cpp)
+  target_link_libraries(tent_ub_tombstone_test
+                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
   target_include_directories(tent_ub_tombstone_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_tombstone_test COMMAND tent_ub_tombstone_test)
@@ -698,47 +688,16 @@ if(USE_UB)
   # W3e/W3g claim/return unit tests: the pool's claim authority, the epoch
   # snapshot and the mutually exclusive claim verdicts. The PLM is linked only
   # for the fault-epoch anchor test.
-  add_executable(
-    tent_ub_post_claim_test ub_post_claim_test.cpp
-                               "${UB_RELIABILITY_DIR}/src/native_budget.cpp"
-                               "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/admission.cpp"
-                               "${UB_RELIABILITY_DIR}/src/send_jetty_pool.cpp"
-                               "${UB_RELIABILITY_DIR}/src/jetty_retire_worker.cpp"
-                               "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_refill_worker.cpp"
-                               "${UB_RELIABILITY_DIR}/src/jetty_refill_coordinator.cpp"
-                               "${UB_RELIABILITY_DIR}/src/jetty_drain_controller.cpp"
-                               "${UB_RELIABILITY_DIR}/src/control_executor.cpp"
-                               "${UB_RELIABILITY_DIR}/src/tombstone.cpp"
-                               "${UB_RELIABILITY_DIR}/src/jfc.cpp"
-                               "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
-  target_link_libraries(tent_ub_post_claim_test PRIVATE tent_common gtest
-                                                            gtest_main)
+  add_executable(tent_ub_post_claim_test ub_post_claim_test.cpp)
+  target_link_libraries(tent_ub_post_claim_test
+                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
   target_include_directories(tent_ub_post_claim_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_post_claim_test COMMAND tent_ub_post_claim_test)
 
-  add_executable(
-    tent_ub_pooled_core_test
-    ub_pooled_core_test.cpp
-    "${UB_RELIABILITY_DIR}/src/native_budget.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/admission.cpp"
-    "${UB_RELIABILITY_DIR}/src/send_jetty_pool.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_retire_worker.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_refill_worker.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_refill_coordinator.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_drain_controller.cpp"
-    "${UB_RELIABILITY_DIR}/src/control_executor.cpp"
-    "${UB_RELIABILITY_DIR}/src/tombstone.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/attempt_gate.cpp"
-    "${UB_RELIABILITY_DIR}/src/jfc.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/context.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/bootstrap.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/sha256.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/node_target_quota.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/target_registry.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_pool.cpp")
-  target_link_libraries(tent_ub_pooled_core_test PRIVATE tent_common gtest
-                                                         gtest_main)
+  add_executable(tent_ub_pooled_core_test ub_pooled_core_test.cpp)
+  target_link_libraries(tent_ub_pooled_core_test
+                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
   target_include_directories(tent_ub_pooled_core_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_pooled_core_test COMMAND tent_ub_pooled_core_test)
@@ -764,25 +723,10 @@ if(USE_UB)
   add_test(NAME tent_ub_completion_record_test
            COMMAND tent_ub_completion_record_test)
 
-  # Path selection + per-path load ledger. Needs the probe link manager, which
-  # is why this target reuses the post-claim source set plus path_load_ledger.
-  add_executable(
-    tent_ub_path_selection_test
-    ub_path_selection_test.cpp
-    "${UB_RELIABILITY_DIR}/src/native_budget.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/admission.cpp"
-    "${UB_RELIABILITY_DIR}/src/send_jetty_pool.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_retire_worker.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_refill_worker.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_refill_coordinator.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_drain_controller.cpp"
-    "${UB_RELIABILITY_DIR}/src/control_executor.cpp"
-    "${UB_RELIABILITY_DIR}/src/tombstone.cpp"
-    "${UB_RELIABILITY_DIR}/src/jfc.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/path_load_ledger.cpp"
-    "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
-  target_link_libraries(tent_ub_path_selection_test PRIVATE tent_common gtest
-                                                              gtest_main)
+  # Path selection and per-path load ledger use the runtime probe link manager.
+  add_executable(tent_ub_path_selection_test ub_path_selection_test.cpp)
+  target_link_libraries(tent_ub_path_selection_test
+                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
   target_include_directories(tent_ub_path_selection_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
                                      ${CMAKE_CURRENT_SOURCE_DIR})
@@ -792,51 +736,18 @@ if(USE_UB)
   # §11.1): the controller state machine, marker attribution, software flush /
   # settlement, timeout, delete outcomes and the sync fallback. Deterministic
   # fake adapter + manual control executor + fake clock.
-  add_executable(
-    tent_ub_drain_controller_test
-    ub_drain_controller_test.cpp
-    "${UB_RELIABILITY_DIR}/src/native_budget.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/admission.cpp"
-    "${UB_RELIABILITY_DIR}/src/send_jetty_pool.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_retire_worker.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_refill_worker.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_refill_coordinator.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_drain_controller.cpp"
-    "${UB_RELIABILITY_DIR}/src/control_executor.cpp"
-    "${UB_RELIABILITY_DIR}/src/tombstone.cpp"
-    "${UB_RELIABILITY_DIR}/src/jfc.cpp")
+  add_executable(tent_ub_drain_controller_test ub_drain_controller_test.cpp)
   target_link_libraries(tent_ub_drain_controller_test
-                        PRIVATE tent_common gtest gtest_main)
+                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
   target_include_directories(tent_ub_drain_controller_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_drain_controller_test
            COMMAND tent_ub_drain_controller_test)
   set_tests_properties(tent_ub_drain_controller_test PROPERTIES TIMEOUT 300)
 
-  add_executable(
-    tent_ub_teardown_test
-    ub_teardown_test.cpp
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/bootstrap.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/buffers.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/context.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/endpoint.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/endpoint_store.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_pool.cpp"
-    "${UB_RELIABILITY_DIR}/src/jfc.cpp"
-    "${UB_RELIABILITY_DIR}/src/native_budget.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/admission.cpp"
-    "${UB_RELIABILITY_DIR}/src/send_jetty_pool.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_retire_worker.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/jetty_refill_worker.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_refill_coordinator.cpp"
-    "${UB_RELIABILITY_DIR}/src/jetty_drain_controller.cpp"
-    "${UB_RELIABILITY_DIR}/src/control_executor.cpp"
-    "${UB_RELIABILITY_DIR}/src/tombstone.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/sha256.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/node_target_quota.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/target_registry.cpp")
-  target_link_libraries(tent_ub_teardown_test PRIVATE tent_common gtest
-                                                      gtest_main)
+  add_executable(tent_ub_teardown_test ub_teardown_test.cpp)
+  target_link_libraries(tent_ub_teardown_test
+                        PRIVATE tent_ub_runtime tent_common gtest gtest_main)
   target_include_directories(tent_ub_teardown_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
   add_test(NAME tent_ub_teardown_test COMMAND tent_ub_teardown_test)
@@ -846,7 +757,7 @@ if(USE_UB)
   # separate milestone targets, so these link only the PLM implementation.
   add_executable(
     tent_ub_probe_plm_test ub_probe_plm_test.cpp
-                           "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
   target_link_libraries(tent_ub_probe_plm_test PRIVATE tent_common gtest
                                                        gtest_main)
   target_include_directories(tent_ub_probe_plm_test
@@ -855,7 +766,7 @@ if(USE_UB)
 
   add_executable(
     tent_ub_probe_campaign_test ub_probe_campaign_test.cpp
-                                "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
+                                "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
   target_link_libraries(tent_ub_probe_campaign_test PRIVATE tent_common gtest
                                                             gtest_main)
   target_include_directories(tent_ub_probe_campaign_test
@@ -866,7 +777,7 @@ if(USE_UB)
   # shutdown drain (design §14.2 #4-8, #10, #16).
   add_executable(
     tent_ub_probe_scheduler_test
-    ub_probe_scheduler_test.cpp "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp"
+    ub_probe_scheduler_test.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_scheduler.cpp")
   target_link_libraries(tent_ub_probe_scheduler_test PRIVATE tent_common gtest
                                                              gtest_main)
@@ -879,7 +790,7 @@ if(USE_UB)
   # application, campaign priority.
   add_executable(
     tent_ub_probe_test_mode_test ub_probe_test_mode_test.cpp
-                                 "${UB_RELIABILITY_DIR}/src/probe_link_manager.cpp")
+                                 "${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/ub/probe_link_manager.cpp")
   target_link_libraries(tent_ub_probe_test_mode_test PRIVATE tent_common gtest
                                                              gtest_main)
   target_include_directories(tent_ub_probe_test_mode_test
@@ -1027,7 +938,7 @@ if(USE_UB)
     target_include_directories(
       tent_ub_loopback_engine_test
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
-              "${UB_RELIABILITY_DIR}/tests/support")
+              "${CMAKE_CURRENT_SOURCE_DIR}/ub_mock")
     add_test(NAME tent_ub_loopback_engine_test
              COMMAND tent_ub_loopback_engine_test)
     set_tests_properties(tent_ub_loopback_engine_test

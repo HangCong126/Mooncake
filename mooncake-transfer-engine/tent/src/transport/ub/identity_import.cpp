@@ -1,15 +1,15 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/identity_import.h"
+#include "tent/transport/ub/identity_import.h"
 
 #include <algorithm>
 #include <climits>
 #include <string>
 
-#include "ub_reliability/nic_path.h"
+#include "tent/transport/ub/nic_path.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 namespace {

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "ub_reliability/probe_poster_urma.h"
+#include "tent/transport/ub/probe_poster_urma.h"
 
 #include <utility>
 

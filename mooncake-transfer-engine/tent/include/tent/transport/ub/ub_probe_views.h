@@ -20,9 +20,9 @@
 
 #include "tent/runtime/segment.h"
 #include "tent/runtime/topology.h"
-#include "ub_reliability/local_topology.h"
-#include "ub_reliability/segment_lookup.h"
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/local_topology.h"
+#include "tent/transport/ub/segment_lookup.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake {
 namespace tent {

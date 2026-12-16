@@ -3,14 +3,14 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | 便携接口与池化 lane 已实现；provider 契约已与 bonding 策略解耦；TENT 生产池化路径已接入；YLT / SPDK 适配尚未实现 |
-| 接口头文件 | `mooncake-transfer-engine/ub-reliability/include/ub_reliability/pooled_host_api.h`（配套头文件与命名空间映射见 §2.1） |
-| 实现 | `mooncake-transfer-engine/ub-reliability/src/pooled_host_api.cpp` |
-| 构建目标 | `ub_reliability_portable`（接口与证据引擎）；`ub_reliability_pool`（Jetty 池 / JFC credit / claim / 排空）；`ub_reliability_pooled_runtime`（池化 plane / ready-path 选择 / 路径注册 / 探测状态机）；`ub_reliability_device`（完整设备运行时，可独立链接）；TENT 专属的 `tent_ub_native_adapter`（含 BONDP） |
+| 接口头文件 | `mooncake-transfer-engine/tent/src/transport/ub/ub-reliability/include/ub_reliability/pooled_host_api.h`（配套头文件与命名空间映射见 §2.1） |
+| 实现 | `mooncake-transfer-engine/tent/src/transport/ub/pooled_host_api.cpp` |
+| 构建目标 | TENT 在 UB 传输层编译便携核心、池与设备运行时，外部宿主通过 `ub_reliability_portable`、`ub_reliability_pool`、`ub_reliability_device` 分层复用 |
 | 验证目标 | `ub_reliability_host_api_test`（仅链接 `ub_reliability_portable`） |
 | 适用宿主 | TENT（本期接入）、Yalanting URMA RPC（YLT）、SPDK NVMe/URMA |
-| 相关文档 | [模块 README](../../mooncake-transfer-engine/ub-reliability/README.md) · [链路级可靠性模块化改造方案](tent-ub-link-reliability-modularization-design.md) · [完成门设计](tent-ub-w2-completion-gate-design.md) · [异步排空设计](tent-ub-async-drain-design.md) |
+| 相关文档 | [模块 README](../../mooncake-transfer-engine/tent/src/transport/ub/ub-reliability/README.md) · [链路级可靠性模块化改造方案](tent-ub-link-reliability-modularization-design.md) · [完成门设计](tent-ub-w2-completion-gate-design.md) · [异步排空设计](tent-ub-async-drain-design.md) |
 
-> **当前落地状态**：`PooledReliability` 是可脱离 TENT 编译的设备内部契约和尝试证据引擎；`PooledLanePool` 由池化模块的 `JettyLaneService` 实现。TENT 对外只暴露一个虚拟设备 `reliable_dev`（`ub_reliability::kDeviceName`），物理设备与路径选择都在该设备内部完成；其池化提交与完成经 `reliable_dev` 内部的 `PooledPlane` 接入，RC、非池化 RM 和 bonding 仍由 TENT 专属 runtime 处理。真实 URMA adapter（包括原有 BONDP 分支）现由 `tent_ub_native_adapter` 编译；公共池目标不编译它。公共池目标的头文件只消费 provider 中立契约 `ub_reliability/provider_adapter.h`（`mooncake::ub_reliability::provider`），TENT 的 bonding 策略扩展仅保留在兼容头 `ub_reliability/urma_adapter.h`，不在其 include 闭包内。YLT 与 SPDK 尚无 `reliable_dev` 设备入口和原生适配实现，必须各自提供 provider 能力、post 受理和排空证据。本接口的目标范围是**物理、非 bonding、池化的发送路径**。
+> **当前落地状态**　TENT 在 UB 传输层直接使用 `Device`、`PooledPlane` 和 `JettyLaneService`。外部接口目录 `ub-reliability/` 与原生策略目录 `bonding/` 同级，两者都位于 `tent/src/transport/ub/`。TENT 自身不引用外部接口。YLT 与 SPDK 尚无业务侧设备接入和原生适配实现，复用完整 `Device` 还须实现 `DeviceHost`、段目录、拓扑和配置等宿主视图；具体接口见[接入接口总表](ub-reliability-integration-interfaces.md#接口总表)。本接口的目标范围是**物理、非 bonding、池化的发送路径**。
 
 ---
 
@@ -21,8 +21,8 @@
 | 角色 | 实现位置 | 职责 |
 | --- | --- | --- |
 | **宿主适配层**（TENT 中为 `PooledPlane`；YLT / SPDK 各自实现） | 宿主适配侧，实现 `PooledHost` | 承接可靠性运行时已选定的物理路径与对端身份；发布该路径及健康变化；持有完整原生描述符、业务配额、WR 布局、原生 post/poll、缓冲区与业务重试；把已选路径和池服务直接交给便携核心，`PooledHost` 只实现原生 post 与未提交时的业务回滚。TENT 的物理选路由 `reliable_dev` 内部的 `UbWorkers`/`PathRegistry`/probe 完成，上层只看到虚拟设备。 |
-| **便携核心**（`PooledReliability`） | `ub_reliability_portable`（`ub_reliability/pooled_host_api.h` + `src/pooled_host_api.cpp`） | 纯状态机与证据裁决：拒绝未校验或过期的路径发布；复核已选路径的健康与代际；post 前分配 `AttemptToken` 并登记票据；保留受理状态 / CQE / fence 证据；一次性裁决租约归还还是退役。**不持有也不操作 Jetty、JFC、池或 URMA adapter**。 |
-| **模块池化 lane 服务**（`JettyLaneService`，实现 `PooledLanePool`） | 同一 `ub-reliability` 模块内的 `ub_reliability_pool`（`jetty_lane_service.cpp` 等） | 持有并操作真实池化资源：`SendJettyPool`、共享 JFC `JfcCreditLedger`、`JettyDrainController`、provider `UrmaAdapter`；`tryLease` 取发送 Jetty 与 JFC credit，`claimPost` 在池锁下做最终门禁，`releaseUnused` 完整回滚，`requestFence` 调度异步排空；`Lease::pin` 保持宿主 attempt 存活到结算。 |
+| **便携核心**（`PooledReliability`） | `ub_reliability_portable`（`ub_reliability/pooled_host_api.h` + `tent/src/transport/ub/pooled_host_api.cpp`） | 纯状态机与证据裁决：拒绝未校验或过期的路径发布；复核已选路径的健康与代际；post 前分配 `AttemptToken` 并登记票据；保留受理状态 / CQE / fence 证据；一次性裁决租约归还还是退役。**不持有也不操作 Jetty、JFC、池或 URMA adapter**。 |
+| **模块池化 lane 服务**（`JettyLaneService`，实现 `PooledLanePool`） | `tent_ub_pool`（对外接口 `ub_reliability_pool`）（`jetty_lane_service.cpp` 等） | 持有并操作真实池化资源：`SendJettyPool`、共享 JFC `JfcCreditLedger`、`JettyDrainController`、provider `UrmaAdapter`；`tryLease` 取发送 Jetty 与 JFC credit，`claimPost` 在池锁下做最终门禁，`releaseUnused` 完整回滚，`requestFence` 调度异步排空；`Lease::pin` 保持宿主 attempt 存活到结算。 |
 
 > **关于「只向 TENT 暴露 `reliable_dev`」与「谁发布物理路径」**：TENT 的传输选择层只看到 `reliable_dev` 虚拟设备（`Device::virtualDeviceName()` 返回 `ub_reliability::kDeviceName`），它不接触物理 NIC、拓扑或路径表，也不调用 `publishPath`。物理路径候选来自 `reliable_dev` 内部的 `UbWorkers`/`PathRegistry`/probe 校验（如 `businessPathUsable`）与就绪路径选择；位于 `UbWorkers` 内的 `PooledPlane` 把已经选定的物理 `UbPostPath` 映射为 `PathPublication`（由 `pathIdFor` 生成稳定 `PathId`、`endpoint_generation` 作 generation、`next_evidence_epoch_` 作 evidence_epoch，并设 `verified_physical=true`）再调用 `core.publishPath`。便携核心不包含路径表、拓扑或探测代码（它必须能脱离这些依赖编译），所以必须由持有原生路径事实的适配层来发布 `PathPublication`；在 TENT 里这个适配层位于 `reliable_dev` 内部，而不是 TENT 外层 runtime。YLT/SPDK 尚未有对应的 `reliable_dev` 封装，需由各自的 `PooledHost` 适配层完成同样的校验与发布。
 
@@ -74,43 +74,41 @@ using namespace mooncake::ub_reliability;
 
 | 头文件 | 命名空间 | 内容 / 边界 |
 | --- | --- | --- |
-| `ub_reliability/pooled_host_api.h` | `mooncake::ub_reliability` | 本接口：`PooledHost`、`PooledLanePool`、`PooledReliability`、`Lease`、`Settlement` 等；可脱离 TENT 编译 |
+| `ub_reliability/pooled_host_api.h` | `mooncake::ub_reliability` | 本接口：`PooledHost`、`PooledLanePool`、`PooledReliability`、`Lease`、`Settlement` 等；可单独编译，无需链接 TENT 运行时 |
 | `ub_reliability/post_acceptance.h` | `mooncake::ub_reliability` | `PostAcceptance{kNotAccepted,kAccepted,kUnknown}`；便携核心、池实现头与 provider adapter 共享同一枚举 |
 | `ub_reliability/reliable_device.h` | `mooncake::ub_reliability` | `PathScore` 与 `betterPathScore` |
 | `ub_reliability/provider_adapter.h` | `mooncake::ub_reliability::provider` | provider 中立原生契约：`UrmaAdapter`、`Context`/`Jfc`/`Jetty` 等句柄、`WorkRequest`/`Completion`/`PostOutcome`/`PostResult`/`DeleteOutcome` 等 DTO；**不含 bonding 声明** |
 | `ub_reliability/provider_contract.h` | `mooncake::ub_reliability::provider` | 版本化能力声明 `ProviderContract`、`LengthSemantics` 与 `checkPooledAsyncDrainContract` |
-| `ub_reliability/jfc.h`、`send_jetty_pool.h`、`jetty_drain_controller.h`、`jetty_lane_service.h` | 仍声明于 `mooncake::tent::ub` | 通过 `using mooncake::ub_reliability::provider::...` 引入 provider 类型；不包含任何 `tent/*` 头，命名空间旧名属后续清理项（见 §10） |
+| `ub_reliability/jfc.h`、`send_jetty_pool.h`、`jetty_drain_controller.h`、`jetty_lane_service.h` | 仍声明于 `mooncake::tent::ub` | 复用 TENT 的池实现和 provider 契约，不引入原生 BONDP 适配器 |
 | `ub_reliability/urma_adapter.h` | `mooncake::tent::ub` | **TENT 兼容头**：转发 provider 契约，并追加 `BondingMode`/`BondingLevel`/`BondingOptions`/`BondingUrmaAdapter`/`configureBonding`、`createDefaultUrmaAdapter()` 与 Jetty reset 遥测声明；provider 中立适配器不需要包含它 |
 | `tent/include/tent/transport/ub/ub_probe_views.h`、`ub_transport.h` | `mooncake::tent::ub` | TENT 宿主的拓扑/段/配置视图适配与传输入口，属于 `tent_xport_ub` |
 
-> `ub_reliability/pooled_plane.h` 声明 `PooledPlane`（`UbWorkers` 持有，实现 `PooledHost`），其源文件在 `ub-reliability/src/pooled_plane.cpp`，由 `ub_reliability_pooled_runtime` 编译。它是 `reliable_dev` 内部的适配层，用于把模块内部已选定/校验的物理 `UbPostPath` 发布给便携核心并执行原生 READ/WRITE post；TENT 上层只看到 `reliable_dev` 虚拟设备，不参与物理路径发布。
+> `ub_reliability/pooled_plane.h` 声明 `PooledPlane`（`UbWorkers` 持有，实现 `PooledHost`），其源文件在 `tent/src/transport/ub/pooled_plane.cpp`，由 `tent_ub_runtime` 编译。它是 `reliable_dev` 内部的适配层，用于把模块内部已选定/校验的物理 `UbPostPath` 发布给便携核心并执行原生 READ/WRITE post；TENT 上层只看到 `reliable_dev` 虚拟设备，不参与物理路径发布。
 
 ### 2.2 CMake 链接
 
 ```cmake
-add_subdirectory(mooncake-transfer-engine/ub-reliability) # 或既有上层工程已引入
+# 主工程启用 USE_TENT 和 USE_UB 后，外部宿主可直接链接设备接口。
 target_link_libraries(your_device_adapter PRIVATE ub_reliability_device)
 ```
 
-- `ub_reliability_portable` 是 `STATIC`、`POSITION_INDEPENDENT_CODE ON`，编译 `src/pooled_host_api.cpp` 与模块自有的 `src/status.cpp`；依赖只有 `ub_reliability_headers`（传递 include 目录 `${ub-reliability}/include`）与 `glog::glog`（与其他 YLT/SPDK/bonding 路径共用的基础日志库），不依赖 URMA 或 TENT。
-- `ub_reliability_device` 是完整设备静态库，链接模块池化目标和公共核心；`ub_reliability_device_link_test` 仅链接模块目标及公共基础库，不链接任何 `tent_*` 目标。`Device` 构造时必须由宿主注入 provider adapter；TENT 在 `UbTransport` 中选择默认原生 adapter。
-- `ub_reliability_pool` 编译池化发送 lane、credit、claim 与排空实现（`jetty_lane_service.cpp`、`send_jetty_pool.cpp`、`jfc.cpp`、`jetty_drain_controller.cpp`、`control_executor.cpp`、`jetty_refill_coordinator.cpp`、`jetty_retire_worker.cpp`、`native_budget.cpp`、`tombstone.cpp`），链接 `ub_reliability_portable`、`glog::glog`（以及可选 `SpDiag::spdiag_lib`）。它不编译真实 URMA/BONDP adapter，也不链接 `tent_common` 或 `Urma::urma`。池头文件（`jfc.h`、`send_jetty_pool.h`、`jetty_drain_controller.h`、`jetty_lane_service.h`）统一包含 provider 中立契约 `ub_reliability/provider_adapter.h`（命名空间 `mooncake::ub_reliability::provider`），`PostAcceptance` 与 `provider_contract.h` 也已归入模块中立命名空间；TENT 的 bonding 策略扩展仅保留在兼容头 `ub_reliability/urma_adapter.h`（`BondingMode`/`BondingLevel`/`BondingOptions`/`BondingUrmaAdapter`/`configureBonding`，以及 `createDefaultUrmaAdapter()` 等 TENT 工厂/遥测声明）。YLT / SPDK 仍需各自实现 provider adapter 并做原生联调。
-- `Status` 由模块提供（`include/ub_reliability/status.h` + `src/status.cpp`，`mooncake::ub_reliability::Status`）；`mooncake::tent::Status` 是兼容别名，`tent/include/tent/common/status.h` 仅转发并保留 CUDA/HIP/Ascend 检查宏，`tent_common` `PUBLIC` 链接 `ub_reliability_portable` 获取其实现，不再编译 `tent/src/common/status.cpp`。
-- `tent_ub_native_adapter`（`tent/src/transport/ub/CMakeLists.txt`）仅编译 TENT 真实 URMA/BONDP adapter（`tent/src/transport/ub/urma_adapter.cpp`，`RealUrmaAdapter : BondingUrmaAdapter`，链接 `ub_reliability_pool` 与 `Urma::urma`）；`ub_reliability_pooled_runtime` 独立编译 PooledPlane、ready-path 选择、路径注册表与探测状态机；`ub_reliability_device` 编译 Device、Workers 的其余部分和 bootstrap 等混合运行代码，并消费模块目标文件；`tent_ub_runtime` 仅保留兼容接口目标；`tent_xport_ub` 编译 `ub_transport.cpp` 并链接 `tent_ub_runtime`、`tent_common` 与 `tent_ub_native_adapter`。公共池目标不依赖它们。
-- 不定义 `USE_UB` 时也定义 `ub_reliability_portable` 与 `ub_reliability_pool`。YLT / SPDK 可直接实现 `UrmaAdapter`/`PooledHost` 并链接这两个目标；池实现头文件不再引入 TENT 的 bonding 策略声明。
+- `tent_ub_portable` 编译证据引擎，`tent_ub_pool` 编译池与异步排空逻辑，`tent_ub_runtime` 编译 `Device`、`UbWorkers`、`PooledPlane`、路径选择和探测逻辑。外部宿主通过上表中的 CMake 接口目标链接对应实现。`ub_reliability_pooled_runtime` 是完整设备接口的兼容名称。
+- `Status`、配置视图、传输类型和 JSON 由 TENT 维护。`tent_status` 编译 `tent/src/common/status.cpp`。`ub_reliability/status.h` 向外提供 `mooncake::tent::Status` 的别名。
+- `tent_ub_native_adapter` 负责 URMA 和 BONDP，`tent_xport_ub` 注入原生适配器。外部设备使用方需要自行注入 provider，无需链接原生适配器或 TENT 控制面。
+- 主工程启用 `USE_TENT` 和 `USE_UB` 时注册对外接口。关闭 UB 后，TENT 的公共代码不引用可靠性库。
 
 ### 2.3 独立验证
 
 ```bash
-# 仅需模块头文件路径、两个源文件与 glog
-g++ -std=c++20 -Wall -Wextra -I mooncake-transfer-engine/ub-reliability/include \
-    mooncake-transfer-engine/ub-reliability/src/pooled_host_api.cpp \
-    mooncake-transfer-engine/ub-reliability/src/status.cpp \
-    mooncake-transfer-engine/ub-reliability/tests/pooled_host_api_test.cpp \
-    -lglog
+tent=mooncake-transfer-engine/tent
+ub=$tent/src/transport/ub
+g++ -std=c++20 -Wall -Wextra -I "$tent/include" -I "$ub/ub-reliability/include" \
+    "$ub/pooled_host_api.cpp" "$ub/ub-reliability/tests/pooled_host_api_test.cpp" \
+    -o /tmp/ub_reliability_host_api_test
+/tmp/ub_reliability_host_api_test
 ```
 
-该命令不依赖 TENT、URMA 或 C++ 测试框架；需要本机具备 glog 头文件与库。CMake 下 `BUILD_UNIT_TESTS=ON` 时注册 ctest 用例 `ub_reliability_host_api_test`。
+便携核心只需要上述头文件和源码。启用 `BUILD_UNIT_TESTS` 后可通过 CTest 运行 `ub_reliability_host_api_test` 和 `ub_reliability_device_link_test`。
 
 ---
 
@@ -403,7 +401,7 @@ sequenceDiagram
 
 | 宿主 | `Request` / `post` 形态 | 必需适配工作 | 约束/备注 |
 | --- | --- | --- | --- |
-| **TENT** | 一个 UB 分片 WR；`UrmaAdapter` 提交 READ/WRITE，`UbWorkers` 分发 CQE。TENT 上层只看到 `reliable_dev` 虚拟设备。 | 由 `reliable_dev` 内部的 `PooledPlane`（`UbWorkers` 持有，源码由 `ub_reliability_pooled_runtime` 编译在 `ub-reliability/src/pooled_plane.cpp`）实现 `post`/`abandonAttempt`：把已选物理 `UbPostPath` 发布给核心，直接传入 `JettyLaneService`，构造并提交 READ/WRITE，应用 `Settlement`；额度/outstanding/K 槽、`SendJettyPool` 租约、共享 JFC credit、claim、`JettyDrainController` 排空由模块 `JettyLaneService` 实现；`DeviceHost`（ControlService/SegmentManager）、`Topology`/`SegmentDesc`/`Config` 适配器与 bootstrap RPC 留在 `tent_xport_ub`。 | TENT 池化生产分支经 `core.submit(...)` 进入核心，结算通过 `Settlement` 应用；RC / 非池化 RM 仍走旧门控。 |
+| **TENT** | 一个 UB 分片 WR；`UrmaAdapter` 提交 READ/WRITE，`UbWorkers` 分发 CQE。TENT 上层只看到 `reliable_dev` 虚拟设备。 | 由 `reliable_dev` 内部的 `PooledPlane`（`UbWorkers` 持有，源码由 `tent_ub_runtime` 编译在 `tent/src/transport/ub/pooled_plane.cpp`）实现 `post`/`abandonAttempt`：把已选物理 `UbPostPath` 发布给核心，直接传入 `JettyLaneService`，构造并提交 READ/WRITE，应用 `Settlement`；额度/outstanding/K 槽、`SendJettyPool` 租约、共享 JFC credit、claim、`JettyDrainController` 排空由模块 `JettyLaneService` 实现；`DeviceHost`（ControlService/SegmentManager）、`Topology`/`SegmentDesc`/`Config` 适配器与 bootstrap RPC 留在 `tent_xport_ub`。 | TENT 池化生产分支经 `core.submit(...)` 进入核心，结算通过 `Settlement` 应用；RC / 非池化 RM 仍走旧门控。 |
 | **YLT（Yalanting URMA RPC）** | 业务侧只向 `reliable_dev` 提交 SEND 请求；socket/协程仍是请求完成的所有者。 | 设备内部先选定一条物理路径；适配层提供 SEND 可用的池 profile、接收 credit 与对端 bootstrap，把路径和池服务传给内部 `submit`；映射 provider 受理状态与 CQE；在结算完成前保持协程与缓冲区存活。 | SEND 接收侧资源归宿主；必须先验证发送 Jetty 的绑定、连接内顺序与排空满足池契约，再接入池化。适配代码放在 `FindYLT.cmake` 对应的传输侧。 |
 | **SPDK（NVMe/URMA）** | 业务侧只向 `reliable_dev` 提交 NVMe 命令；qpair/poll group 拥有回调线程。 | 设备内部先选定一条物理路径；在 SPDK URMA 传输边界接入，提供经过验证的逐命令受理与 fence 契约，把路径及对应池服务传给内部 `submit`，将 qpair 原生资源映射为 `Lease`。 | Store 的 `SpdkInitiator` 包装无法仅凭命令返回码推断 Jetty 所有权或安全退役；capsule/abort/qpair 退出/内存域保活继续由 SPDK 管理；对 C 调用方可加窄 C 包装。 |
 
@@ -456,7 +454,7 @@ auto result = core.submit(selected_path, request, host.lane, host);
 
 ## 9. 验证与覆盖
 
-现有 `mooncake-transfer-engine/ub-reliability/tests/pooled_host_api_test.cpp` 以 `FakeHost` 覆盖：
+现有 `mooncake-transfer-engine/tent/src/transport/ub/ub-reliability/tests/pooled_host_api_test.cpp` 以 `FakeHost` 覆盖：
 
 | 测试 | 覆盖契约 |
 | --- | --- |
@@ -475,6 +473,6 @@ auto result = core.submit(selected_path, request, host.lane, host);
 
 ## 10. 现状与待办
 
-1. **TENT**：池化提交、完成和退役主链已接入 `PooledReliability` + `JettyLaneService` + `PooledPlane`；TENT 对外仍只暴露 `reliable_dev` 虚拟设备，`PooledPlane` 位于 `reliable_dev` 内部（`UbWorkers` 持有）负责把选定物理路径交给核心并执行原生 post。PooledPlane、ready-path 选择、路径注册表与探测状态机已由 `ub_reliability_pooled_runtime` 独立编译；混合的 Device/Workers 其余部分与 bootstrap 由 `ub_reliability_device` 编译，`tent_ub_runtime` 仅保留兼容目标名；原有真实 URMA/BONDP adapter（`tent/src/transport/ub/urma_adapter.cpp`，`RealUrmaAdapter : BondingUrmaAdapter`）由 `tent_ub_native_adapter` 编译，BONDP 逻辑未改。旧的 RC、非池化 RM 和 bonding 分支仍在混合 runtime 中；TENT 兼容头 `urma_adapter.h` 仍在模块目录，后续可继续清理兼容边界。需要在真实/模拟 URMA 环境复测池化路径和既有 bonding 路径。
+1. **TENT**：池化提交、完成和退役主链已接入 `PooledReliability` + `JettyLaneService` + `PooledPlane`；TENT 对外仍只暴露 `reliable_dev` 虚拟设备，`PooledPlane` 位于 `reliable_dev` 内部（`UbWorkers` 持有）负责把选定物理路径交给核心并执行原生 post。这些实现与路径选择、探测和 bootstrap 均由 `tent_ub_runtime` 编译。原有真实 URMA/BONDP adapter（`tent/src/transport/ub/urma_adapter.cpp`，`RealUrmaAdapter : BondingUrmaAdapter`）由 `tent_ub_native_adapter` 编译，BONDP 逻辑未改。旧的 RC、非池化 RM 和 bonding 分支仍在混合 runtime 中；原生适配器声明位于 `tent/transport/ub/urma_adapter.h`。需要在真实/模拟 URMA 环境复测池化路径和既有 bonding 路径。
 2. **YLT / SPDK**：可直接实现 `PooledHost` 并链接 `ub_reliability_portable`。池实现头文件的 provider 契约已拆为 `mooncake::ub_reliability::provider::UrmaAdapter`（`provider_adapter.h`），TENT bonding 扩展不在其包含闭包内；YLT / SPDK 需实现各自 provider adapter（报告 `ProviderContract` 并在需要异步排空时通过 `checkPooledAsyncDrainContract`），补齐 §7.2 的受理、CQE、排空证据及资源保活，并做原生联调。现阶段不能仅凭公共库链接宣称完成接入。另：池头文件自身的类型命名空间与 include guard 仍沿用 `mooncake::tent::ub` / `TENT_*` 旧名（见 §2.1），属后续命名清理项，不影响 provider 依赖边界。
 3. 接口本身的演进：本头文件为宿主无关契约，新增字段或语义变更需同时评审 TENT、YLT、SPDK 三方适配；`PooledReliability` 的线程模型、`Settlement` 一次性语义、`tryFinalize` 的 `pool_open` 复核规则，以及取得租约后失败即 `abandonAttempt` 结束请求的语义属于不可破坏的不变量。

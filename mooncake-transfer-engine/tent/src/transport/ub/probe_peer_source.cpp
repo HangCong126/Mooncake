@@ -1,16 +1,16 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/probe_peer_source.h"
+#include "tent/transport/ub/probe_peer_source.h"
 
 #include <algorithm>
 #include <utility>
 
-#include "ub_reliability/nic_path.h"
-#include "ub_reliability/endpoint.h"
-#include "ub_reliability/identity_import.h"
-#include "ub_reliability/probe_link_manager.h"
-#include "ub_reliability/slice.h"
+#include "tent/transport/ub/nic_path.h"
+#include "tent/transport/ub/endpoint.h"
+#include "tent/transport/ub/identity_import.h"
+#include "tent/transport/ub/probe_link_manager.h"
+#include "tent/transport/ub/slice.h"
 
 namespace mooncake::tent::ub {
 

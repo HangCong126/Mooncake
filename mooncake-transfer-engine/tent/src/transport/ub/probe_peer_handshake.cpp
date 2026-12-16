@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "ub_reliability/probe_peer_handshake.h"
+#include "tent/transport/ub/probe_peer_handshake.h"
 
 #include <set>
 #include <utility>
 
 #include <glog/logging.h>
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake {
 namespace tent {

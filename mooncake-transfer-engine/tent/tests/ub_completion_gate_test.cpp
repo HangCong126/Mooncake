@@ -19,8 +19,8 @@
 #include <thread>
 #include <vector>
 
-#include "ub_reliability/completion_record.h"
-#include "ub_reliability/urma_adapter.h"
+#include "tent/transport/ub/completion_record.h"
+#include "tent/transport/ub/urma_adapter.h"
 
 namespace mooncake::tent::ub {
 namespace {

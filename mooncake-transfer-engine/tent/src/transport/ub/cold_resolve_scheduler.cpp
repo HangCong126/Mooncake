@@ -1,12 +1,12 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/cold_resolve_scheduler.h"
+#include "tent/transport/ub/cold_resolve_scheduler.h"
 
 #include <utility>
 
-#include "ub_reliability/endpoint.h"
-#include "ub_reliability/slice.h"
+#include "tent/transport/ub/endpoint.h"
+#include "tent/transport/ub/slice.h"
 
 namespace mooncake::tent::ub {
 

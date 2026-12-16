@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/node_target_quota.h"
+#include "tent/transport/ub/node_target_quota.h"
 
 #include <utility>
 

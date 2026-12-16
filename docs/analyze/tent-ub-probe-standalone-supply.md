@@ -66,7 +66,7 @@
 
 ## 4. 接口映射（W1 代码无需改）
 
-现有代码面：[probe_resources.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/probe_resources.h)（provider/poster/event 契约）、[probe_link_manager.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/probe_link_manager.h)（PLM）、[workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp)（probe 槽/分派/启停钩子）、[ub_transport.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/ub_transport.cpp)（装配/注入缝）。
+现有代码面：[probe_resources.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/probe_resources.h)（provider/poster/event 契约）、[probe_link_manager.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/probe_link_manager.h)（PLM）、[workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp)（probe 槽/分派/启停钩子）、[ub_transport.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/ub_transport.cpp)（装配/注入缝）。
 
 | 现有缝 | 落地内容 |
 | --- | --- |

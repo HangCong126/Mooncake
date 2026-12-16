@@ -12,9 +12,9 @@
 #include <thread>
 #include <vector>
 
-#include "ub_reliability/path_load_ledger.h"
-#include "ub_reliability/probe_link_manager.h"
-#include "ub_reliability/workers.h"
+#include "tent/transport/ub/path_load_ledger.h"
+#include "tent/transport/ub/probe_link_manager.h"
+#include "tent/transport/ub/workers.h"
 #include "ub_probe_test_support.h"
 
 namespace mooncake::tent::ub {
@@ -124,19 +124,34 @@ TEST(UbPathSelectionTest, HealthGateBlocksOnlyExplicitlyUnusablePaths) {
     EXPECT_EQ(plm.businessFaultEpoch(unknown_path), 0U);
     EXPECT_EQ(plm.stats().business_path_not_in_graph, 1U);
 
-    // A real path fault isolates the path and bumps its fault epoch, which is
-    // the claim anchor the admission path compares after the lease.
+    // The first fault starts verification. Only a failed probe blocks
+    // selection, and the other edge remains eligible.
     plm.onBusinessPathError(verified, BusinessErrorKind::kPathFault,
                             clock.now());
-    EXPECT_FALSE(plm.businessPathUsable(verified));
+    EXPECT_TRUE(plm.businessPathUsable(verified));
     EXPECT_EQ(plm.businessFaultEpoch(verified), 1U);
+    const auto token = makeProbeToken(1);
+    std::shared_ptr<ProbeRecord> record;
+    for (const auto& action : plm.pendingActions(clock.now())) {
+        if (action.version.path == ProbePathKey{0, 10, 0}) {
+            record = plm.beginPost(action, token, clock.now());
+            break;
+        }
+    }
+    ASSERT_TRUE(record);
+    plm.onPostResult(record, ProbePostOutcome::kAccepted, clock.now());
+    ASSERT_TRUE(plm.onProbeCompletion(
+        makeCompletion(token, CompletionCategory::TIMEOUT), clock.now()));
+    EXPECT_TRUE(plm.businessPathUsable(makeEvidence(0, 10, 1)));
+    EXPECT_FALSE(plm.businessPathUsable(verified));
+    EXPECT_EQ(plm.businessFaultEpoch(verified), 2U);
     EXPECT_EQ(plm.stats().business_path_health_blocked, 1U);
 
     // A second error on an already isolated path is idempotent: the epoch must
     // not keep advancing, or every claim snapshot would be stale forever.
     plm.onBusinessPathError(verified, BusinessErrorKind::kPathFault,
                             clock.now());
-    EXPECT_EQ(plm.businessFaultEpoch(verified), 1U);
+    EXPECT_EQ(plm.businessFaultEpoch(verified), 2U);
 }
 
 // The parameter-class business errors never isolate, so they must not change

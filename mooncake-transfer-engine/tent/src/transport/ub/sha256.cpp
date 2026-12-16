@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/sha256.h"
+#include "tent/transport/ub/sha256.h"
 
 #include <cstring>
 

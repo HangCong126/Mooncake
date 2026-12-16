@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/probe_peer_coordinator.h"
+#include "tent/transport/ub/probe_peer_coordinator.h"
 
 #include <algorithm>
 #include <cctype>
@@ -10,10 +10,10 @@
 
 #include <glog/logging.h>
 
-#include "ub_reliability/nic_path.h"
-#include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/nic_path.h"
+#include "tent/transport/ub/topology_attrs.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -439,6 +439,9 @@ Status ProbePeerCoordinator::startAsyncAttempt(const std::string& peer,
         schedule_backoff_wake();
         return status;
     }
+    // The callback takes ownership of segment. Read the address before
+    // constructing it, regardless of argument evaluation order.
+    const std::string address(segment->rpcServerAddr());
     auto attempt = std::make_shared<AttemptState>(peer);
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -448,7 +451,7 @@ Status ProbePeerCoordinator::startAsyncAttempt(const std::string& peer,
     auto lifetime = lifetime_;
     lifetime->inflight.fetch_add(1, std::memory_order_acq_rel);
     deps_.async_rpc(
-        std::string(segment->rpcServerAddr()), request,
+        address, request,
         [this, attempt, lifetime, segment = std::move(segment)](
             Status rpc_status, ProbeBootstrapResponse response) mutable {
             bool expected = false;

@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/target_registry.h"
+#include "tent/transport/ub/target_registry.h"
 
 #include <algorithm>
 #include <functional>

@@ -29,7 +29,7 @@
 #include "tent/common/utils/random.h"
 #include "tent/thirdparty/nlohmann/json.h"
 #ifdef USE_UB
-#include "ub_reliability/topology_attrs.h"
+#include "tent/transport/ub/topology_attrs.h"
 #endif
 
 namespace mooncake {

@@ -9,8 +9,8 @@ flowchart TB
     T["TENT 业务调用者"]
     Y["YLT 业务调用者<br/>待接入"]
     S["SPDK 业务调用者<br/>待接入"]
-    subgraph M["ub-reliability 模块"]
-        V["reliable_dev：设备入口<br/>ub_reliability_device"]
+    subgraph M["TENT UB 设备运行时"]
+        V["reliable_dev：设备入口<br/>tent_ub_runtime"]
         R["设备内部选路<br/>UbWorkers · PathRegistry · probe"]
         H["内部 PooledHost 适配层<br/>PooledPlane"]
         C["PooledReliability<br/>路径与尝试证据 · 一次性结算"]
@@ -32,13 +32,13 @@ flowchart TB
     P -->|"创建/回收 Jetty · 排空"| N
 ```
 
-三方业务调用者都应只看到虚拟设备 `reliable_dev`；**选路在设备内部完成**。`PooledPlane` 把选定路径和模块池服务一起传给公共核心，再执行原生 post。公共核心由 `ub_reliability_portable` 提供，模块池服务由 `ub_reliability_pool` 提供。TENT 已有宿主可见的 `Device` 接口；YLT、SPDK 尚需各自接入同等设备入口。TENT 的 BONDP 实现编译在 `tent_ub_native_adapter`，不属于公共池目标。
+三方业务调用者都应只看到虚拟设备 `reliable_dev`；**选路在设备内部完成**。`PooledPlane` 把选定路径和模块池服务一起传给公共核心，再执行原生 post。公共核心由 `tent_ub_portable` 提供，模块池服务由 `tent_ub_pool` 提供。TENT 已有宿主可见的 `Device` 接口；YLT、SPDK 尚需各自接入同等设备入口。TENT 的 BONDP 实现编译在 `tent_ub_native_adapter`，不属于公共池目标。
 
 这里的 `Candidate` 是 `reliable_dev` **内部物理路径**的 `PathId` 与代际，不是虚拟设备 `reliable_dev` 本身。TENT 上层不会构造或传递这个 `Candidate`。
 
-TENT 的选路入口位于 `reliable_dev` 内部的 `UbWorkers`；ready-path 选择代码和 `PathRegistry` 由模块池化目标编译，`Device`/`Workers` 的其余实现由 `ub_reliability_device` 编译。YLT、SPDK 接入时也应让设备内部的可靠性运行时选定物理路径，业务调用者不传 `Candidate` 或 `PooledLanePool`。公共 `PooledReliability` 复核内部已选路径并管理本次 WR 的租约、受理证据和结算。
+TENT 的选路入口位于 `reliable_dev` 内部的 `UbWorkers`；ready-path 选择代码、`PathRegistry`、`Device` 和 `Workers` 由 `tent_ub_runtime` 编译。YLT、SPDK 接入时也应让设备内部的可靠性运行时选定物理路径，业务调用者不传 `Candidate` 或 `PooledLanePool`。公共 `PooledReliability` 复核内部已选路径并管理本次 WR 的租约、受理证据和结算。
 
-**当前构建归属**：`ub_reliability_device` 是完整设备静态库，链接 `ub_reliability_pooled_runtime`、`ub_reliability_pool` 和 `ub_reliability_portable`；独立链接测试不使用 TENT 目标。TENT 的 `tent_ub_runtime` 只保留兼容目标名，原生 BONDP adapter 仍在 `tent_ub_native_adapter`。为压低与 `sy-supercache-snapshot-1113` 的冲突，`Device`/`Workers` 等混合源文件暂留 `tent/src/transport/ub/`，但由模块目标编译；其中旧的 RC、非池化 RM 和 bonding 分支没有改动。旧命名空间和 YLT/SPDK 原生 provider 适配仍待处理；独立链接成功不等于三方接入已经完成。
+**当前构建归属**　`tent/src/transport/ub/` 维护设备实现。`bonding/` 放置原生 BONDP 策略，同级的 `ub-reliability/` 提供外部宿主接口。`ub_reliability_device` 复用 `tent_ub_runtime`，调用方自行注入 provider。TENT 的公共代码、传输和测试均直接使用自身头文件和目标。
 
 ## 顺序图：TENT 的一次发送尝试
 

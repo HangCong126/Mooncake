@@ -20,13 +20,13 @@
 #include <utility>
 #include <vector>
 
-#include "ub_reliability/admission.h"
-#include "ub_reliability/send_jetty_pool.h"
-#include "ub_reliability/control_executor.h"
-#include "ub_reliability/jetty_drain_controller.h"
-#include "ub_reliability/jfc.h"
-#include "ub_reliability/native_budget.h"
-#include "ub_reliability/tombstone.h"
+#include "tent/transport/ub/admission.h"
+#include "tent/transport/ub/send_jetty_pool.h"
+#include "tent/transport/ub/control_executor.h"
+#include "tent/transport/ub/jetty_drain_controller.h"
+#include "tent/transport/ub/jfc.h"
+#include "tent/transport/ub/native_budget.h"
+#include "tent/transport/ub/tombstone.h"
 #include "ub_fake_urma.h"
 
 namespace mooncake {

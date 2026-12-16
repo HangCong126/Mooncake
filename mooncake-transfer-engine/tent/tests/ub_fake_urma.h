@@ -21,8 +21,8 @@
 #include <utility>
 #include <vector>
 
-#include "ub_reliability/topology_attrs.h"
-#include "ub_reliability/urma_adapter.h"
+#include "tent/transport/ub/topology_attrs.h"
+#include "tent/transport/ub/urma_adapter.h"
 
 namespace mooncake {
 namespace tent {

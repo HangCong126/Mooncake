@@ -21,7 +21,7 @@ W3 的争议点集中在三件事：**"谁来认领一次 post"**、**"池化侧
 | D-6 | **K 归 `UbTask`**（`slice.h` 每 Task 原子计数 `inflight_attempts`）；池化侧 `TaskPermitLedger` 是**进程级**上限（[admission.h](../../930/Mooncake/mooncake-transfer-engine/tent/include/tent/transport/ub/admission.h#L106)），语义与总设计 §5.3"单网络 UbTask 跨 Context 上限"不一致，W3 **不接入**；作为 R-3 请池化侧改为按 task 键控或降级为可选全局风控（默认关闭） | 是；进程级 K=4 会把全进程并发 attempt 锁死到 4，属正确性缺陷而非调参问题 | 总设计 §5.3、§1.2.5；930 该接口的注释自身也写"process-wide" |
 | D-7 | **credit 随 lease**：用 `LeaseWithCredit{lease, jfc_index, jfc_credit_token}`；credit 的释放权归结算路径（与 lease 归还同一认领块），池永不释放 caller credit | 是；照抄 [admission.h](../../930/Mooncake/mooncake-transfer-engine/tent/include/tent/transport/ub/admission.h#L23) 的契约 | 池化侧注释与 [send_jetty_pool.h](../../930/Mooncake/mooncake-transfer-engine/tent/include/tent/transport/ub/send_jetty_pool.h#L263-L266) 的 `creditLedger()` 语义 |
 | D-8 | **有界队列**：`business_queue_budget` 计入 queued＋parked；submit 按整 Task all-or-nothing，**容量判定严格先于任何 `markQueued`** | 是；默认 `65536`（允许 64 KiB×65536＝4 GiB 整 Task），且启动校验 `>= max_slices_per_task` | 总设计 §5.1 及其注（kQueued 无 unmark 路径，先标记后拒绝会永久卡死该 Task） |
-| D-9 | **defer 五桶**：`kTaskPermit / kQuota / kPoolIdle / kCredit / kPathUnavailable`；每桶单调 epoch；"先读 epoch、再判条件、登记后复核"；stopping 全量回流；删除现 [workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L560) 的 50µs 盲等 | 是；credit 与 pool idle 在池化侧 R-2 未给 miss reason 前合并为 `kPoolIdle`，细分为待确认 #3 | 总设计 §5.4；池化侧 `tryLease` 的 miss 只有一句 `TooManyRequests` |
+| D-9 | **defer 五桶**：`kTaskPermit / kQuota / kPoolIdle / kCredit / kPathUnavailable`；每桶单调 epoch；"先读 epoch、再判条件、登记后复核"；stopping 全量回流；删除现 [workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L560) 的 50µs 盲等 | 是；credit 与 pool idle 在池化侧 R-2 未给 miss reason 前合并为 `kPoolIdle`，细分为待确认 #3 | 总设计 §5.4；池化侧 `tryLease` 的 miss 只有一句 `TooManyRequests` |
 | D-10 | **健康门禁**：候选必须 `PLM.businessPathUsable(path)`；PLM 为空（探测关闭）→ 全部通过；**图上没有的路径视为可用**（不因探测图不全饿死业务） | 是；查询是本侧新增的 PLM 公共 API（§9.2 的 `resolveVersionLocked` 复用） | 总设计 §5.2；探测详设 §9.2 的可用态是 `HEALTHY ∪ ELIGIBLE_UNVERIFIED` |
 | D-11 | **评分口径**：新增本侧 `PathLoadLedger`（path 键的在途 WR/字节），替换 `UbPathSelectionScore::endpoint_outstanding_{wrs,bytes}` 的取值来源；EWMA 保留；`RailMonitor::paused` **不再参与选路**（ISOLATED/退避已等价，且暂停语义归 PLM） | 是；字段改名以免"旧字段装新值"的静默漂移 | 总设计 §5.2"口径修正"段；探测详设 §3.2"W1 期间 rail pause 保持原样，W3 才切健康门禁" |
 | D-12 | **三态归一化点**：统一改用 adapter 的四参 `post(jetty, {wr}, posted_count, acceptance)`（[urma_adapter.h](../../930/Mooncake/mooncake-transfer-engine/tent/include/tent/transport/ub/urma_adapter.h#L499)），删除本侧 `legacyAcceptance()`；`kUnknown` 不重放不释放，等 CQE 或 fence | 是；W2 详设 D-5 已承诺"W3 换真三态只改这一个函数" | 总设计 §6；930 `classifyPostAcceptance` 与本侧旧映射对单 WR 等价，可整段替换 |
@@ -109,16 +109,16 @@ W3 **不改变**：完成门的判定、逻辑结果的三层语义、错误分�
 
 | # | 现状 | 位置 | W3 目标 |
 | --- | --- | --- | --- |
-| 1 | 队列是 `array<deque>`，无容量 | [workers.h:271](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/workers.h#L271) | 有界＋parked 计预算 |
-| 2 | submit 先 `markQueued` | [workers.cpp:333](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L333) | 先算容量、后改状态 |
-| 3 | 容量不足等 50µs | [workers.cpp:560](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L560) | 五桶 defer＋epoch 唤醒 |
+| 1 | 队列是 `array<deque>`，无容量 | [workers.h:271](../../mooncake-transfer-engine/tent/include/tent/transport/ub/workers.h#L271) | 有界＋parked 计预算 |
+| 2 | submit 先 `markQueued` | [workers.cpp:333](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L333) | 先算容量、后改状态 |
+| 3 | 容量不足等 50µs | [workers.cpp:560](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L560) | 五桶 defer＋epoch 唤醒 |
 | 4 | 无 K | `slice.h` 无 `inflight_attempts` | 每 Task K＋`deferAttempt` |
-| 5 | 选路看 rail pause、`endpoint->outstandingWrs()` | [workers.cpp:801](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L801)、[workers.cpp:851-861](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L851-L861) | 健康过滤＋`PathLoadLedger` |
-| 6 | 工位 `endpoint->jetty(worker_index)` | [workers.cpp:1051](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L1049) | `lease.member()->jetty` |
-| 7 | `legacyAcceptance()` 从 `posted_count` 推断 | [completion_record.cpp:267](../../mooncake-transfer-engine/ub-reliability/src/completion_record.cpp#L262) | 删除，用 adapter 三态 |
-| 8 | `releaseOwnerResources()` 只退 outstanding＋quota | [workers.cpp:1377](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L1377) | 加 `returnOnce / retireFaulted`＋credit |
-| 9 | fence 目标为 `endpoint->jetty(worker_index)` | [workers.cpp:1301](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L1301) 起的 `scanTimeouts()` | lease 成员 Jetty |
-| 10 | PLM 只喂证据，无"业务可用"查询 | [probe_link_manager.h](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/probe_link_manager.h#L250-L256) | 新增 `businessPathUsable()` / `businessFaultEpoch()` |
+| 5 | 选路看 rail pause、`endpoint->outstandingWrs()` | [workers.cpp:801](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L801)、[workers.cpp:851-861](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L851-L861) | 健康过滤＋`PathLoadLedger` |
+| 6 | 工位 `endpoint->jetty(worker_index)` | [workers.cpp:1051](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L1049) | `lease.member()->jetty` |
+| 7 | `legacyAcceptance()` 从 `posted_count` 推断 | [completion_record.cpp:267](../../mooncake-transfer-engine/tent/src/transport/ub/completion_record.cpp#L262) | 删除，用 adapter 三态 |
+| 8 | `releaseOwnerResources()` 只退 outstanding＋quota | [workers.cpp:1377](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L1377) | 加 `returnOnce / retireFaulted`＋credit |
+| 9 | fence 目标为 `endpoint->jetty(worker_index)` | [workers.cpp:1301](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L1301) 起的 `scanTimeouts()` | lease 成员 Jetty |
+| 10 | PLM 只喂证据，无"业务可用"查询 | [probe_link_manager.h](../../mooncake-transfer-engine/tent/include/tent/transport/ub/probe_link_manager.h#L250-L256) | 新增 `businessPathUsable()` / `businessFaultEpoch()` |
 
 ### 3.2 池化侧已提供（`930/Mooncake@a9edee30`）
 
@@ -329,7 +329,7 @@ if params_.business_queue_budget < params_.max_slices_per_task:
 
 ### 6.3 队列/优先级
 
-- 保持现有三档优先级 `PRIO_HIGH/NORMAL/LOW`（[workers.h:271](../../mooncake-transfer-engine/ub-reliability/include/ub_reliability/workers.h#L271)），`popPending` 仍按优先级取；回流项按 `pending.priority` 回原档，**不提升优先级**（防回流抖动打乱公平性）。
+- 保持现有三档优先级 `PRIO_HIGH/NORMAL/LOW`（[workers.h:271](../../mooncake-transfer-engine/tent/include/tent/transport/ub/workers.h#L271)），`popPending` 仍按优先级取；回流项按 `pending.priority` 回原档，**不提升优先级**（防回流抖动打乱公平性）。
 - `queued_` 计数在 push/pop 处维护，供 §6.1 与 §13 观测共用；停止后 `submit` 直接拒绝。
 
 ## 7. 选路与准入
@@ -363,7 +363,7 @@ eligible(candidate, pool, plm):
 | `has_bandwidth_sample` / `ewma_bandwidth_bytes_per_second` | `RailMonitor` EWMA | 不变（仍采样） |
 | `retry_order` / `local_topology_id` / `remote_device_id` | 稳定尾 | 不变 |
 
-比较顺序不变（`betterUbPathScore` 一字不改，只改字段来源）；`rail_stats.paused` 的两处 `continue`（[workers.cpp:801](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L801)、[workers.cpp:851](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp#L851)）删除，暂停语义由 ① 承担。
+比较顺序不变（`betterUbPathScore` 一字不改，只改字段来源）；`rail_stats.paused` 的两处 `continue`（[workers.cpp:801](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L801)、[workers.cpp:851](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp#L851)）删除，暂停语义由 ① 承担。
 
 ### 7.3 K 准入
 
@@ -457,7 +457,7 @@ bool UbWorkers::claimPost(BusinessRecord& r) {
 }
 ```
 
-- **为什么要"先取快照、lease 后再比对"**：`fault_epoch` 由 PLM 在业务首错时 `++`（[probe_link_manager.cpp:1226](../../mooncake-transfer-engine/ub-reliability/src/probe_link_manager.cpp#L1226)）；如果在 lease 之后、post 之前该路径已被隔离，这一次 attempt 就应放弃而不是向坏路径 post。快照点落在 lease 之前，比对点落在 lease 之后，覆盖了"选路 → lease"这段最长的窗口。
+- **为什么要"先取快照、lease 后再比对"**：`fault_epoch` 由 PLM 在业务首错时 `++`（[probe_link_manager.cpp:1226](../../mooncake-transfer-engine/tent/src/transport/ub/probe_link_manager.cpp#L1226)）；如果在 lease 之后、post 之前该路径已被隔离，这一次 attempt 就应放弃而不是向坏路径 post。快照点落在 lease 之前，比对点落在 lease 之后，覆盖了"选路 → lease"这段最长的窗口。
 - **池 `stopping()` 那一维本来就是线性的**：`tryLease` 在池 `mutex_` 内查 `stopping_`（[send_jetty_pool.cpp:72-78](../../930/Mooncake/mooncake-transfer-engine/tent/src/transport/ub/send_jetty_pool.cpp#L72-L78)），所以"lease 成功之后才 `beginStop`"的漏网只会发生在 lease 与 post 之间的一小段；`claimPost` 里的 `stopping()` 复核把它也拦掉，且**即使漏过也无害**——`returnOnce` 在 `stopping_` 时一律转退役（D-13）。
 - **成员级"已被判故障"这一维不需要认领**：成员被 lease 期间是独占的，930 的 `PoolMemberState` 只有在归还/退役/关闭 drain/泄漏路径才会离开 `kInUse`（[send_jetty_pool.cpp](../../930/Mooncake/mooncake-transfer-engine/tent/src/transport/ub/send_jetty_pool.cpp) 的状态赋值只在 `returnOnce`/`retireFaulted`/`drainIdle`/`onLeaseLeaked` 里），也就是说**没有第三方能在持有者 post 之前把成员标坏**。池化详设 §5.2 规则 3 的成员级那一半，已被"独占 lease＋退役只发生在结算路径"覆盖。
 - **真正非原子的只有路径健康一维**：它由 PLM 在另一把锁里变更，本侧无法与其线性化。这一维正是 R-1 要解决的**唯一**问题。
@@ -488,7 +488,7 @@ R-1 落地前的过渡形态就是本节开头的 `claimPost()`；落地后它�
 #### 过渡期的窗口与代价
 
 - **窗口**：`claimPost()` 与 `adapter->post()` 之间只隔 `tryCommitPost`、registry 插入与 `gate::HandlerRef` 构造，全部非阻塞，属微秒级。
-- **残漏上界**：每条 posting 线程在窗口内最多泄漏一次 post，因此**单次隔离事件最多泄漏 `worker_count` 次**（默认 6），不会出现风暴式放大；泄漏的这次 WR 要么正常完成，要么再记一次路径错误——而 PLM 对已隔离路径的重复错误幂等、不抬 `fault_epoch`（[probe_link_manager.cpp:1213-1219](../../mooncake-transfer-engine/ub-reliability/src/probe_link_manager.cpp#L1213-L1219)）。
+- **残漏上界**：每条 posting 线程在窗口内最多泄漏一次 post，因此**单次隔离事件最多泄漏 `worker_count` 次**（默认 6），不会出现风暴式放大；泄漏的这次 WR 要么正常完成，要么再记一次路径错误——而 PLM 对已隔离路径的重复错误幂等、不抬 `fault_epoch`（[probe_link_manager.cpp:1213-1219](../../mooncake-transfer-engine/tent/src/transport/ub/probe_link_manager.cpp#L1213-L1219)）。
 - **代价**：一次注定失败的 DMA＋完成；该池成员被 `retireFaulted` 退役（池补一个成员，吃 `NativeBudget`）；campaign 多一轮探测。**没有内存/数据正确性影响**：成员与 buffer 都是本次 attempt 自己的，结算路径与正常失败一致。
 - **不采用"发出去再撤销"**：撤销只有 flush/fence 一条路（慢、需完成消费方配合、且"撤销成功"本身要证据，W5 才重构），在未知 DMA 上操作远贵于"少发一次"。
 
@@ -608,7 +608,7 @@ fence 之后 `advance` → `kFinalize` → `retireFaulted`。`quiesceJetty` 在�
 
 ### 10.4 与探测的咬合
 
-- 证据喂给三处（[workers.cpp](../../mooncake-transfer-engine/ub-reliability/src/workers.cpp) 的 success 分支／首错分支／JFC 失败）不变；W3 增加第四处：**认领失败**（`claimPost` 返回 false）时计 `claim_after_isolation`，不触发新的路径故障、不建 campaign。
+- 证据喂给三处（[workers.cpp](../../mooncake-transfer-engine/tent/src/transport/ub/workers.cpp) 的 success 分支／首错分支／JFC 失败）不变；W3 增加第四处：**认领失败**（`claimPost` 返回 false）时计 `claim_after_isolation`，不触发新的路径故障、不建 campaign。
 - `core.fault_epoch` 与 `fault_epoch_snapshot` 写入后，`probe_evidence_unmapped` 应归零（探测详设 §15.2 的收尾项）。
 - 探测 Jetty 与业务池**物理隔离**：池的 `beginStop/drainIdle` 不影响 `StandaloneProbeResourceProvider`；关闭顺序见 §11.3。
 

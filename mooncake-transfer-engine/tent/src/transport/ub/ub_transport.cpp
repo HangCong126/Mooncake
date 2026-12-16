@@ -6,13 +6,13 @@
 #include <new>
 #include <utility>
 
-#include "ub_reliability/device.h"
+#include "tent/transport/ub/device.h"
 #include "tent/transport/ub/ub_probe_views.h"
 
 namespace mooncake::tent {
 namespace {
 
-class TentUbHost final : public ub_reliability::DeviceHost {
+class TentUbHost final : public ub::DeviceHost {
    public:
     explicit TentUbHost(std::shared_ptr<ControlService> control)
         : control_(std::move(control)),
@@ -60,12 +60,12 @@ class TentUbHost final : public ub_reliability::DeviceHost {
 };
 
 struct UbSubBatch final : public Transport::SubBatch {
-    explicit UbSubBatch(const ub_reliability::Device& device) : device(device) {}
+    explicit UbSubBatch(const ub::Device& device) : device(device) {}
 
     size_t size() const override { return batch ? device.batchSize(*batch) : 0; }
 
-    const ub_reliability::Device& device;
-    ub_reliability::Device::Batch* batch{nullptr};
+    const ub::Device& device;
+    ub::Device::Batch* batch{nullptr};
 };
 
 }  // namespace
@@ -75,7 +75,7 @@ UbTransport::UbTransport(
     std::shared_ptr<ub::ProbeResourceProvider> probe_provider,
     std::shared_ptr<ub::ProbePoster> probe_poster,
     ub::ProbePeerDescriptorSource* probe_peer_source)
-    : device_(std::make_unique<ub_reliability::Device>(
+    : device_(std::make_unique<ub::Device>(
           adapter ? std::move(adapter) : ub::createDefaultUrmaAdapter(),
           std::move(probe_provider), std::move(probe_poster),
           probe_peer_source)) {}
@@ -233,7 +233,7 @@ ub::ColdResolveStats UbTransport::ubAsyncBootstrapStats() const {
     return device_->ubAsyncBootstrapStats();
 }
 
-ub_reliability::DeviceStats UbTransport::reliableDeviceStats() const {
+ub::DeviceStats UbTransport::reliableDeviceStats() const {
     return device_->reliableDeviceStats();
 }
 

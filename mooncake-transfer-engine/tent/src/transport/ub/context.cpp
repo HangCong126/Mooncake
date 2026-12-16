@@ -1,9 +1,9 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ub_reliability/context.h"
+#include "tent/transport/ub/context.h"
 
-#include "ub_reliability/jetty_drain_controller.h"
+#include "tent/transport/ub/jetty_drain_controller.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,10 +11,10 @@
 #include <limits>
 #include <utility>
 
-#include "ub_reliability/jetty_pool.h"
-#include "ub_reliability/send_jetty_pool.h"
+#include "jetty_pool.h"
+#include "tent/transport/ub/send_jetty_pool.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 namespace {

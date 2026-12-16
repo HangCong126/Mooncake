@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "ub_reliability/rail_monitor.h"
+#include "tent/transport/ub/rail_monitor.h"
 
 #include <algorithm>
 #include <limits>
 #include <unordered_map>
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake::tent::ub {
 

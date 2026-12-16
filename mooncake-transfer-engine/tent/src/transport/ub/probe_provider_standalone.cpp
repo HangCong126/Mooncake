@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "ub_reliability/probe_provider_standalone.h"
+#include "tent/transport/ub/probe_provider_standalone.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,9 +25,9 @@
 #include <glog/logging.h>
 #include <unistd.h>
 
-#include "ub_reliability/device_selection.h"
+#include "tent/transport/ub/device_selection.h"
 
-#include "ub_reliability/types.h"
+#include "tent/transport/ub/types.h"
 
 namespace mooncake {
 namespace tent {
