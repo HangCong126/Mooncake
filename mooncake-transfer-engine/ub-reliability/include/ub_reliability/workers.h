@@ -345,6 +345,10 @@ class UbWorkers final : public gate::Sink {
     struct LocalDeviceCandidate {
         NicId id{-1};
         size_t topology_rank{kUbDevicePriorityRanks};
+        // Snapshot of the context's inflight bytes taken once before sorting.
+        // The live counter is updated by other posting/polling threads, so
+        // reading it inside the comparator would break strict weak ordering.
+        uint64_t inflight_bytes{0};
     };
 
     // popPending distinguishes "took an item", "the deferred set has wake-ups
@@ -383,8 +387,11 @@ class UbWorkers final : public gate::Sink {
     // Moves stale parked slices back to the business queue. Returns the number
     // of reflowed items.
     size_t reflowDeferred();
-    // Must be called with queue_mutex_ held.
-    void bumpLocked(DeferReason reason);
+    // Must be called with queue_mutex_ held. Always advances the bucket epoch
+    // (park() relies on the monotonic snapshot), and returns true when the
+    // bucket held at least one parked slice, i.e. the bump can unblock a
+    // waiter and the caller should wake queue_cv_.
+    bool bumpLocked(DeferReason reason);
     void processPending(const PendingSlice& pending, size_t worker_index);
     // Returns a copy of the deferred slice with its deferral counter advanced
     // (and the repark observation recorded).

@@ -974,7 +974,11 @@ void UbWorkers::postingLoop(size_t worker_index) {
     }
 }
 
-void UbWorkers::bumpLocked(DeferReason reason) { defer_.bump(reason); }
+bool UbWorkers::bumpLocked(DeferReason reason) {
+    const bool waiting = defer_.parkedTotal(reason) != 0;
+    defer_.bump(reason);
+    return waiting;
+}
 
 size_t UbWorkers::reflowDeferred() {
     std::vector<PendingSlice> ready;
@@ -1843,30 +1847,21 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
     // Snapshot inflight bytes before sorting. The live counters change on
     // other posting/polling threads; reading them inside the comparator makes
     // the sorting non-deterministic, which violates the strict weak ordering
-    // requirements of std::stable_sort and can drive it out of bounds.
-    std::unordered_map<NicId, uint64_t> inflight_snapshot;
-    for (const auto& candidate : ordered) {
-        auto found = context_by_topology_id_.find(candidate.id);
-        if (found != context_by_topology_id_.end() && found->second) {
-            inflight_snapshot[candidate.id] = found->second->inflightBytes();
-        }
-    }
+    // requirements of std::stable_sort and can drive it out of bounds. The
+    // snapshot rides in the candidate itself so the hot path needs no hash
+    // container, and a single candidate skips the sort (and reads) entirely.
     if (ordered.size() > 1) {
+        for (auto& candidate : ordered) {
+            auto found = context_by_topology_id_.find(candidate.id);
+            if (found != context_by_topology_id_.end() && found->second) {
+                candidate.inflight_bytes = found->second->inflightBytes();
+            }
+        }
         std::stable_sort(ordered.begin(), ordered.end(),
                          [&](const auto& lhs, const auto& rhs) {
                              if (lhs.topology_rank != rhs.topology_rank)
                                  return lhs.topology_rank < rhs.topology_rank;
-                             auto lhs_inflight = inflight_snapshot.find(lhs.id);
-                             auto rhs_inflight = inflight_snapshot.find(rhs.id);
-                             const uint64_t lhs_inflight_bytes =
-                                 lhs_inflight == inflight_snapshot.end()
-                                     ? 0
-                                     : lhs_inflight->second;
-                             const uint64_t rhs_inflight_bytes =
-                                 rhs_inflight == inflight_snapshot.end()
-                                     ? 0
-                                     : rhs_inflight->second;
-                             return lhs_inflight_bytes < rhs_inflight_bytes;
+                             return lhs.inflight_bytes < rhs.inflight_bytes;
                          });
     }
     return ordered;
@@ -4058,14 +4053,18 @@ void UbWorkers::releaseOwnerResources(BusinessRecord& record,
     }
     // Wake exactly the buckets this release unblocked (design §7.4). The quota
     // release and the K release happen for every record; a pool return wakes
-    // the pool bucket only on the pooled path.
+    // the pool bucket only on the pooled path. The broadcast is skipped when
+    // no parked slice sits in the bumped buckets: the epoch still advances (a
+    // racing park() bounces itself), but a steady-state completion no longer
+    // wakes every idle posting worker only to re-sleep.
+    bool wake = false;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        bumpLocked(DeferReason::kTaskPermit);
-        bumpLocked(DeferReason::kQuota);
-        if (pool_woken) bumpLocked(DeferReason::kPoolIdle);
+        wake = bumpLocked(DeferReason::kTaskPermit);
+        wake = bumpLocked(DeferReason::kQuota) || wake;
+        if (pool_woken) wake = bumpLocked(DeferReason::kPoolIdle) || wake;
     }
-    queue_cv_.notify_all();
+    if (wake) queue_cv_.notify_all();
     if (traced) record.pending.slice->noteResourcesReleased(steadyNowNs());
 }
 
