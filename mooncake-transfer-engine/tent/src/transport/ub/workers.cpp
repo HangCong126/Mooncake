@@ -1565,7 +1565,9 @@ void UbWorkers::enqueueRetry(const PendingSlice& pending) {
         return;
     }
     retry_enqueued_.fetch_add(1, std::memory_order_relaxed);
-    queue_cv_.notify_one();
+    // Broadcast so no waiting posting lane can miss the newly queued slice;
+    // retries are rare, so notify_all costs nothing in steady state.
+    queue_cv_.notify_all();
 }
 
 UbWorkers::PendingSlice UbWorkers::withDeferralCount(
