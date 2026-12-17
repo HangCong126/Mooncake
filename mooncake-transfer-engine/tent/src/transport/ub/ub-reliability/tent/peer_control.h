@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <system_error>
 #include <chrono>
 #include <condition_variable>
@@ -14,6 +16,11 @@
 #include "tent/transport/ub/endpoint.h"
 
 namespace mooncake::tent::ub {
+
+// Only the pooled adapter exposes a partially resolved physical graph.
+struct PooledJetty : Jetty {
+    std::atomic<bool> incomplete_paths{};
+};
 
 // Coalesce cold RPCs by endpoint generation. Periodic metadata refresh is
 // independent of data-path probing and never posts a probe WR.
@@ -68,11 +75,23 @@ class PeerControl {
             auto result = job.exchange(ep);
             if (result.ok() && Clock::now() - begin > timeout_)
                 result = Status::RpcServiceError("UB peer handshake timed out");
+            // The former ReadyPaths table rechecked an incomplete graph
+            // after one second. Resolve missing pairs on the control thread.
+            auto refresh = interval_;
+            if (result.ok()) {
+                for (const auto& jetty : ep->jetties()) {
+                    auto* pooled = dynamic_cast<PooledJetty*>(jetty.get());
+                    if (pooled && pooled->incomplete_paths.load()) {
+                        refresh = std::min(refresh, Ms(1000));
+                        break;
+                    }
+                }
+            }
             lock.lock();
             if (stopping_) break;
             if (result.ok()) {
                 jobs_.at(id).misses = 0;
-                due_.emplace(Clock::now() + interval_, id);
+                due_.emplace(Clock::now() + refresh, id);
             } else if (ep->ready() && result.IsRpcServiceError() &&
                        ++jobs_.at(id).misses < grace_) {
                 due_.emplace(Clock::now() + backoff_, id);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "adapter.h"
+#include "peer_control.h"
 #include "tent/transport/ub/params.h"
 #include "tent/transport/ub/slice.h"
 
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <cstring>
 #include <random>
+#include <set>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -30,9 +32,13 @@ Status busy() { return Status::RdmaError("Reliable UB resource is busy"); }
 // The wire carries complete variable-size provider contexts. Path numbers
 // are local to the publishing process, never indices into the receiver.
 constexpr uint32_t kJetty = 0x55424a03;
+// Keep the original encoding for the initial publication (1, 1).
+// A reopened context or a rebuilt receive Jetty needs explicit epochs.
+constexpr uint32_t kVersionedJetty = 0x55424a04;
 constexpr uint32_t kSegment = 0x55425302;
 constexpr size_t kMaxContext = 1u << 20;
 struct Published {
+    PathVersion version{};
     Descriptor native;
     Descriptor area;
     urma_eid_t eid{};
@@ -45,7 +51,15 @@ uint64_t nextIncarnation() {
 
 std::string encode(uint32_t kind, uint64_t incarnation,
                    const std::vector<Descriptor>& descriptors,
-                   const std::vector<Descriptor>& areas = {}) {
+                   const std::vector<Descriptor>& areas = {},
+                   uint64_t topology = 1,
+                   const std::vector<uint64_t>& epochs = {}) {
+    if (!epochs.empty() && epochs.size() != descriptors.size()) return {};
+    const bool versioned =
+        kind == kJetty &&
+        (topology != 1 || std::any_of(epochs.begin(), epochs.end(),
+                                      [](uint64_t v) { return v != 1; }));
+    if (versioned && epochs.empty()) return {};
     if (descriptors.empty() ||
         (!areas.empty() && descriptors.size() != areas.size()))
         return {};
@@ -59,11 +73,13 @@ std::string encode(uint32_t kind, uint64_t incarnation,
         }
     };
     auto put = [&](auto value) { append(&value, sizeof(value)); };
-    put(kind);
+    put(versioned ? kVersionedJetty : kind);
     put(uint64_t{URMA_API_VERSION});
     put(incarnation);
+    if (versioned) put(topology);
     put(uint32_t(descriptors.size()));
     for (size_t i = 0; i < descriptors.size(); ++i) {
+        if (versioned) put(epochs[i]);
         auto& desc = descriptors[i];
         put(uint32_t(desc.size()));
         append(desc.data(), desc.size());
@@ -93,8 +109,12 @@ bool decode(const std::string& hex, uint32_t kind, uint64_t& incarnation,
     auto get = [&](auto& v) { return read(&v, sizeof(v)); };
     uint32_t tag, count;
     uint64_t api;
-    if (!get(tag) || tag != kind || !get(api) || api != URMA_API_VERSION ||
-        !get(incarnation) || !incarnation || !get(count) || !count ||
+    if (!get(tag)) return false;
+    const bool versioned = kind == kJetty && tag == kVersionedJetty;
+    uint64_t topology = 1;
+    if ((tag != kind && !versioned) || !get(api) || api != URMA_API_VERSION ||
+        !get(incarnation) || !incarnation ||
+        (versioned && (!get(topology) || !topology)) || !get(count) || !count ||
         count > (hex.size() - pos) / (2 * sizeof(uint32_t) * 2))
         return false;
     auto blob = [&](Descriptor& out, size_t min) {
@@ -107,6 +127,10 @@ bool decode(const std::string& hex, uint32_t kind, uint64_t& incarnation,
     };
     for (uint32_t i = 0; i < count; ++i) {
         Published v;
+        v.version.topology_epoch = topology;
+        if (versioned &&
+            (!get(v.version.target_epoch) || !v.version.target_epoch))
+            return false;
         if (!blob(v.native, kind == kJetty ? sizeof(urma_rjetty_t)
                                            : sizeof(urma_seg_t)) ||
             !blob(v.area, 0))
@@ -164,11 +188,20 @@ struct Queue final : ub::Jfc {
     int eventFd() const noexcept override { return -1; }
 };
 
-struct Jetty final : ub::Jetty {
+struct Jetty final : ub::PooledJetty {
     std::shared_ptr<Queue> queue;
     uint32_t number{};
-    urma_target_jetty_t* target{};
+    struct Binding {
+        urma_target_jetty_t* target{};
+        std::string publication;
+        std::set<std::pair<size_t, size_t>> bound;
+        Paths paths;
+    };
+    std::shared_ptr<Binding> binding;
     size_t pending{}, depth{};
+    Paths boundRmPaths() const override {
+        return binding ? binding->paths : Paths{};
+    }
     bool stopped{};
     bool valid() const noexcept override { return queue != nullptr; }
     uint32_t id() const noexcept override { return number; }
@@ -239,6 +272,10 @@ class Adapter final : public ub::UrmaAdapter {
 
     std::vector<ub::InstallPlan::PeerGraph> graphs_;
     const uint64_t incarnation_ = nextIncarnation();
+    uint64_t topology_epoch_{};
+    // A reopened context can reuse native Jetty IDs and resets its local
+    // rail counters. Never reuse a target epoch published by this adapter.
+    uint64_t target_epoch_base_{}, last_target_epoch_{};
 
     // Visit the diagonal first, then rotate through all remaining pairs.
     // Use the same predicate for target and memory imports.
@@ -299,6 +336,9 @@ class Adapter final : public ub::UrmaAdapter {
         return any;
     }
     std::shared_ptr<Context> context_;
+    // Serialize changes to logical Jetty membership separately from data
+    // submission. Acquire this before mutex_ when both are needed.
+    std::mutex binding_mutex_;
     std::mutex mutex_;
     uint32_t next_id_{};
     std::unordered_map<uint64_t, std::shared_ptr<Jetty>> pending_;
@@ -363,6 +403,8 @@ class Adapter final : public ub::UrmaAdapter {
             }
             return Status::RdmaError("Cannot create RM device");
         }
+        ++topology_epoch_;
+        target_epoch_base_ = last_target_epoch_;
         out = context_ = std::move(ctx);
         return Status::OK();
     }
@@ -459,8 +501,11 @@ class Adapter final : public ub::UrmaAdapter {
         auto seg = std::make_shared<Segment<ub::RemoteSegment>>();
         seg->owner = context_;
         seg->desc = desc;
-        seg->handle = context_->device->importSegment(std::move(remote),
-                                                      std::move(lanes));
+        seg->handle = options_.pool_enabled
+                          ? context_->device->preparePooledSegment(
+                                std::move(remote), std::move(lanes))
+                          : context_->device->importSegment(std::move(remote),
+                                                            std::move(lanes));
         if (!seg->handle) return Status::RdmaError("RM import failed");
         out = std::move(seg);
         return Status::OK();
@@ -507,69 +552,159 @@ class Adapter final : public ub::UrmaAdapter {
                               std::string& out) override {
         std::lock_guard lock(mutex_);
         if (!lookup(ptr)) return invalid();
-        auto ids = context_->device->exportJettys();
+        std::vector<uint64_t> epochs;
+        auto ids = context_->device->exportJettys(epochs);
         std::vector<Descriptor> areas;
         if (options_.native_probe)
             areas = context_->device->exportSegments(nullptr);
         if (ids.size() != rails_.size() ||
             (options_.native_probe && areas.size() != ids.size()))
             return Status::RdmaError("Cannot export RM Jetty or probe area");
-        out = encode(kJetty, incarnation_, ids, areas);
+        if (options_.pool_enabled) {
+            for (auto& epoch : epochs) {
+                if (epoch > UINT64_MAX - target_epoch_base_) return invalid();
+                epoch += target_epoch_base_;
+                last_target_epoch_ = std::max(last_target_epoch_, epoch);
+            }
+        }
+        out = options_.pool_enabled ? encode(kJetty, incarnation_, ids, areas,
+                                             topology_epoch_, epochs)
+                                    : encode(kJetty, incarnation_, ids, areas);
         return out.empty() ? invalid() : Status::OK();
     }
     Status bindJetty(const ub::JettyPtr& ptr,
                      const ub::RemoteJettyInfo& remote) override {
-        std::lock_guard lock(mutex_);
+        return bindPaths(ptr, remote, false);
+    }
+    Status refreshJetty(const ub::JettyPtr& ptr,
+                        const ub::RemoteJettyInfo& remote) override {
+        if (!options_.pool_enabled) return Status::OK();
+        return bindPaths(ptr, remote, true);
+    }
+
+    Status bindPaths(const ub::JettyPtr& ptr, const ub::RemoteJettyInfo& remote,
+                     bool refresh) {
+        std::lock_guard control(binding_mutex_);
+        std::unique_lock lock(mutex_);
         auto j = lookup(ptr);
         std::vector<Published> ids;
         uint64_t epoch;
-        if (!j || j->target ||
-            remote.transport_mode != ub::TransportMode::kRm ||
-            !decode(remote.context, kJetty, epoch, ids))
+        if (!j || bool(j->binding) != refresh || (refresh && j->stopped) ||
+            remote.transport_mode != ub::TransportMode::kRm)
             return invalid();
+        // The send members of a pooled endpoint share one published
+        // receive target. Only its first reference resolves physical paths.
+        if (options_.pool_enabled && remote.same_target) {
+            auto first = lookup(remote.same_target);
+            if (!first || !first->binding ||
+                (refresh && first->binding != j->binding))
+                return invalid();
+            j->binding = first->binding;
+            j->incomplete_paths.store(first->incomplete_paths.load());
+            j->stopped = false;
+            return Status::OK();
+        }
+        if (!decode(remote.context, kJetty, epoch, ids)) return invalid();
+        auto binding =
+            refresh ? j->binding : std::make_shared<Jetty::Binding>();
+        if (refresh && binding->publication != remote.context)
+            return Status::NeedsRefreshCache("UB peer publication changed");
+        if (!refresh && options_.pool_enabled)
+            binding->publication = remote.context;
         std::vector<Peer> peers;
         std::vector<size_t> lanes;
+        const std::set<std::pair<std::string, std::string>> accepted(
+            remote.rm_paths.begin(), remote.rm_paths.end());
+        int first_error = 0;
+        size_t candidates = 0;
+        bool stale = false;
         if (!pair(ids, [&](size_t i, const Published& v) {
+                // The requester may use only pairs accepted by the responder.
+                // The remote descriptor order is stable within a generation.
+                const size_t remote_index = &v - ids.data();
+                ++candidates;
+                const bool bound = binding->bound.count({i, remote_index});
+                const auto local = eidText(rails_[i].context->eid);
+                const auto peer = eidText(v.eid);
+                if (!accepted.empty() && !accepted.count({peer, local})) {
+                    stale |= bound;
+                    return;
+                }
                 Peer p{};
                 p.jetty_context = v.native;
                 std::memcpy(&p.jetty, v.native.data(), sizeof(p.jetty));
                 p.jetty.tp_type = URMA_CTP;
                 std::memcpy(p.jetty_context.data(), &p.jetty, sizeof(p.jetty));
                 p.incarnation = epoch;
+                p.version = v.version;
                 p.probe_context = v.area;
                 if (!v.area.empty())
                     std::memcpy(&p.probe_segment, v.area.data(),
                                 sizeof(p.probe_segment));
                 p.token.token = remote.token;
-                peers.push_back(std::move(p));
-                lanes.push_back(i);
+                if (!options_.pool_enabled) {
+                    peers.push_back(std::move(p));
+                    lanes.push_back(i);
+                    return;
+                }
+                // As in the per-NIC endpoint resolver, binding failure belongs
+                // to this pair. Keep scanning even if errno is unset.
+                auto* target = binding->target;
+                lock.unlock();
+                int rc = context_->device->bindPath(target, i, std::move(p));
+                lock.lock();
+                if (!rc) binding->target = target;
+                if (bound) {
+                    // A different endpoint may already have superseded this
+                    // version. Never re-advertise its cached path as ready.
+                    stale |= rc == ESTALE || rc == EEXIST;
+                    return;
+                }
+                if (rc) {
+                    if (!first_error) first_error = rc;
+                    LOG_EVERY_N(WARNING, 20)
+                        << "UB endpoint bind failed: local_eid=" << local
+                        << " remote_eid=" << peer << " error=" << rc;
+                    return;
+                }
+                binding->bound.emplace(i, remote_index);
+                binding->paths.emplace_back(local, peer);
             }))
             return Status::InvalidArgument(
                 "No legal RM target in UB EID scope or adjacency");
-        j->target =
-            context_->device->importJetty(std::move(peers), std::move(lanes));
-        if (!j->target) return Status::RdmaError("RM target import failed");
+        if (stale) return Status::NeedsRefreshCache("UB path version retired");
+        if (!options_.pool_enabled)
+            binding->target = context_->device->importJetty(std::move(peers),
+                                                            std::move(lanes));
+        if (!binding->target)
+            return Status::RdmaError("No ready RM endpoint, first error=" +
+                                     std::to_string(first_error));
+        j->incomplete_paths.store(options_.pool_enabled &&
+                                  binding->bound.size() < candidates);
+        j->binding = std::move(binding);
         j->stopped = false;
         return Status::OK();
     }
     Status unbindJetty(const ub::JettyPtr& ptr) override {
+        std::lock_guard control(binding_mutex_);
         std::lock_guard lock(mutex_);
         auto j = lookup(ptr);
         if (!j) return invalid();
-        if (j->pending ||
-            (j->target && context_->device->unimportJetty(j->target)))
+        if (j->pending || (j->binding && j->binding.use_count() == 1 &&
+                           context_->device->unimportJetty(j->binding->target)))
             return busy();
-        j->target = nullptr;
+        j->binding.reset();
         return Status::OK();
     }
     Status resetJetty(const ub::JettyPtr& ptr) override {
         return unbindJetty(ptr);
     }
     Status deleteJetty(ub::JettyPtr& ptr) override {
+        std::lock_guard control(binding_mutex_);
         std::lock_guard lock(mutex_);
         auto j = lookup(ptr);
         if (!j) return invalid();
-        if (j->target || j->pending) return busy();
+        if (j->binding || j->pending) return busy();
         j->queue.reset();
         ptr.reset();
         return Status::OK();
@@ -583,7 +718,7 @@ class Adapter final : public ub::UrmaAdapter {
         posted = 0;
         std::lock_guard lock(mutex_);
         auto j = lookup(ptr);
-        if (!j || !j->target || j->stopped) return invalid();
+        if (!j || !j->binding || j->stopped) return invalid();
         for (const auto& w : work) {
             auto l = std::dynamic_pointer_cast<Segment<ub::LocalSegment>>(
                 w.local_segment);
@@ -600,9 +735,14 @@ class Adapter final : public ub::UrmaAdapter {
                            : busy();
             if (!pending_.emplace(w.token, j).second) return invalid();
             int rc = submitOne(*j, w, l->handle, r->handle);
-            if (rc == ETIMEDOUT) {
-                j->queue->ready.push_back({ub::CompletionCategory::TIMEOUT, rc,
-                                           w.token, 0, j->id(), true});
+            if (rc == ETIMEDOUT || rc == ENODATA) {
+                // A failed import on the selected path terminates the slice
+                // before native submission. Only ESTALE refreshes metadata.
+                const auto category = rc == ENODATA
+                                          ? ub::CompletionCategory::MEMORY_ERROR
+                                          : ub::CompletionCategory::TIMEOUT;
+                j->queue->ready.push_back(
+                    {category, rc, w.token, 0, j->id(), true});
                 pending_.erase(w.token);
                 ++posted;
                 continue;
@@ -646,8 +786,9 @@ class Adapter final : public ub::UrmaAdapter {
         wr.rw.dst = {read ? &local : &remote, 1};
         wr.user_ctx = w.token;
         wr.flag.bs.complete_enable = 1;
-        wr.tjetty = j.target;
-        return context_->device->postJettySendWr(&wr, &bad, w.physical_ranks);
+        wr.tjetty = j.binding->target;
+        return context_->device->postJettySendWr(&wr, &bad, w.physical_ranks,
+                                                 w.deadline_ns);
     }
 
     // Retry only proven zero-acceptance pressure, and only once per poll.
@@ -669,6 +810,7 @@ class Adapter final : public ub::UrmaAdapter {
             } else if (rc) {
                 j.queue->ready.push_back(
                     {rc == ETIMEDOUT ? ub::CompletionCategory::TIMEOUT
+                     : rc == ENODATA ? ub::CompletionCategory::MEMORY_ERROR
                                      : ub::CompletionCategory::ENDPOINT_ERROR,
                      rc, w.token, 0, j.id(), true});
                 --j.pending;
@@ -726,10 +868,12 @@ class Adapter final : public ub::UrmaAdapter {
                         std::vector<ub::Completion>& out) override {
         out.clear();
         auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock control(binding_mutex_);
         std::unique_lock lock(mutex_);
         auto j = lookup(ptr);
         if (!j) return invalid();
         j->stopped = true;
+        control.unlock();
         // A failed drain leaves the target and segments pinned. A timeout
         // alone is never evidence that the old DMA has finished.
         while (j->pending) {

@@ -108,6 +108,14 @@ int urma_delete_jetty(urma_jetty_t* p) {
 urma_target_jetty_t* urma_import_jetty(urma_context_t* ctx, urma_rjetty_t* peer,
                                        urma_token_t*) {
     if (peer->tp_type != URMA_CTP) ++state.non_ctp;
+    ++state.import_attempts;
+    if (state.on_target_import) state.on_target_import();
+    const auto error =
+        state.import_errors.find({railId(ctx), peer->jetty_id.eid.raw[15]});
+    if (error != state.import_errors.end()) {
+        errno = error->second;
+        return nullptr;
+    }
     auto* p = make<urma_target_jetty_t>(ctx);
     p->id = peer->jetty_id;
     return p;
@@ -140,7 +148,11 @@ urma_status_t urma_free_token_id(urma_token_id_t* token) {
     --state.live;
     return URMA_SUCCESS;
 }
-int urma_unimport_jetty(urma_target_jetty_t* p) { return drop(p); }
+int urma_unimport_jetty(urma_target_jetty_t* p) {
+    ++state.target_releases;
+    if (std::exchange(state.fail_unimport_target, 0)) return EBUSY;
+    return drop(p);
+}
 urma_target_seg_t* urma_register_seg(urma_context_t* ctx, urma_seg_cfg_t* cfg) {
     if (state.fail_registration == int(railId(ctx))) return nullptr;
     auto* p = make<urma_target_seg_t>(ctx);
@@ -154,6 +166,15 @@ int urma_unregister_seg(urma_target_seg_t* p) { return drop(p); }
 urma_target_seg_t* urma_import_seg(urma_context_t* ctx, urma_seg_t* seg,
                                    urma_token_t*, uint64_t,
                                    urma_import_seg_flag_t) {
+    const auto route =
+        std::make_pair(railId(ctx), uint8_t(seg->ubva.eid.raw[15]));
+    ++state.segment_attempts[route];
+    if (state.on_segment_import) state.on_segment_import();
+    if (auto it = state.segment_errors.find(route);
+        it != state.segment_errors.end()) {
+        errno = it->second;
+        return nullptr;
+    }
     auto* p = make<urma_target_seg_t>(ctx);
     p->seg = *seg;
     return p;

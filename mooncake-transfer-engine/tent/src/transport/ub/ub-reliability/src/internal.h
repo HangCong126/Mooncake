@@ -7,6 +7,7 @@
 #include <array>
 #include <algorithm>
 #include <tuple>
+#include <map>
 #include "ub_reliability/device.h"
 
 #include <cstdlib>
@@ -49,10 +50,25 @@ struct DeclaredEdge {
 
 enum class ProbePost { kStarted, kRetry, kRejected };
 
+// Native receive targets belong to the local context, independently of
+// endpoint bindings. Explicit release lets close() retry a provider refusal.
+struct ImportedTarget {
+    urma_target_jetty_t* native{};
+    int release() {
+        if (!native) return 0;
+        const int rc = urma_unimport_jetty(native);
+        if (!rc) native = nullptr;
+        return rc;
+    }
+};
+using ImportRef = std::shared_ptr<ImportedTarget>;
+
 struct Edge {
+    std::weak_ptr<ImportedTarget> imported;
     std::shared_ptr<TargetLoad> load;
     Peer peer;
     bool verify{}, isolated{};
+    bool versioned{}, retired{};
     uint64_t failures{};
     uint32_t rejections{};
     Clock::time_point next{}, forget_after{};
@@ -62,6 +78,25 @@ struct Edge {
                 const Options& options);
     void observe(urma_cr_status_t status, Clock::time_point now,
                  const Options& options);
+};
+
+// One registry per local pool. RM/CTP is fixed for this device. A path's
+// remote port is its EID, independent of the native receive Jetty ID.
+struct PathKey {
+    uint64_t incarnation;
+    std::array<uint8_t, 16> eid;
+    bool operator<(const PathKey& other) const {
+        return std::tie(incarnation, eid) <
+               std::tie(other.incarnation, other.eid);
+    }
+};
+
+struct PathRecord {
+    // The current import outlives endpoint eviction. Rebuilding just the
+    // cached routing view must not call the provider a second time.
+    Peer publication;
+    std::weak_ptr<Edge> current;
+    ImportRef imported;
 };
 
 struct ProbeChannel;
@@ -79,6 +114,7 @@ struct Lane {
     bool needsRefill() const { return retired || serving < desired; }
     bool service_edges{};
     std::vector<std::shared_ptr<Edge>> edges;
+    std::map<PathKey, PathRecord> paths;
     // Slot zero publishes the receive area. Extra send channels are lazy.
     std::vector<std::unique_ptr<ProbeChannel>> probes;
     bool probing() const;
@@ -107,6 +143,7 @@ struct ProbeChannel {
     urma_target_seg_t* local{};
     urma_target_seg_t* remote{};
     urma_target_jetty_t* target{};
+    ImportRef imported;
     std::shared_ptr<Edge> edge;
     uint64_t token{};
     bool in_flight{}, reset{}, ambiguous{};
@@ -135,7 +172,8 @@ struct Mapping {
     int release() {
         closing = true;
         while (!physical.empty()) {
-            int rc = destroy(physical.back());
+            // A routed segment can have slots that were never selected.
+            int rc = physical.back() ? destroy(physical.back()) : 0;
             if (rc) return rc;
             physical.pop_back();
         }
@@ -147,9 +185,33 @@ struct Mapping {
     }
 };
 
-using Segment = Mapping<urma_target_seg_t>;
+struct Target;
+// A logical segment already scopes the peer and buffer generation. Bindings
+// are append-only. The cached graph owns only ordinals, never provider handles.
+struct ReadyPaths {
+    std::weak_ptr<Target> binding;
+    std::vector<size_t> slots;
+};
+
+struct Segment : Mapping<urma_target_seg_t> {
+    // Indexed by the segment publication, not the Jetty publication.
+    // The logical segment pins the native descriptors and all cached imports.
+    std::vector<RemoteSegment> remote;
+    ReadyPaths ready;
+    const ReadyPaths& readyPaths(const std::shared_ptr<Target>& target);
+};
 struct Target : Mapping<urma_target_jetty_t> {
     std::vector<std::shared_ptr<Edge>> edges;
+    // Pooled entries borrow physical[] from the registry. A Pending pins
+    // this Target until its WR completes or is fenced.
+    std::vector<ImportRef> imports;
+    int release() {
+        if (!imports.empty()) {
+            physical.clear();
+            imports.clear();
+        }
+        return Mapping::release();
+    }
 };
 
 struct Pending : std::enable_shared_from_this<Pending> {
@@ -172,6 +234,9 @@ struct Pending : std::enable_shared_from_this<Pending> {
 };
 
 struct Device::Impl final : PooledHost, PooledLanePool {
+    // Control operations acquire this before lock. Posting and polling
+    // never wait on a provider import through this mutex.
+    std::mutex import_lock;
     mutable std::mutex lock;
     Options options;
     std::unique_ptr<ParamErrorEdgeTracker<DeclaredEdge>> param_errors;
@@ -183,7 +248,7 @@ struct Device::Impl final : PooledHost, PooledLanePool {
         return result;
     }
     bool blocked(PathId local, const Edge& edge) const {
-        return edge.isolated ||
+        return edge.retired || edge.isolated ||
                (param_errors && param_errors->invalid(key(local, edge)));
     }
 
@@ -206,6 +271,9 @@ struct Device::Impl final : PooledHost, PooledLanePool {
 
     std::unordered_map<urma_target_seg_t*, std::shared_ptr<Segment>> segments;
     std::unordered_map<urma_target_jetty_t*, std::shared_ptr<Target>> targets;
+    // Superseded targets stay here until every binding and probe drains.
+    std::vector<ImportRef> retired_imports;
+    void reclaimImports();
     std::unordered_map<AttemptToken, std::shared_ptr<Pending>> pending;
     std::deque<std::shared_ptr<Pending>> sends, receives;
     bool prefer_recv{};
@@ -217,17 +285,20 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     std::optional<size_t> selectPath(bool peer_handshake) const;
     int chooseReadWritePath(const Target& target, size_t start,
                             const std::vector<size_t>& rejected,
-                            size_t& index) const;
+                            const ReadyPaths* ready, size_t& index) const;
     void failAttempt(Pending& p, bool verify);
     void servicePaths(Clock::time_point now);
-    int submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx, bool via_jfr);
+    int submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx, bool via_jfr,
+               uint64_t deadline_ns);
     template <class Wr>
     int chain(Wr* wr, Wr** bad, bool via_jfr,
-              const std::vector<uint8_t>* ranks = nullptr);
+              const std::vector<uint8_t>* ranks = nullptr,
+              uint64_t deadline_ns = 0);
     void fault(size_t index);
     int pollLane(size_t index);
     void progress();
     void maintain();
+    void confirmLane(size_t index);
     void repair(Lane& lane);
     void refill(Lane& lane, Clock::time_point now);
     std::condition_variable wake;

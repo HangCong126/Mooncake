@@ -87,12 +87,27 @@ enum class PathState {
 // allocation alive through import, including re-import by a probe.
 using Descriptor = std::vector<uint8_t>;
 
+struct PathVersion {
+    uint64_t topology_epoch{1};
+    uint64_t target_epoch{1};
+};
+
+struct PathSnapshot {
+    PathId local{};
+    uint64_t peer_incarnation{};
+    urma_jetty_id_t remote{};
+    PathVersion version{};
+    PathState state{};
+    uint64_t path_wrs{}, path_bytes{}, target_wrs{}, target_bytes{};
+};
+
 struct Peer {
     urma_rjetty_t jetty{};
     urma_token_t token{};
     urma_seg_t probe_segment{};
     Descriptor jetty_context{}, probe_context{};
     uint64_t incarnation{};
+    PathVersion version{};
     urma_rjetty_t* nativeJetty() {
         return jetty_context.empty()
                    ? &jetty
@@ -134,13 +149,22 @@ class Device final {
     // Routed imports carry one local lane index per legal remote descriptor.
     urma_target_jetty_t* importJetty(std::vector<Peer> peers,
                                      std::vector<size_t> local_indices = {});
+    // Add one independently resolved physical path to a pooled RM binding.
+    // The caller keeps ownership of every earlier path on failure.
+    int bindPath(urma_target_jetty_t*& target, size_t lane, Peer peer);
     std::vector<Descriptor> exportJettys() const;
+    std::vector<Descriptor> exportJettys(std::vector<uint64_t>& epochs) const;
+    std::vector<PathSnapshot> pathRegistrySnapshot() const;
     std::vector<Descriptor> exportSegments(urma_target_seg_t* local) const;
     int unimportJetty(urma_target_jetty_t* target);
     urma_target_seg_t* registerSegment(std::vector<urma_seg_cfg_t> configs);
     std::vector<urma_seg_t> descriptors(urma_target_seg_t* local) const;
     urma_target_seg_t* importSegment(std::vector<RemoteSegment> remote,
                                      std::vector<size_t> local_indices = {});
+    // Pooled READ/WRITE only. The physical segment is imported once the
+    // endpoint resolver has selected a ready local lane and remote EID.
+    urma_target_seg_t* preparePooledSegment(std::vector<RemoteSegment> remote,
+                                            std::vector<size_t> local_indices);
     int releaseSegment(urma_target_seg_t* segment);
 
     // bad_wr points into the caller's chain. Only the prefix before it was
@@ -148,6 +172,10 @@ class Device final {
     int postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad_wr);
     int postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad_wr,
                         const std::vector<uint8_t>& ranks);
+    // Absolute steady-clock nanoseconds, zero disables the deadline.
+    int postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad_wr,
+                        const std::vector<uint8_t>& ranks,
+                        uint64_t deadline_ns);
     int postJettyRecvWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
     int postJfrWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
     // A fence can end ownership without proving whether a WRITE executed.

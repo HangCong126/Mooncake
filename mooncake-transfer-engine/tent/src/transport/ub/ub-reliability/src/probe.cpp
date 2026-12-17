@@ -65,7 +65,7 @@ void Edge::reject(ProbePost result, Time now, const Options& options) {
 
 std::shared_ptr<Edge> Lane::edgeFor(const Peer& peer) {
     for (auto& e : edges)
-        if (samePeer(e->peer, peer)) {
+        if (!e->versioned && samePeer(e->peer, peer)) {
             e->forget_after = {};
             return e;
         }
@@ -160,7 +160,7 @@ void Device::Impl::failAttempt(Pending& p, bool verify) {
         return;
     auto& e = *p.target->edges[p.route];
     if (!lane.probes.empty() && !e.peer.probe_segment.len) return;
-    if (e.verify || e.isolated) return;
+    if (e.retired || e.verify || e.isolated) return;
     lane.service_edges = true;
     e.verify = true;
     e.rejections = 0;
@@ -175,6 +175,8 @@ void Device::Impl::servicePaths(Time now) {
         for (auto& channel : lane.probes) {
             if (!channel->in_flight) continue;
             channel->poll(now, options, stopping);
+            if (!channel->in_flight && !retired_imports.empty())
+                reclaimImports();
             if (channel->in_flight)
                 ++outstanding[channel->edge->peer.incarnation];
         }
@@ -193,6 +195,15 @@ void Device::Impl::servicePaths(Time now) {
         lane.service_edges = false;
         for (auto it = lane.edges.begin(); it != lane.edges.end();) {
             auto& edge = **it;
+            if (edge.retired) {
+                // A late CQE can only settle the old charge. Do not start
+                // another probe against a superseded receive target.
+                if (it->use_count() == 1)
+                    it = lane.edges.erase(it);
+                else
+                    ++it;
+                continue;
+            }
             const bool check = edge.verify || edge.isolated;
             if (it->use_count() == 1) {
                 // Cache a failed edge through a short endpoint rebind, but
@@ -289,6 +300,10 @@ PathState Device::pathState(PathId id, urma_target_jetty_t* target) const {
         auto result = PathState::kMissing;
         for (size_t n = 0; n < it->second->lanes.size(); ++n) {
             if (it->second->lanes[n] != i) continue;
+            if (it->second->edges[n]->retired) {
+                if (result == PathState::kMissing) result = PathState::kRetired;
+                continue;
+            }
             if (l.eligible && !impl_->blocked(l.rail.id, *it->second->edges[n]))
                 return PathState::kReady;
             result = PathState::kFaulted;
@@ -370,13 +385,25 @@ ProbePost ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
     }
     auto peer = path->peer;
     auto* ctx = port.rail.context.get();
-    target = urma_import_jetty(ctx, peer.nativeJetty(), &peer.token);
-    if (!target) return ProbePost::kRetry;
+    if (path->versioned) {
+        // The probe sends to the same receive target on this context. Keep
+        // its reference through an ambiguous post and the native fence.
+        if (path->retired) return ProbePost::kRejected;
+        imported = path->imported.lock();
+        if (!imported) return ProbePost::kRejected;
+        target = imported->native;
+    } else {
+        target = urma_import_jetty(ctx, peer.nativeJetty(), &peer.token);
+        if (!target) return ProbePost::kRetry;
+    }
     urma_import_seg_flag_t flags{};
     flags.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE;
     flags.bs.mapping = URMA_SEG_NOMAP;
     remote = urma_import_seg(ctx, peer.nativeArea(), &peer.token, 0, flags);
-    if (!remote) return ProbePost::kRetry;
+    if (!remote) {
+        releaseRemote();
+        return ProbePost::kRetry;
+    }
     // Write only to the peer's dedicated probe area. Keep all descriptors
     // pinned until this probe completes or native drain is proved.
     src = {source->seg.ubva.va + 1, 1, source, nullptr};
@@ -392,6 +419,7 @@ ProbePost ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
     int rc = urma_post_jetty_send_wr(port.slots.front().jetty, &wr, &bad);
     if (rc && bad == &wr) {
         reset = true;
+        releaseRemote();
         return rc == EINVAL || rc == EEXIST ? ProbePost::kRejected
                                             : ProbePost::kRetry;
     }
@@ -459,7 +487,8 @@ int ProbeChannel::releaseRemote() {
     if (in_flight) return EBUSY;
     if (remote && urma_unimport_seg(remote)) return EBUSY;
     remote = nullptr;
-    if (target && urma_unimport_jetty(target)) return EBUSY;
+    if (target && !imported && urma_unimport_jetty(target)) return EBUSY;
+    imported.reset();
     target = nullptr;
     return 0;
 }

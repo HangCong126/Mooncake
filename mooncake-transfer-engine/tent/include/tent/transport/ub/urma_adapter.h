@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "tent/common/status.h"
@@ -156,6 +157,8 @@ class Jetty : public OpaqueHandle {
    public:
     [[nodiscard]] virtual uint32_t id() const noexcept = 0;
     [[nodiscard]] virtual uint32_t uasid() const noexcept = 0;
+    using Paths = std::vector<std::pair<std::string, std::string>>;
+    virtual Paths boundRmPaths() const { return {}; }
 };
 
 using ContextPtr = std::shared_ptr<Context>;
@@ -203,6 +206,9 @@ struct RemoteJettyInfo {
     TransportMode transport_mode = TransportMode::kRc;
     // Hex-encoded variable-length urma_get_rjetty provider context.
     std::string context;
+    Jetty::Paths rm_paths;
+    // Same endpoint generation, identical target descriptor and path set.
+    JettyPtr same_target;
 };
 
 enum class Operation : uint8_t {
@@ -305,6 +311,10 @@ class UrmaAdapter {
                                       std::string& context) = 0;
     virtual Status bindJetty(const JettyPtr& jetty,
                              const RemoteJettyInfo& remote) = 0;
+    // Revisit unresolved physical paths of the same peer generation.
+    virtual Status refreshJetty(const JettyPtr&, const RemoteJettyInfo&) {
+        return Status::OK();
+    }
     virtual Status unbindJetty(const JettyPtr& jetty) = 0;
     virtual Status resetJetty(const JettyPtr& jetty) = 0;
 

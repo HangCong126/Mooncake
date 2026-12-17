@@ -28,6 +28,14 @@ struct State {
     std::vector<uint32_t> lengths;
     int live{}, flushes{}, fail_registration{}, fail_create{};
     int reject{}, unknown{}, poll_error{};
+    std::map<std::pair<uint32_t, uint8_t>, int> import_errors;
+    size_t import_attempts{};
+    size_t target_releases{};
+    std::function<void()> on_target_import;
+    int fail_unimport_target{};
+    std::map<std::pair<uint32_t, uint8_t>, int> segment_errors;
+    std::map<std::pair<uint32_t, uint8_t>, size_t> segment_attempts;
+    void (*on_segment_import)(){};
     std::vector<Call> calls;
     std::map<urma_jetty_t*, urma_jfc_t*> send_cq;
     std::map<urma_jfr_t*, urma_jfc_t*> recv_cq;

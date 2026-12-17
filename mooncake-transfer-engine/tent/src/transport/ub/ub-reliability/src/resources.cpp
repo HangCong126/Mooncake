@@ -123,6 +123,16 @@ int Lane::release() {
     return 0;
 }
 
+void Device::Impl::reclaimImports() {
+    auto& retired = retired_imports;
+    retired.erase(std::remove_if(retired.begin(), retired.end(),
+                                 [](const ImportRef& ref) {
+                                     return ref.use_count() == 1 &&
+                                            !ref->release();
+                                 }),
+                  retired.end());
+}
+
 int Device::Impl::release() {
     for (auto& lane : lanes) {
         for (auto& channel : lane.probes)
@@ -131,6 +141,11 @@ int Device::Impl::release() {
     }
     for (auto& [key, target] : targets)
         if (target->release()) return EBUSY;
+    reclaimImports();
+    if (!retired_imports.empty()) return EBUSY;
+    for (auto& lane : lanes)
+        for (auto& [key, path] : lane.paths)
+            if (path.imported->release()) return EBUSY;
     for (auto& [key, seg] : segments)
         if (seg->release()) return EBUSY;
     targets.clear();
@@ -280,6 +295,13 @@ int drop(Table& table, typename Table::key_type key) {
 }  // namespace
 
 std::vector<Descriptor> Device::exportJettys() const {
+    std::vector<uint64_t> epochs;
+    return exportJettys(epochs);
+}
+
+std::vector<Descriptor> Device::exportJettys(
+    std::vector<uint64_t>& epochs) const {
+    epochs.clear();
     std::lock_guard guard(impl_->lock);
     std::vector<Descriptor> out;
     if (impl_->stopping) return {};
@@ -290,6 +312,7 @@ std::vector<Descriptor> Device::exportJettys() const {
             lane.slots.front().jetty, urma_get_rjetty, urma_put_rjetty);
         if (desc.empty()) return {};
         out.push_back(std::move(desc));
+        epochs.push_back(lane.generation);
     }
     return out;
 }
@@ -328,8 +351,209 @@ std::vector<Descriptor> Device::exportSegments(urma_target_seg_t* local) const {
     return out;
 }
 
+namespace {
+bool validPeer(const Peer& peer, bool native_probe) {
+    if (peer.jetty.type != URMA_JETTY || peer.jetty.trans_mode != URMA_TM_RM ||
+        (!peer.jetty_context.empty() &&
+         peer.jetty_context.size() < sizeof(urma_rjetty_t)) ||
+        (!peer.probe_context.empty() &&
+         peer.probe_context.size() < sizeof(urma_seg_t)))
+        return false;
+    // TENT business peers may omit the probe area.
+    if (!native_probe ||
+        (peer.incarnation && peer.probe_context.empty() &&
+         !peer.probe_segment.ubva.va && !peer.probe_segment.len))
+        return true;
+    return peer.probe_segment.ubva.va && peer.probe_segment.len;
+}
+
+bool sameTarget(const Peer& a, const Peer& b) {
+    const auto& x = a.jetty.jetty_id;
+    const auto& y = b.jetty.jetty_id;
+    return a.version.target_epoch == b.version.target_epoch && x.id == y.id &&
+           x.uasid == y.uasid && a.token.token == b.token.token &&
+           a.jetty.tp_type == b.jetty.tp_type;
+}
+
+// Only a newer (topology, target) tuple can replace an existing publication.
+// Compare the full native context, including provider extension bytes.
+int checkPublication(const Peer& old, const Peer& peer) {
+    auto epoch = [](const Peer& p) {
+        return std::make_pair(p.version.topology_epoch, p.version.target_epoch);
+    };
+    if (epoch(peer) < epoch(old)) return ESTALE;
+    if (epoch(old) < epoch(peer)) return 0;
+    if (!sameTarget(old, peer) || old.jetty_context != peer.jetty_context ||
+        old.probe_context != peer.probe_context ||
+        old.probe_segment.ubva.va != peer.probe_segment.ubva.va ||
+        old.probe_segment.token_id != peer.probe_segment.token_id)
+        return EEXIST;
+    return 0;
+}
+
+void addEdge(Target& target, Lane& lane, const Peer& peer) {
+    auto edge = lane.edgeFor(peer);
+    // Paths to the same remote receive Jetty share its pressure.
+    for (auto& prev : target.edges) {
+        const auto& a = prev->peer.jetty.jetty_id;
+        const auto& b = peer.jetty.jetty_id;
+        if (a.id == b.id && a.uasid == b.uasid &&
+            !std::memcmp(&a.eid, &b.eid, sizeof(a.eid))) {
+            edge->load = prev->load;
+            break;
+        }
+    }
+    target.edges.push_back(std::move(edge));
+}
+}  // namespace
+
+void Device::Impl::confirmLane(size_t index) {
+    // Ordered clients still use activate().
+    auto& lane = lanes[index];
+    if (!options.background_maintenance || ordered || !lane.awaiting_peer)
+        return;
+    lane.epoch = engine.observePath({lane.rail.id, lane.generation},
+                                    PathHealth::kEligible);
+    if (lane.epoch) {
+        lane.awaiting_peer = false;
+        lane.eligible = true;
+    }
+}
+
+int Device::bindPath(urma_target_jetty_t*& handle, size_t index, Peer peer) {
+    std::lock_guard control(impl_->import_lock);
+    std::unique_lock guard(impl_->lock);
+    if (impl_->stopping || impl_->ordered || !impl_->options.pool_enabled ||
+        !impl_->options.unordered_pool_completions ||
+        index >= impl_->lanes.size() || !peer.incarnation ||
+        !validPeer(peer, impl_->options.native_probe))
+        return EINVAL;
+    auto it = impl_->targets.find(handle);
+    if (handle && (it == impl_->targets.end() || it->second->closing ||
+                   it->second->incarnation != peer.incarnation))
+        return ESTALE;
+    auto& lane = impl_->lanes[index];
+    if (lane.draining) return ENETDOWN;
+    if (!peer.version.topology_epoch || !peer.version.target_epoch)
+        return EINVAL;
+    PathKey key{peer.incarnation, {}};
+    std::copy_n(peer.jetty.jetty_id.eid.raw, key.eid.size(), key.eid.begin());
+    auto current = lane.paths.find(key);
+    std::shared_ptr<Edge> previous, edge;
+    ImportRef imported;
+    if (current != lane.paths.end()) {
+        const auto& old = current->second.publication;
+        if (int rc = checkPublication(old, peer)) return rc;
+        // Lane, peer incarnation and EID are already in the path key.
+        // Target epochs advance independently of topology-only refreshes.
+        if (peer.version.target_epoch < old.version.target_epoch) return ESTALE;
+        if (peer.version.target_epoch == old.version.target_epoch) {
+            if (!sameTarget(old, peer) ||
+                old.jetty_context != peer.jetty_context)
+                return EEXIST;
+            imported = current->second.imported;
+        }
+        previous = current->second.current.lock();
+        if (old.version.topology_epoch == peer.version.topology_epoch &&
+            old.version.target_epoch == peer.version.target_epoch)
+            edge = previous;
+    }
+    if (edge && handle) {
+        const auto& bound = it->second->edges;
+        if (std::find(bound.begin(), bound.end(), edge) != bound.end()) {
+            impl_->confirmLane(index);
+            return 0;
+        }
+    }
+    // Stage all allocations before native import. Failed imports cannot
+    // supersede a usable version or reset the target's in-flight counters.
+    const bool replacing = !imported && current != lane.paths.end();
+    if (!imported)
+        impl_->retired_imports.reserve(impl_->retired_imports.size() + 1);
+    if (!imported) imported = std::make_shared<ImportedTarget>();
+    std::map<PathKey, PathRecord> staged;
+    if (!edge) {
+        edge = std::make_shared<Edge>();
+        edge->versioned = true;
+        edge->peer = peer;
+        for (const auto& other : impl_->lanes) {
+            auto path = other.paths.find(key);
+            if (path == other.paths.end() ||
+                !sameTarget(path->second.publication, peer))
+                continue;
+            if (auto shared = path->second.current.lock()) {
+                edge->load = shared->load;
+                break;
+            }
+        }
+        if (!edge->load) edge->load = std::make_shared<TargetLoad>();
+        lane.edges.reserve(lane.edges.size() + 1);
+        edge->imported = imported;
+        staged.emplace(key, PathRecord{peer, edge, imported});
+    }
+    if (!handle) {
+        auto entry = std::make_shared<Target>();
+        entry->destroy = urma_unimport_jetty;
+        entry->incarnation = peer.incarnation;
+        entry->logical.id = peer.jetty.jetty_id;
+        entry->logical.trans_mode = URMA_TM_RM;
+        entry->logical.type = URMA_JETTY;
+        it = impl_->targets.emplace(&entry->logical, entry).first;
+    }
+    auto& target = *it->second;
+    // Append only. Outstanding WRs retain their original route indices.
+    target.physical.reserve(target.physical.size() + 1);
+    target.lanes.reserve(target.lanes.size() + 1);
+    target.edges.reserve(target.edges.size() + 1);
+    target.imports.reserve(target.imports.size() + 1);
+    // Device serialization gives one creator per scope. A failed import
+    // cannot advance the published epoch or retire its predecessor.
+    if (!imported->native) {
+        auto context = lane.rail.context;
+        const auto generation = lane.generation;
+        guard.unlock();
+        errno = 0;
+        imported->native =
+            urma_import_jetty(context.get(), peer.nativeJetty(), &peer.token);
+        const int error = errno ? errno : EIO;
+        guard.lock();
+        // A concurrent fault, repair or shutdown can invalidate the
+        // reservation. Never publish a result against a different rail.
+        if (!imported->native || impl_->stopping || impl_->ordered ||
+            lane.draining || generation != lane.generation) {
+            if (!handle) impl_->targets.erase(it);
+            if (!imported->native) return error;
+            if (imported->release())
+                impl_->retired_imports.push_back(std::move(imported));
+            return impl_->stopping ? ESHUTDOWN : ESTALE;
+        }
+    }
+    target.imports.push_back(imported);
+    target.physical.push_back(imported->native);
+    target.lanes.push_back(index);
+    if (!staged.empty()) {
+        if (previous) {
+            previous->retired = true;
+            lane.service_edges = true;
+        }
+        if (replacing)
+            impl_->retired_imports.push_back(
+                std::move(current->second.imported));
+        if (current != lane.paths.end()) lane.paths.erase(current);
+        lane.paths.merge(staged);
+        lane.edges.push_back(edge);
+    }
+    edge->forget_after = {};
+    target.edges.push_back(std::move(edge));
+    handle = &target.logical;
+    impl_->confirmLane(index);
+    if (replacing) impl_->reclaimImports();
+    return 0;
+}
+
 urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers,
                                          std::vector<size_t> local_indices) {
+    std::lock_guard control(impl_->import_lock);
     std::lock_guard guard(impl_->lock);
     if (impl_->stopping ||
         !validLanes(local_indices, peers.size(), impl_->lanes.size()))
@@ -338,30 +562,12 @@ urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers,
         local_indices.resize(peers.size());
         std::iota(local_indices.begin(), local_indices.end(), 0);
     }
-    if (impl_->options.native_probe) {
-        for (const auto& peer : peers) {
-            // TENT can reach a business peer that does not publish a
-            // probe area. Keep the native standalone contract strict.
-            if (peer.incarnation && peer.probe_context.empty() &&
-                !peer.probe_segment.ubva.va && !peer.probe_segment.len)
-                continue;
-            if (!peer.probe_segment.ubva.va || peer.probe_segment.len < 1)
-                return nullptr;
-        }
-    }
+    for (const auto& peer : peers)
+        if (!validPeer(peer, impl_->options.native_probe)) return nullptr;
     auto* handle =
         acquire(impl_->targets, peers.size(), urma_unimport_jetty,
                 [&](size_t i, Target&) -> urma_target_jetty_t* {
                     auto& peer = peers[i];
-                    if (peer.jetty.type != URMA_JETTY ||
-                        peer.jetty.trans_mode != URMA_TM_RM)
-                        return nullptr;
-                    if (!peer.jetty_context.empty() &&
-                        peer.jetty_context.size() < sizeof(urma_rjetty_t))
-                        return nullptr;
-                    if (!peer.probe_context.empty() &&
-                        peer.probe_context.size() < sizeof(urma_seg_t))
-                        return nullptr;
                     return urma_import_jetty(
                         impl_->lanes[local_indices[i]].rail.context.get(),
                         peer.nativeJetty(), &peer.token);
@@ -371,32 +577,10 @@ urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers,
         target.lanes = std::move(local_indices);
         target.incarnation = peers.front().incarnation;
         for (size_t i = 0; i < peers.size(); ++i) {
-            auto edge = impl_->lanes[target.lanes[i]].edgeFor(peers[i]);
-            // Paths to the same remote receive Jetty share its pressure.
-            for (auto& prev : target.edges) {
-                const auto& a = prev->peer.jetty.jetty_id;
-                const auto& b = peers[i].jetty.jetty_id;
-                if (a.id == b.id && a.uasid == b.uasid &&
-                    !std::memcmp(&a.eid, &b.eid, sizeof(a.eid))) {
-                    edge->load = prev->load;
-                    break;
-                }
-            }
-            target.edges.push_back(std::move(edge));
+            auto index = target.lanes[i];
+            addEdge(target, impl_->lanes[index], peers[i]);
+            impl_->confirmLane(index);
         }
-        // A newly imported peer generation confirms freshly published
-        // unordered RM resources. Ordered clients still use activate().
-        if (impl_->options.background_maintenance && !impl_->ordered)
-            for (auto index : target.lanes) {
-                auto& lane = impl_->lanes[index];
-                if (!lane.awaiting_peer) continue;
-                lane.epoch = impl_->engine.observePath(
-                    {lane.rail.id, lane.generation}, PathHealth::kEligible);
-                if (lane.epoch) {
-                    lane.awaiting_peer = false;
-                    lane.eligible = true;
-                }
-            }
         handle->id = peers.front().jetty.jetty_id;
         handle->trans_mode = URMA_TM_RM;
         handle->type = URMA_JETTY;
@@ -404,11 +588,38 @@ urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers,
     return handle;
 }
 
+std::vector<PathSnapshot> Device::pathRegistrySnapshot() const {
+    std::lock_guard guard(impl_->lock);
+    std::vector<PathSnapshot> out;
+    for (const auto& lane : impl_->lanes) {
+        for (const auto& edge : lane.edges) {
+            if (!edge->versioned || edge.use_count() == 1 ||
+                (edge->retired && !edge->wrs))
+                continue;
+            const auto& peer = edge->peer;
+            const auto state =
+                edge->retired        ? PathState::kRetired
+                : lane.draining      ? PathState::kDraining
+                : lane.awaiting_peer ? PathState::kAwaitingPeer
+                : !lane.eligible || impl_->blocked(lane.rail.id, *edge)
+                    ? PathState::kFaulted
+                    : PathState::kReady;
+            out.push_back({lane.rail.id, peer.incarnation, peer.jetty.jetty_id,
+                           peer.version, state, edge->wrs, edge->bytes,
+                           edge->load->wrs, edge->load->bytes});
+        }
+    }
+    return out;
+}
+
 int Device::unimportJetty(urma_target_jetty_t* target) {
+    std::lock_guard control(impl_->import_lock);
     std::lock_guard guard(impl_->lock);
     int rc = drop(impl_->targets, target);
-    if (!rc)
+    if (!rc) {
         for (auto& lane : impl_->lanes) lane.service_edges = true;
+        impl_->reclaimImports();
+    }
     return rc;
 }
 
@@ -477,6 +688,34 @@ urma_target_seg_t* Device::importSegment(std::vector<RemoteSegment> remote,
         entry.lanes = std::move(local_indices);
         entry.incarnation = remote.front().incarnation;
     }
+    return handle;
+}
+
+urma_target_seg_t* Device::preparePooledSegment(
+    std::vector<RemoteSegment> remote, std::vector<size_t> local_indices) {
+    std::lock_guard guard(impl_->lock);
+    if (impl_->stopping || impl_->ordered || !impl_->options.pool_enabled ||
+        !impl_->options.unordered_pool_completions || local_indices.empty() ||
+        !validLanes(local_indices, remote.size(), impl_->lanes.size()))
+        return nullptr;
+    const auto& first = remote.front();
+    for (const auto& r : remote) {
+        if (!r.incarnation || r.incarnation != first.incarnation ||
+            !r.segment.len || r.segment.len != first.segment.len ||
+            r.segment.len > UINT64_MAX - r.segment.ubva.va ||
+            r.context.size() < sizeof(urma_seg_t) ||
+            std::memcmp(r.context.data(), &r.segment, sizeof(urma_seg_t)))
+            return nullptr;
+    }
+    auto entry = std::make_shared<Segment>();
+    entry->logical.seg = first.segment;
+    entry->incarnation = first.incarnation;
+    entry->destroy = urma_unimport_seg;
+    entry->physical.resize(remote.size(), nullptr);
+    entry->remote = std::move(remote);
+    entry->lanes = std::move(local_indices);
+    auto* handle = &entry->logical;
+    impl_->segments.emplace(handle, std::move(entry));
     return handle;
 }
 

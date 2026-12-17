@@ -11,6 +11,32 @@
 
 namespace mooncake::ub_reliability {
 
+const ReadyPaths& Segment::readyPaths(const std::shared_ptr<Target>& target) {
+    if (ready.binding.lock() == target &&
+        ready.slots.size() == target->edges.size())
+        return ready;
+
+    // The remote segment and receive Jettys may have different orderings.
+    // Resolve this join once, then re-evaluate health, locality and credits
+    // on every selection. A recovered pair appends a new binding slot.
+    ReadyPaths graph;
+    graph.binding = target;
+    graph.slots.resize(target->edges.size(), SIZE_MAX);
+    for (size_t i = 0; i < target->edges.size(); ++i) {
+        const auto& eid = target->edges[i]->peer.jetty.jetty_id.eid;
+        for (size_t j = 0; j < remote.size(); ++j) {
+            if (target->lanes[i] == lanes[j] &&
+                std::equal(std::begin(eid.raw), std::end(eid.raw),
+                           remote[j].segment.ubva.eid.raw)) {
+                graph.slots[i] = j;
+                break;
+            }
+        }
+    }
+    ready = std::move(graph);
+    return ready;
+}
+
 int Device::Impl::mapSgl(Pending& p, urma_sg_t& sg,
                          std::vector<urma_sge_t>& copy, bool remote,
                          uint64_t& total) {
@@ -30,19 +56,26 @@ int Device::Impl::mapSgl(Pending& p, urma_sg_t& sg,
         if (it == segments.end() || it->second->closing ||
             (it->second->destroy == urma_unimport_seg) != remote)
             return EINVAL;
-        const auto& mapping = *it->second;
+        auto& mapping = *it->second;
         size_t route = p.index;
-        if (remote && !mapping.lanes.empty()) {
+        if (remote && !mapping.remote.empty()) {
+            if (!p.routed || p.route >= mapping.ready.slots.size())
+                return EINVAL;
+            route = mapping.ready.slots[p.route];
+            if (route == SIZE_MAX) return ESTALE;
+        } else if (remote && !mapping.lanes.empty()) {
             if (!p.target || p.target->incarnation != mapping.incarnation)
                 return ESTALE;
             // Segment and Jetty publications can arrive in different orders.
             const auto& eid = p.target->edges[p.route]->peer.jetty.jetty_id.eid;
             route = p.route;
             auto matches = [&](size_t pos) {
-                return pos < mapping.lanes.size() &&
-                       mapping.lanes[pos] == p.index &&
-                       std::equal(std::begin(eid.raw), std::end(eid.raw),
-                                  mapping.physical[pos]->seg.ubva.eid.raw);
+                if (pos >= mapping.lanes.size() ||
+                    mapping.lanes[pos] != p.index)
+                    return false;
+                const auto& seg = mapping.physical[pos]->seg;
+                return std::equal(std::begin(eid.raw), std::end(eid.raw),
+                                  seg.ubva.eid.raw);
             };
             if (!matches(route)) {
                 route = 0;
@@ -50,9 +83,25 @@ int Device::Impl::mapSgl(Pending& p, urma_sg_t& sg,
                 if (route == mapping.lanes.size()) return ESTALE;
             }
         }
-        auto* physical = mapping.physical[route];
-        const auto base = it->second->physical.front()->seg.ubva.va;
+        const auto base = mapping.remote.empty()
+                              ? mapping.physical.front()->seg.ubva.va
+                              : mapping.logical.seg.ubva.va;
         const auto offset = s.addr - base;
+        auto*& physical = mapping.physical[route];
+        if (!physical) {
+            if (!remote || !p.routed || mapping.remote.empty()) return EINVAL;
+            auto& r = mapping.remote[route];
+            if (s.addr < base || offset > r.segment.len ||
+                s.len > r.segment.len - offset)
+                return EINVAL;
+            // chain() holds the device lock. A failed import owns no handle
+            // and cannot invalidate a sibling path or an in-flight mapping.
+            physical =
+                urma_import_seg(rail.context.get(),
+                                reinterpret_cast<urma_seg_t*>(r.context.data()),
+                                &r.token, r.address, r.flag);
+            if (!physical) return ENODATA;
+        }
         if (s.addr < base || offset > physical->seg.len ||
             s.len > physical->seg.len - offset ||
             offset > UINT64_MAX - physical->seg.ubva.va)
@@ -103,6 +152,7 @@ int Device::Impl::prepare(Pending& p, const urma_jfs_wr_t* tx,
         case URMA_OPC_SEND_INVALIDATE: {
             auto seg = segments.find(tx->send.tseg);
             if (seg == segments.end() || seg->second->closing ||
+                !seg->second->remote.empty() ||
                 seg->second->destroy != urma_unimport_seg)
                 return EINVAL;
             p.segments.push_back(seg->second);
@@ -125,6 +175,7 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
     if (!lane.eligible || path.id != rail.id ||
         lane.sends + lane.receives >= businessDepth(lane))
         return {};
+    if (p->routed && p->target->edges[p->route]->retired) return {};
     if (p->routed && options.pool_enabled) {
         size_t pending_retire = 0, quarantined = 0;
         for (const auto& l : lanes) {
@@ -302,6 +353,7 @@ std::optional<size_t> Device::Impl::selectPath(bool peer_handshake) const {
 // keeps its peer-confirmed anchor and never borrows an exclusive send slot.
 int Device::Impl::chooseReadWritePath(const Target& target, size_t start,
                                       const std::vector<size_t>& rejected,
+                                      const ReadyPaths* ready,
                                       size_t& index) const {
     bool reachable = false;
     auto decision = core::PathRouter::select(
@@ -313,6 +365,11 @@ int Device::Impl::chooseReadWritePath(const Target& target, size_t start,
                 const auto& l = lanes[k];
                 const auto& e = *target.edges[route];
                 auto& f = out[i];
+                // The binding pins the exact registry version. Reading its
+                // counters and charging the lease share the device lock.
+                f.stale =
+                    e.retired || (ready && ready->slots[route] == SIZE_MAX);
+                if (f.stale) continue;
                 f.reachable = l.eligible && !l.draining && !l.awaiting_peer &&
                               std::find(rejected.begin(), rejected.end(), k) ==
                                   rejected.end();
@@ -344,13 +401,14 @@ int Device::Impl::chooseReadWritePath(const Target& target, size_t start,
         [](size_t) {
             return true;
         });  // Selection and lease share the device lock.
+    if (!decision.index && !reachable && decision.stale) return ESTALE;
     if (!decision.index) return reachable ? EAGAIN : ENETDOWN;
     index = *decision.index;
     return 0;
 }
 
 int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
-                         bool via_jfr) {
+                         bool via_jfr, uint64_t deadline_ns) {
     if (stopping) return ESHUTDOWN;
     const bool message =
         rx || (tx->opcode != URMA_OPC_READ && tx->opcode != URMA_OPC_WRITE);
@@ -360,17 +418,32 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
     if (needs_order && routed_pending) return EAGAIN;
     if (needs_order && needs_peer_confirmation) return ENOTCONN;
     const Target* target = nullptr;
+    const ReadyPaths* ready = nullptr;
     if (!rx) {
         auto it = targets.find(tx->tjetty);
         if (it == targets.end() || it->second->closing) return EINVAL;
         target = it->second.get();
+        if (routed && options.pool_enabled &&
+            options.unordered_pool_completions) {
+            const auto& sg =
+                tx->opcode == URMA_OPC_READ ? tx->rw.src : tx->rw.dst;
+            if (sg.num_sge != 1 || !sg.sge) return EINVAL;
+            const auto seg = segments.find(sg.sge->tseg);
+            if (seg == segments.end() || seg->second->closing) return EINVAL;
+            auto& mapping = *seg->second;
+            if (!mapping.remote.empty()) {
+                if (mapping.incarnation != target->incarnation) return ESTALE;
+                ready = &mapping.readyPaths(it->second);
+            }
+        }
     }
     std::vector<size_t> rejected;
     for (size_t i = 0; i < lanes.size(); ++i) {
         size_t index = active;
         size_t route = active;
         if (routed) {
-            int rc = chooseReadWritePath(*target, rotation, rejected, route);
+            int rc =
+                chooseReadWritePath(*target, rotation, rejected, ready, route);
             if (rc) return rc;
             index = target->lanes[route];
         } else if (target && (index >= target->lanes.size() ||
@@ -395,6 +468,14 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
         p->routed = routed;
         int rc = prepare(*p, tx, rx);
         if (rc) return rc;
+        // Path resolution and the first native segment import can exhaust
+        // the request budget. No lease or WR has been issued at this point.
+        if (deadline_ns &&
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now().time_since_epoch())
+                    .count()) >= deadline_ns)
+            return ETIMEDOUT;
         auto op =
             rx                            ? Operation::kReceive
             : tx->opcode == URMA_OPC_READ ? Operation::kRead
@@ -433,7 +514,8 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
 
 template <class Wr>
 int Device::Impl::chain(Wr* wr, Wr** bad, bool via_jfr,
-                        const std::vector<uint8_t>* ranks) {
+                        const std::vector<uint8_t>* ranks,
+                        uint64_t deadline_ns) {
     if (!bad) return EINVAL;
     *bad = wr;
     if (!wr) return EINVAL;
@@ -452,9 +534,9 @@ int Device::Impl::chain(Wr* wr, Wr** bad, bool via_jfr,
         int rc;
         try {
             if constexpr (std::is_same_v<Wr, urma_jfs_wr_t>)
-                rc = submit(wr, nullptr, false);
+                rc = submit(wr, nullptr, false, deadline_ns);
             else
-                rc = submit(nullptr, wr, via_jfr);
+                rc = submit(nullptr, wr, via_jfr, 0);
         } catch (const std::bad_alloc&) {
             return ENOMEM;
         }
@@ -471,7 +553,13 @@ int Device::postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad) {
 
 int Device::postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad,
                             const std::vector<uint8_t>& ranks) {
-    return impl_->chain(wr, bad, false, &ranks);
+    return postJettySendWr(wr, bad, ranks, 0);
+}
+
+int Device::postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad,
+                            const std::vector<uint8_t>& ranks,
+                            uint64_t deadline_ns) {
+    return impl_->chain(wr, bad, false, &ranks, deadline_ns);
 }
 
 int Device::postJettyRecvWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad) {
@@ -865,6 +953,7 @@ void Device::beginStop() {
 }
 
 int Device::close() {
+    std::lock_guard control(impl_->import_lock);
     std::lock_guard guard(impl_->lock);
     impl_->stop();
     if (!impl_->sends.empty() || !impl_->receives.empty()) return EBUSY;
