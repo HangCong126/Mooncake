@@ -47,6 +47,22 @@ void Edge::observe(urma_cr_status_t status, Time now, const Options& options) {
     next = now + delay;
 }
 
+void Edge::reject(ProbePost result, Time now, const Options& options) {
+    // The cap counts retries after the initial attempt. A rejection is
+    // never evidence of link failure or recovery.
+    auto delay = options.probe_interval;
+    if (result == ProbePost::kRejected ||
+        rejections >= options.post_rejection_cap) {
+        verify = false;
+        if (isolated) delay = options.probe_backoff_max;
+    } else {
+        ++rejections;
+        for (uint32_t i = 0; i < std::min(rejections, 4u); ++i)
+            delay += std::min(delay, options.probe_backoff_max - delay);
+    }
+    next = now + delay;
+}
+
 std::shared_ptr<Edge> Lane::edgeFor(const Peer& peer) {
     for (auto& e : edges)
         if (samePeer(e->peer, peer)) {
@@ -60,13 +76,22 @@ std::shared_ptr<Edge> Lane::edgeFor(const Peer& peer) {
     return e;
 }
 
+bool Lane::probing() const {
+    return std::any_of(probes.begin(), probes.end(),
+                       [](const auto& channel) { return channel->in_flight; });
+}
+
 // Slots keep their native ID and generation until the provider confirms
 // destruction. An outstanding WR keeps its original index through refill.
 void Device::Impl::refill(Lane& lane, Time now) {
     auto& slots = lane.slots;
     size_t batch = options.drain_batch;
-    for (size_t i = 1; i < slots.size() && batch; ++i) {
-        auto& s = slots[i];
+    // A member waiting for its flush marker must not consume the first
+    // drain credit on every pass. Slot zero is the published receive Jetty.
+    const size_t members = slots.empty() ? 0 : slots.size() - 1;
+    for (size_t seen = 0; seen < members && batch && lane.retired; ++seen) {
+        auto& s = slots[1 + lane.drain_cursor];
+        lane.drain_cursor = (lane.drain_cursor + 1) % members;
         if (!s.retired || s.outstanding) continue;
         --batch;
         if (!s.destroyRetired()) {
@@ -131,20 +156,35 @@ void Device::Impl::failAttempt(Pending& p, bool verify) {
         lane.slots[p.slot].beginFlush();
     }
     if (stopping || !verify || !lane.rail.probe_enabled ||
-        (!options.probe && !lane.probe))
+        (!options.probe && lane.probes.empty()))
         return;
     auto& e = *p.target->edges[p.route];
-    if (lane.probe && !e.peer.probe_segment.len) return;
+    if (!lane.probes.empty() && !e.peer.probe_segment.len) return;
     if (e.verify || e.isolated) return;
     lane.service_edges = true;
     e.verify = true;
+    e.rejections = 0;
     e.next = {};
 }
 
 void Device::Impl::servicePaths(Time now) {
-    size_t probe_budget = options.peer_budget;
+    // A TENT peer advertises one incarnation across all its physical rails.
+    // Reap every completion before charging its remaining in-flight probes.
+    std::unordered_map<uint64_t, size_t> outstanding;
     for (auto& lane : lanes) {
-        if (lane.probe) lane.probe->poll(now, options, stopping);
+        for (auto& channel : lane.probes) {
+            if (!channel->in_flight) continue;
+            channel->poll(now, options, stopping);
+            if (channel->in_flight)
+                ++outstanding[channel->edge->peer.incarnation];
+        }
+    }
+    // A recovering port must not take the same peer's last slot on every
+    // pass while another port is waiting for its first verification.
+    const size_t start = probe_cursor;
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        size_t index = (start + n) % lanes.size();
+        auto& lane = lanes[index];
         if (stopping || lane.draining || lane.awaiting_peer) continue;
         if (!lane.eligible) continue;
         if (lane.needsRefill() && !options.background_maintenance)
@@ -167,19 +207,45 @@ void Device::Impl::servicePaths(Time now) {
             } else if (check && now >= edge.next) {
                 if (options.probe) {
                     edge.observe(options.probe(lane.rail.id), now, options);
-                } else if (lane.probe && !lane.probe->in_flight &&
-                           probe_budget) {
-                    --probe_budget;
-                    if (!lane.probe->start(*it, now, options)) {
-                        edge.next = now + options.probe_interval;
-                        if (++edge.rejections >= options.post_rejection_cap)
-                            edge.verify = false;
-                    } else
-                        edge.rejections = 0;
-                    // A failing peer cannot monopolize this port's probe JFC.
+                } else if (!lane.probes.empty()) {
+                    auto& channels = lane.probes;
+                    auto& used = outstanding[edge.peer.incarnation];
+                    if (used >= options.peer_budget ||
+                        std::any_of(
+                            channels.begin(), channels.end(),
+                            [&](const auto& ch) { return ch->edge == *it; })) {
+                        lane.service_edges = true;
+                        ++it;
+                        continue;
+                    }
+                    auto available = std::find_if(
+                        channels.begin(), channels.end(),
+                        [](const auto& ch) { return !ch->in_flight; });
+                    if (available == channels.end() &&
+                        channels.size() < options.max_inflight_per_port) {
+                        // An extra sender uses the published channel's
+                        // registered source byte. It never owns or unregisters
+                        // that page.
+                        auto extra = std::make_unique<ProbeChannel>();
+                        extra->port.rail = channels.front()->port.rail;
+                        channels.push_back(std::move(extra));
+                        available = channels.end() - 1;
+                    }
                     lane.service_edges = true;
-                    std::rotate(it, it + 1, lane.edges.end());
-                    break;
+                    if (available == channels.end()) {
+                        std::rotate(lane.edges.begin(), it, lane.edges.end());
+                        break;
+                    }
+                    const auto result =
+                        (*available)
+                            ->start(*it, now, options, channels.front()->local);
+                    if (result != ProbePost::kStarted) {
+                        edge.reject(result, now, options);
+                    } else {
+                        edge.rejections = 0;
+                        ++used;
+                        probe_cursor = (index + 1) % lanes.size();
+                    }
                 }
             }
             lane.service_edges |= edge.verify || edge.isolated;
@@ -223,7 +289,7 @@ PathState Device::pathState(PathId id, urma_target_jetty_t* target) const {
         auto result = PathState::kMissing;
         for (size_t n = 0; n < it->second->lanes.size(); ++n) {
             if (it->second->lanes[n] != i) continue;
-            if (l.eligible && !it->second->edges[n]->isolated)
+            if (l.eligible && !impl_->blocked(l.rail.id, *it->second->edges[n]))
                 return PathState::kReady;
             result = PathState::kFaulted;
         }
@@ -237,8 +303,12 @@ std::vector<urma_seg_t> Device::probeSegments() const {
     std::vector<urma_seg_t> areas;
     if (impl_->stopping) return areas;
     for (auto& lane : impl_->lanes) {
-        if (!lane.probe || !lane.probe->local) return {};
-        areas.push_back(lane.probe->local->seg);
+        if (!lane.rail.probe_enabled) {
+            areas.emplace_back();
+            continue;
+        }
+        if (lane.probes.empty() || !lane.probes.front()->local) return {};
+        areas.push_back(lane.probes.front()->local->seg);
     }
     return areas;
 }
@@ -248,9 +318,17 @@ bool ProbeChannel::init(const Rail& rail, const Options& opts) {
     port.rail.jetty.id = 0;
     port.rail.jetty.shared = {};
     port.rail.jfr.id = 0;
-    port.rail.jfc.depth = std::min<uint32_t>(rail.jfc.depth, opts.probe_depth);
+    port.rail.jfc.depth = rail.probe_queue_depth
+                              ? rail.probe_queue_depth
+                              : std::min(rail.jfc.depth, opts.probe_depth);
     port.rail.jfr.depth = 1;
-    port.rail.jetty.jfs_cfg.depth = 1;
+    port.rail.jfr.token_value = {};
+    port.rail.jetty.jfs_cfg.depth =
+        rail.probe_queue_depth
+            ? rail.probe_queue_depth
+            : std::min(port.rail.jfc.depth, rail.jetty.jfs_cfg.depth);
+    if (rail.probe_priority)
+        port.rail.jetty.jfs_cfg.priority = *rail.probe_priority;
     urma_seg_cfg_t cfg{};
     const long page = ::sysconf(_SC_PAGESIZE);
     if (page < 2) return false;
@@ -262,7 +340,7 @@ bool ProbeChannel::init(const Rail& rail, const Options& opts) {
     std::memset(memory.get(), 0, bytes);
     cfg.va = reinterpret_cast<uint64_t>(memory.get());
     cfg.len = bytes;
-    cfg.flag.bs.access = URMA_ACCESS_WRITE;
+    cfg.flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE;
     cfg.flag.bs.token_policy = URMA_TOKEN_NONE;
     cfg.token_value = rail.jfr.token_value;
     if (opts.native_descriptors) {
@@ -275,29 +353,33 @@ bool ProbeChannel::init(const Rail& rail, const Options& opts) {
     return local != nullptr;
 }
 
-bool ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
-                         const Options& options) {
-    if (in_flight || releaseRemote()) return false;
+ProbePost ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
+                              const Options& options,
+                              urma_target_seg_t* source) {
+    if (!source || source->seg.len < 2 || !path ||
+        !path->peer.probe_segment.len)
+        return ProbePost::kRejected;
+    if (in_flight || releaseRemote()) return ProbePost::kRetry;
     // A probe channel is built lazily after the first business failure.
     if (reset || port.slots.empty()) {
         if (reset && !port.slots.empty()) port.slots.front().retired = true;
-        if (port.release()) return false;
+        if (port.release()) return ProbePost::kRetry;
         port.rail.jetty.shared = {};
-        if (!port.create(0)) return false;
+        if (!port.create(0)) return ProbePost::kRetry;
         reset = false;
     }
     auto peer = path->peer;
     auto* ctx = port.rail.context.get();
     target = urma_import_jetty(ctx, peer.nativeJetty(), &peer.token);
-    if (!target) return false;
+    if (!target) return ProbePost::kRetry;
     urma_import_seg_flag_t flags{};
-    flags.bs.access = URMA_ACCESS_WRITE;
+    flags.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE;
     flags.bs.mapping = URMA_SEG_NOMAP;
     remote = urma_import_seg(ctx, peer.nativeArea(), &peer.token, 0, flags);
-    if (!remote) return false;
+    if (!remote) return ProbePost::kRetry;
     // Write only to the peer's dedicated probe area. Keep all descriptors
     // pinned until this probe completes or native drain is proved.
-    src = {local->seg.ubva.va + 1, 1, local, nullptr};
+    src = {source->seg.ubva.va + 1, 1, source, nullptr};
     dst = {peer.probe_segment.ubva.va, 1, remote, nullptr};
     wr = {};
     wr.opcode = URMA_OPC_WRITE;
@@ -310,13 +392,14 @@ bool ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
     int rc = urma_post_jetty_send_wr(port.slots.front().jetty, &wr, &bad);
     if (rc && bad == &wr) {
         reset = true;
-        return false;
+        return rc == EINVAL || rc == EEXIST ? ProbePost::kRejected
+                                            : ProbePost::kRetry;
     }
     edge = path;
     ambiguous = rc != 0;
     in_flight = true;
     deadline = now + options.probe_timeout;
-    return true;
+    return ProbePost::kStarted;
 }
 
 void ProbeChannel::poll(Time now, const Options& options, bool stopping) {

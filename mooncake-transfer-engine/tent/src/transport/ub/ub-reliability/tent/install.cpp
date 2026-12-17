@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "install.h"
-#include <mutex>
 
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 #include "adapter.h"
+#include "node_target_quota.h"
 #include <glog/logging.h>
 #endif
 
@@ -14,46 +14,76 @@ namespace mooncake::tent::ub {
 // One advertised target per physical rail. All pooled adapters in this
 // process share the limit, including partially installed adapters.
 struct ReliabilityBinding::TargetReservation {
-    inline static std::mutex lock;
-    inline static size_t limit{}, used{};
-    size_t count{};
+    std::shared_ptr<NodeTargetQuota> quota;
+    std::vector<TargetQuotaTicket> tickets;
 
     Status acquire(const InstallPlan& plan) {
-        std::lock_guard guard(lock);
-        if (used && plan.max_targets != limit)
-            return Status::InvalidArgument(
-                "Inconsistent max_target_jetties_per_node across active UB "
-                "transports");
-        if (used + plan.selected.size() > plan.max_targets)
-            return Status::InvalidArgument(
-                "UB max_target_jetties_per_node exhausted");
-        limit = plan.max_targets;
-        count = plan.selected.size();
-        used += count;
+        static NodeTargetQuota::Registry registry;
+        CHECK_STATUS(registry.acquire(plan.max_targets, quota));
+        CHECK_STATUS(quota->validateStaticDemand(plan.selected.size()));
+        tickets.reserve(plan.selected.size());
+        for (size_t n = 0; n < plan.selected.size(); ++n) {
+            auto ticket = quota->tryReserve();
+            if (!ticket) {
+                rollback();
+                return Status::InvalidArgument(
+                    "UB max_target_jetties_per_node exhausted");
+            }
+            tickets.push_back(std::move(*ticket));
+        }
         return Status::OK();
     }
 
-    ~TargetReservation() {
-        std::lock_guard guard(lock);
-        used -= count;
+    Status activate(size_t opened) {
+        while (tickets.size() > opened) {
+            CHECK_STATUS(quota->releaseUnallocated(tickets.back()));
+            tickets.pop_back();
+        }
+        for (auto& t : tickets)
+            CHECK_STATUS(quota->transition(t, TargetObjectState::kActive));
+        return Status::OK();
     }
+
+    Status releaseAfterShutdown() {
+        while (!tickets.empty()) {
+            auto& t = tickets.back();
+            if (t.state() == TargetObjectState::kActive)
+                CHECK_STATUS(
+                    quota->transition(t, TargetObjectState::kRetiringDeleting));
+            CHECK_STATUS(quota->releaseAfterProvenDestruction(t, true));
+            tickets.pop_back();
+        }
+        return Status::OK();
+    }
+
+    void rollback() {
+        for (auto& t : tickets)
+            if (t.valid() && t.state() == TargetObjectState::kCreatingReserved)
+                (void)quota->releaseUnallocated(t);
+        tickets.clear();
+    }
+
+    // Active tickets dropped without a successful shutdown stay charged.
+    ~TargetReservation() { rollback(); }
 };
 
 // Aliases the provider's owning ContextPtr. Keep all native types inside
 // this bridge and the provider implementation.
-std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr&, uint32_t&);
+std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr&);
 
 namespace {
-ub_reliability::Rail makeRail(uint32_t id, const ContextPtr& ctx) {
+ub_reliability::Rail makeRail(uint32_t id, const ContextPtr& ctx,
+                              uint8_t priority, uint32_t probe_depth) {
     ub_reliability::Rail r;
     r.id = id;
-    uint32_t priority{};
-    r.context = borrowRmContext(ctx, priority);
+    r.context = borrowRmContext(ctx);
     const auto& caps = ctx->deviceInfo().capabilities;
     const JfcOptions cq;
     const JettyOptions tx;
-    r.jfc.depth = std::min(cq.depth, caps.max_jfc_depth);
-    r.jfr.depth = std::min(cq.receiver_depth, caps.max_jfr_depth);
+    const auto depth = queueDepths(caps, probe_depth);
+    r.jfc.depth = depth.jfc;
+    r.jfr.depth = depth.jfr;
+    r.probe_queue_depth = depth.probe;
     r.jfr.trans_mode = URMA_TM_RM;
     r.jfr.token_value.token = cq.token;
     r.jfr.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
@@ -62,7 +92,7 @@ ub_reliability::Rail makeRail(uint32_t id, const ContextPtr& ctx) {
     sq.trans_mode = URMA_TM_RM;
     sq.max_sge = 1;
     sq.max_rsge = 0;
-    sq.depth = std::min(tx.depth, caps.max_jetty_depth);
+    sq.depth = depth.jfs;
     sq.priority = priority;
     sq.rnr_retry = tx.rnr_retry;
     sq.err_timeout = 0;
@@ -111,7 +141,17 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
             return Status::DeviceNotFound(
                 "Physical RM port changed during installation: " +
                 d.topology_name);
-        auto rail = makeRail(rails.size() + 1, ctx);
+        LocalSendProfile business, probe;
+        CHECK_STATUS(buildLocalSendProfile(ctx->deviceInfo(),
+                                           JettyOptions{}.priority, business));
+        CHECK_STATUS(buildLocalSendProfile(ctx->deviceInfo(), 0, probe));
+        if (!business.local_capabilities.max_recv_sge)
+            return Status::DeviceNotFound(
+                "Physical RM port cannot create its JFR");
+        auto rail = makeRail(rails.size() + 1, ctx, business.priority,
+                             plan.probe_depth);
+        rail.probe_priority = probe.priority;
+        rail.probe_enabled = plan.probes(d);
         if (!rail.context)
             return Status::InvalidArgument(
                 "Expected native physical RM Context");
@@ -126,16 +166,6 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
         const auto& caps = ctx->deviceInfo().capabilities;
         include_limit(logical.capabilities.max_read_size, caps.max_read_size);
         include_limit(logical.capabilities.max_write_size, caps.max_write_size);
-        if (plan.probe && !plan.probe_filter.empty()) {
-            rail.probe_enabled =
-                std::any_of(plan.probe_filter.begin(), plan.probe_filter.end(),
-                            [&](const auto& name) {
-                                return name == d.native_device_name ||
-                                       name == d.topology_name ||
-                                       name == d.native_device_name + ":eid" +
-                                                   std::to_string(d.eid_index);
-                            });
-        }
         if (plan.verbose &&
             (!plan.dump_limit || rails.size() < plan.dump_limit))
             LOG(INFO) << "UB physical port " << d.topology_name
@@ -147,6 +177,10 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
     // TENT. Only this context is advertised; physical ports stay private.
     if (rails.empty())
         return Status::DeviceNotFound("No physical RM Context opened");
+    if (plan.probe &&
+        std::none_of(rails.begin(), rails.end(),
+                     [](const auto& rail) { return rail.probe_enabled; }))
+        return Status::DeviceNotFound("No probe port opened");
     // TENT queues are logical fan-in views. Native JFC counts are checked
     // per physical device in selectPorts, never against the first NIC again.
     logical.capabilities.max_jfc = 0;
@@ -169,6 +203,10 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
     options.require_peer_ports = plan.require_peer_ports;
     options.post_rejection_cap = plan.post_rejection_cap;
     options.peer_budget = plan.peer_budget;
+    options.max_inflight_per_port = plan.max_inflight_per_port;
+    if (plan.enforce_adjacency && !plan.graphs.empty())
+        options.param_error_invalidate_threshold =
+            plan.param_error_invalidate_threshold;
     options.background_maintenance = true;
     options.quarantine_budget = plan.quarantine_budget;
     options.tombstone_budget = plan.tombstone_budget;
@@ -187,6 +225,9 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
     CHECK_STATUS(next->initialize());
     provider = std::move(adapter);
     adapter = std::move(next);
+    if (targets) {
+        CHECK_STATUS(targets->activate(physical.size()));
+    }
     params.device_filter = {logical.topology_name};
     snapshot = {logical};
     LOG(INFO) << "UB reliable_dev physical_ports=" << physical.size()
@@ -202,6 +243,11 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
 Status ReliabilityBinding::release(std::shared_ptr<UrmaAdapter>& adapter) {
     if (provider) {
         CHECK_STATUS(adapter->shutdown());
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+        if (targets) {
+            CHECK_STATUS(targets->releaseAfterShutdown());
+        }
+#endif
         adapter = std::move(provider);
     }
     while (!physical.empty()) {

@@ -350,14 +350,23 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
     // Only for a provider-confirmed zero acceptance. Keep the attempt ID
     // monotonic, but do not spend a retry or report this WR as posted.
     bool deferRejected(const UbAttemptToken& token) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!matchesActiveAttemptLocked(token) ||
-            state_ != UbSliceState::kPosted)
-            return false;
-        state_ = UbSliceState::kQueued;
-        posted_ns_ = 0;
-        queued_ns_ = steadyNowNs();
-        return true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!matchesActiveAttemptLocked(token) ||
+                state_ != UbSliceState::kPosted)
+                return false;
+            posted_ns_ = 0;
+            if (!cancel_requested_.load(std::memory_order_acquire)) {
+                state_ = UbSliceState::kQueued;
+                queued_ns_ = steadyNowNs();
+                return true;
+            }
+            // The provider confirmed that no WR crossed the post boundary.
+            // A cancellation while posting can now complete without a CQE.
+            setTerminalLocked(CANCELED, 0, steadyNowNs());
+        }
+        notifyTaskTerminal(CANCELED, 0);
+        return false;
     }
 
     // Resolves exactly one posting attempt. Retriable errors move the logical
@@ -680,7 +689,14 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
         }
         return false;
     }
-    void releaseAttempt() { attempts_.fetch_sub(1, std::memory_order_relaxed); }
+    void releaseAttempt() {
+        auto current = attempts_.load(std::memory_order_relaxed);
+        while (current) {
+            if (attempts_.compare_exchange_weak(current, current - 1,
+                                                std::memory_order_relaxed))
+                return;
+        }
+    }
 
     // Must be called before the task is submitted to the workers.
     void enableTrace() { trace_enabled_ = true; }

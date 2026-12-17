@@ -171,8 +171,8 @@ bool Device::Impl::claimPost(const Candidate& path, const Lease& lease) {
     const auto& p = *static_cast<Pending*>(lease.lane_context);
     const auto& lane = lanes[p.index];
     if (p.routed && !options.claim) return !stopping;
-    if (p.routed &&
-        (lane.slots[p.slot].retired || p.target->edges[p.route]->isolated))
+    if (p.routed && (lane.slots[p.slot].retired ||
+                     blocked(lane.rail.id, *p.target->edges[p.route])))
         return false;
     return core::checkClaim(stopping, lane.eligible && lane.rail.id == path.id,
                             lane.generation, lease.context_incarnation,
@@ -199,7 +199,7 @@ void Device::Impl::releaseUnused(Lease lease) {
 
 bool Device::Impl::requestFence(AttemptToken, const Lease& lease) {
     auto* p = static_cast<Pending*>(lease.lane_context);
-    failAttempt(*p, true);
+    failAttempt(*p, !p->rejected);
     if (p->routed && !p->slot) fault(p->index);
     return true;
 }
@@ -237,6 +237,19 @@ PostAcceptance Device::Impl::post(AttemptToken token, const Candidate&,
         rejected = bad == &p->tx;
     }
     if (!p->result) return PostAcceptance::kAccepted;
+    if (rejected && p->slot) {
+        // A bad-WR pointer can contradict an inline CQE. Before permitting
+        // replay, process the shared JFC while this token is still registered
+        // and its post gate is open. Other tokens must progress normally.
+        p->rejected = true;
+        size_t remaining = lane.rail.jfc.depth;
+        while (remaining) {
+            const int n = pollLane(p->index);
+            if (n < 0) return PostAcceptance::kUnknown;
+            if (!n || size_t(n) >= remaining) break;
+            remaining -= n;
+        }
+    }
     return rejected ? PostAcceptance::kNotAccepted : PostAcceptance::kUnknown;
 }
 
@@ -264,7 +277,8 @@ std::optional<size_t> Device::Impl::selectPath(bool peer_handshake) const {
                                if (!t.closing &&
                                    (begin + i >= t.edges.size() ||
                                     t.lanes[begin + i] != begin + i ||
-                                    t.edges[begin + i]->isolated)) {
+                                    blocked(lane.rail.id,
+                                            *t.edges[begin + i]))) {
                                    facts.healthy = false;
                                    break;
                                }
@@ -303,7 +317,7 @@ int Device::Impl::chooseReadWritePath(const Target& target, size_t start,
                               std::find(rejected.begin(), rejected.end(), k) ==
                                   rejected.end();
                 if (!f.reachable) continue;
-                f.healthy = !e.isolated;
+                f.healthy = !blocked(l.rail.id, e);
                 reachable |= f.reachable && f.healthy;
                 const auto depth = l.rail.jetty.jfs_cfg.depth;
                 f.leaseable =
@@ -363,7 +377,8 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
                               target->lanes[index] != index)) {
             return ENOTCONN;
         } else if (!lanes[index].eligible ||
-                   (target && target->edges[index]->isolated)) {
+                   (target &&
+                    blocked(lanes[index].rail.id, *target->edges[index]))) {
             return ENETDOWN;
         }
         auto& lane = lanes[index];
@@ -510,6 +525,16 @@ void Device::Impl::complete(size_t index, const urma_cr_t& cr) {
         return;
     }
     p.cr = cr;
+    // Only actual provider memory errors count. A synthesized length error
+    // from a malformed success CQE is not evidence about the declared edge.
+    if (param_errors && p.routed) {
+        const auto path = key(lanes[index].rail.id, *p.target->edges[p.route]);
+        if (cr.status == URMA_CR_LOC_LEN_ERR ||
+            cr.status == URMA_CR_LOC_DATA_POISON)
+            param_errors->noteError(path);
+        else
+            param_errors->noteSuccess(path);
+    }
     bool length_ok = p.receive
                          ? cr.completion_len <= p.bytes
                          : !cr.completion_len || cr.completion_len == p.bytes;
@@ -536,10 +561,11 @@ void Device::Impl::settle(AttemptToken token) {
     auto& lane = lanes[p.index];
     auto settlement = engine.progress(token, lane.eligible);
     if (!settlement) return;
-    if (settlement->execution == Execution::kUnknown) {
+    if (p.unknown || settlement->execution == Execution::kUnknown) {
         p.unknown = true;
         p.cr = {};
-        p.cr.status = URMA_CR_WR_FLUSH_ERR;
+        p.cr.status =
+            p.rejected ? URMA_CR_LOC_OPERATION_ERR : URMA_CR_WR_FLUSH_ERR;
         p.cr.flag.bs.s_r = p.receive;
         p.cr.flag.bs.jetty = !p.via_jfr;
     }
@@ -581,7 +607,7 @@ void Device::Impl::settle(AttemptToken token) {
 // The new anchor remains unavailable until a fresh bootstrap imports a peer.
 void Device::Impl::repair(Lane& lane) {
     if (ordered || !lane.draining || lane.sends || lane.receives ||
-        (lane.probe && lane.probe->in_flight))
+        lane.probing())
         return;
     if (lane.release()) return;
     lane.rail.jetty.shared = {};
@@ -603,7 +629,7 @@ void Device::Impl::maintain() {
         if (stopping) break;
         if (std::any_of(lanes.begin(), lanes.end(), [](const auto& l) {
                 return l.retired || l.draining || l.service_edges ||
-                       (l.probe && l.probe->in_flight);
+                       l.probing();
             }))
             progress();
         for (auto& lane : lanes) {
@@ -615,24 +641,37 @@ void Device::Impl::maintain() {
     }
 }
 
+int Device::Impl::pollLane(size_t i) {
+    auto& lane = lanes[i];
+    urma_cr_t records[32]{};
+    int n = urma_poll_jfc(lane.jfc, 32, records);
+    if (n < 0) {
+        fault(i);
+        if (!ordered && lane.retired) lane.draining = true;
+    }
+    // Observe the entire batch before settling to catch contradictory
+    // completions. The common poll path never walks all active WRs.
+    for (int j = 0; j < n; ++j) complete(i, records[j]);
+    for (int j = 0; j < n; ++j) settle(records[j].user_ctx);
+    return n;
+}
+
 void Device::Impl::progress() {
     auto now = Clock::now();
     for (size_t i = 0; i < lanes.size(); ++i) {
         auto& lane = lanes[i];
         if (!lane.jfc || (!lane.sends && !lane.receives && !lane.retired))
             continue;
-        urma_cr_t records[32]{};
-        int n = urma_poll_jfc(lane.jfc, 32, records);
-        if (n < 0) fault(i);
-        // Observe the entire batch before settling to catch contradictory
-        // completions. The common poll path never walks all active WRs.
-        for (int j = 0; j < n; ++j) complete(i, records[j]);
-        for (int j = 0; j < n; ++j) settle(records[j].user_ctx);
+        pollLane(i);
     }
     if (options.send_timeout.count() > 0) {
         for (const auto& p : sends) {
             if (p->done || p->failed) continue;
             if (now - p->posted < options.send_timeout) break;
+            // A late CQE can release ownership, but must not turn an
+            // expired one-sided operation into success. Ordered SEND keeps
+            // its native completion semantics through connection drain.
+            if (p->routed) p->unknown = true;
             engine.reportFault(p->token);
             failAttempt(*p, true);
             if (p->routed && !p->slot) fault(p->index);
@@ -731,7 +770,7 @@ int Device::rebuildPath(PathId id) {
     for (auto& lane : d.lanes) {
         if (lane.rail.id != id) continue;
         if (!lane.draining) return EINVAL;
-        if (lane.probe && lane.probe->in_flight) return EBUSY;
+        if (lane.probing()) return EBUSY;
         lane.edges.clear();
         if (lane.release()) return EBUSY;
         lane.rail.jetty.shared = {};
@@ -833,9 +872,10 @@ int Device::close() {
     // were delivered. Continue progressing the independent probe fence on
     // each close attempt; never tear down a live probe registration.
     for (auto& lane : impl_->lanes) {
-        if (!lane.probe || !lane.probe->in_flight) continue;
-        lane.probe->poll(Clock::now(), impl_->options, true);
-        if (lane.probe->in_flight) return EBUSY;
+        for (auto& channel : lane.probes)
+            if (channel->in_flight)
+                channel->poll(Clock::now(), impl_->options, true);
+        if (lane.probing()) return EBUSY;
     }
     return impl_->release();
 }

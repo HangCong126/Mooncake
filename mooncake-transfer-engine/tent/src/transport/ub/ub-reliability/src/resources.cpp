@@ -18,7 +18,7 @@ bool Lane::create(size_t count) {
     refill_at = {};
     backoff = {};
     service_edges = false;
-    cursor = 0;
+    cursor = drain_cursor = 0;
     auto* ctx = rail.context.get();
     jfc = urma_create_jfc(ctx, &rail.jfc);
     if (!jfc) return false;
@@ -125,7 +125,8 @@ int Lane::release() {
 
 int Device::Impl::release() {
     for (auto& lane : lanes) {
-        if (lane.probe && lane.probe->release()) return EBUSY;
+        for (auto& channel : lane.probes)
+            if (channel->release()) return EBUSY;
         if (lane.release()) return EBUSY;
     }
     for (auto& [key, target] : targets)
@@ -144,6 +145,9 @@ Device::Device(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
                                        std::unique_ptr<Device>* rollback) {
     if (rails.empty() || !options.logical_id ||
+        (options.native_probe &&
+         (!options.max_inflight_per_port || !options.peer_budget)) ||
+        (options.pool_enabled && !options.drain_batch) ||
         (options.pool_enabled && !options.send_jettys_per_rail))
         return {};
     if (options.probe_interval.count() < 0 ||
@@ -153,6 +157,10 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
         return {};
     auto impl = std::make_unique<Impl>();
     impl->options = std::move(options);
+    if (impl->options.param_error_invalidate_threshold)
+        impl->param_errors =
+            std::make_unique<ParamErrorEdgeTracker<DeclaredEdge>>(
+                impl->options.param_error_invalidate_threshold);
     auto fail = [&]() -> std::unique_ptr<Device> {
         if (impl->release() && rollback) {
             impl->stopping = true;
@@ -175,14 +183,15 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
         impl->lanes.emplace_back();
         impl->lanes.back().rail = std::move(rail);
         auto& lane = impl->lanes.back();
-        if (impl->options.native_probe)
-            lane.probe = std::make_unique<ProbeChannel>();
+        if (impl->options.native_probe && lane.rail.probe_enabled)
+            lane.probes.emplace_back(std::make_unique<ProbeChannel>());
         const auto members =
             impl->options.pool_enabled ? impl->options.send_jettys_per_rail : 0;
         impl->send_capacity +=
             members ? members : lane.rail.jetty.jfs_cfg.depth;
         if (!lane.create(members) ||
-            (lane.probe && !lane.probe->init(lane.rail, impl->options))) {
+            (!lane.probes.empty() &&
+             !lane.probes.front()->init(lane.rail, impl->options))) {
             return fail();
         }
     }
@@ -297,9 +306,17 @@ std::vector<Descriptor> Device::exportSegments(urma_target_seg_t* local) const {
         return true;
     };
     if (!local) {
-        for (auto& lane : impl_->lanes)
-            if (!lane.probe || !lane.probe->local || !add(lane.probe->local))
+        for (auto& lane : impl_->lanes) {
+            // Preserve the rail order even when only a subset publishes a probe
+            // area.
+            if (!lane.rail.probe_enabled) {
+                out.emplace_back();
+                continue;
+            }
+            if (lane.probes.empty() || !lane.probes.front()->local ||
+                !add(lane.probes.front()->local))
                 return {};
+        }
     } else {
         auto it = impl_->segments.find(local);
         if (it == impl_->segments.end() || it->second->closing ||

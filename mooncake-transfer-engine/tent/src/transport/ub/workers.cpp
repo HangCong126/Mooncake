@@ -175,7 +175,10 @@ Status UbWorkers::start() {
         }
     } catch (const std::exception& error) {
         accepting_.store(false, std::memory_order_release);
-        posting_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            posting_.store(false, std::memory_order_release);
+        }
         polling_.store(false, std::memory_order_release);
         timeout_scans_enabled_.store(false, std::memory_order_release);
         queue_cv_.notify_all();
@@ -198,13 +201,14 @@ Status UbWorkers::stop() {
     // Fence retry enqueue before draining the queues. A completion racing
     // with shutdown will turn its retry-pending slice into CANCELED instead of
     // leaving a new queue entry behind the drain pass.
-    posting_.store(false, std::memory_order_release);
     timeout_scans_enabled_.store(false, std::memory_order_release);
-    queue_cv_.notify_all();
 
     std::vector<PendingSlice> abandoned;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
+        // Synchronize with popPending's check and wait. Otherwise a worker
+        // can miss the stop notification and block the join below.
+        posting_.store(false, std::memory_order_release);
         for (auto& queue : queues_) {
             while (!queue.empty()) {
                 abandoned.push_back(std::move(queue.front()));
@@ -218,6 +222,7 @@ Status UbWorkers::stop() {
         reflow_after_ns_ = 0;
         queued_hint_.store(0, std::memory_order_relaxed);
     }
+    queue_cv_.notify_all();
     for (auto& pending : abandoned) {
         if (pending.slice) pending.slice->requestCancellation();
     }
@@ -1567,7 +1572,13 @@ void UbWorkers::handleCompletion(const Completion& completion,
                 rail_monitor_->recordError(inflight->path, now);
             if (traced)
                 inflight->pending.slice->noteRailRecorded(steadyNowNs());
-            if (endpoint_retirer_) endpoint_retirer_(inflight->endpoint);
+            // A physical path error already retired the failed RM member.
+            // Retiring the logical endpoint here invalidates sibling slices
+            // that acquired it before the CQE and have not yet posted.
+            if (endpoint_retirer_ &&
+                (!params_.reliable_device ||
+                 completion.category == CompletionCategory::ENDPOINT_ERROR))
+                endpoint_retirer_(inflight->endpoint);
             resolveInflight(inflight, FAILED, 0, true);
             break;
         case CompletionCategory::MEMORY_ERROR:

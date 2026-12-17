@@ -691,9 +691,15 @@ class Adapter final : public ub::UrmaAdapter {
             auto it = pending_.find(cr.user_ctx);
             if (it == pending_.end()) continue;
             auto& j = *it->second;
-            j.queue->ready.push_back({classify(cr.status), int(cr.status),
-                                      cr.user_ctx, cr.completion_len, j.id(),
-                                      false, unknown[i]});
+            // A provider contradiction is terminal even for reads. An
+            // ordinary local operation error can still use another rail.
+            const auto category =
+                unknown[i] && cr.status == URMA_CR_LOC_OPERATION_ERR
+                    ? ub::CompletionCategory::UNKNOWN_ERROR
+                    : classify(cr.status);
+            j.queue->ready.push_back({category, int(cr.status), cr.user_ctx,
+                                      cr.completion_len, j.id(), false,
+                                      unknown[i]});
             --j.pending;
             pending_.erase(it);
         }

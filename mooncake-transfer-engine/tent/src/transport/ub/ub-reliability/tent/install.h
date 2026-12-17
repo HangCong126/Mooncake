@@ -9,8 +9,44 @@
 #include <vector>
 
 #include "tent/transport/ub/params.h"
+#include "tent/transport/ub/urma_adapter.h"
 
 namespace mooncake::tent::ub {
+
+inline constexpr uint16_t kUrmaTransportModeRm = 0x1;
+inline constexpr uint16_t kUrmaTransportModeRc = 0x1 << 1;
+inline constexpr uint16_t kUrmaTransportModeUm = 0x1 << 2;
+inline constexpr uint16_t kUrmaTransportModeMask =
+    kUrmaTransportModeRm | kUrmaTransportModeRc | kUrmaTransportModeUm;
+inline constexpr uint8_t kUrmaMaxPriority = 15;
+inline constexpr size_t kUrmaPriorityCount = 16;
+inline constexpr uint8_t kUrmaTpTypeRtp = 0;
+inline constexpr uint8_t kUrmaTpTypeCtp = 1;
+inline constexpr uint32_t kUrmaTpTypeRtpMask = 1U << kUrmaTpTypeRtp;
+inline constexpr uint32_t kUrmaTpTypeCtpMask = 1U << kUrmaTpTypeCtp;
+
+// LocalSendProfile is derived only from trusted local provider capabilities.
+// bind_tp_type_mask is never accepted as a peer-supplied JFS configuration.
+struct LocalSendProfile {
+    uint16_t trans_mode = kUrmaTransportModeRm;
+    uint8_t priority = kUrmaMaxPriority;
+    uint32_t bind_tp_type_mask = 0;
+    DeviceCapabilities local_capabilities;
+};
+
+Status buildLocalSendProfile(const DeviceInfo&, int64_t, LocalSendProfile&);
+
+struct QueueDepths {
+    uint32_t jfc, jfr, jfs, probe;
+};
+QueueDepths queueDepths(const DeviceCapabilities& caps, uint32_t probe_depth);
+
+struct EidScope {
+    std::string key;
+    bool trusted{};
+};
+EidScope eidScopeForEid(const std::string& eid);
+bool sameEidScope(const std::string& a, const std::string& b);
 
 // Host-only deployment inputs. The device never reads Config or JSON.
 struct InstallPlan {
@@ -28,6 +64,9 @@ struct InstallPlan {
         cooldown_ms{1000}, stop_ms{1000};
     uint32_t sample_every{}, dump_limit{}, post_rejection_cap{8},
         peer_budget{4};
+    uint32_t max_inflight_per_port{1};
+    uint32_t param_error_invalidate_threshold{3};
+    uint32_t min_members{6}, max_creating_per_key{2};
     std::vector<std::string> probe_filter;
     struct PeerGraph {
         std::set<std::string> eids;
@@ -41,6 +80,7 @@ struct InstallPlan {
     std::vector<Port> ports;
     std::vector<DeviceInfo> selected;
     bool reliable() const { return pool || probe; }
+    bool probes(const DeviceInfo& device) const;
 };
 
 Status planInstallation(const Config& config, const UbParams& params,

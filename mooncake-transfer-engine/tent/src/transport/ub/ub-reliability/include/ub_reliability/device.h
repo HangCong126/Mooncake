@@ -7,6 +7,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <urma_api.h>
@@ -26,6 +27,8 @@ struct Rail {
     size_t topology_rank{};
     bool probe_enabled{true};
     uint32_t device_group{};  // EIDs sharing one native Jetty budget.
+    std::optional<uint8_t> probe_priority;
+    uint32_t probe_queue_depth{};  // Optional provider-specific JFC/JFS limit.
 };
 
 struct Options {
@@ -66,6 +69,9 @@ struct Options {
     uint32_t refill_extra{}, replacement_reserve{}, drain_batch{64};
     std::chrono::milliseconds refill_backoff_max{1000}, stop_timeout{0};
     uint32_t quarantine_budget{64}, tombstone_budget{1024};
+    uint32_t max_inflight_per_port{1};
+    // Zero disables parameter-error invalidation for undeclared paths.
+    uint32_t param_error_invalidate_threshold{};
 };
 
 enum class PathState {

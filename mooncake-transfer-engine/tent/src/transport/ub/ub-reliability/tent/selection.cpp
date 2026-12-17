@@ -7,10 +7,87 @@
 #include <cctype>
 #include <limits>
 #include <tuple>
+#include <unistd.h>
 
 #include "tent/transport/ub/device_selection.h"
 
 namespace mooncake::tent::ub {
+QueueDepths queueDepths(const DeviceCapabilities& caps, uint32_t probe_depth) {
+    // Discovery can omit a limit. Do not turn an unknown depth into a
+    // zero-depth request. The provider still validates every create call.
+    auto limit = [](uint32_t n, uint32_t cap) {
+        return cap ? std::min(n, cap) : n;
+    };
+    const JfcOptions cq;
+    const auto jfc = limit(cq.depth, caps.max_jfc_depth);
+    const auto jfr =
+        limit(std::min(cq.receiver_depth, jfc), caps.max_jfr_depth);
+    const auto jfs = limit(JettyOptions{}.depth, caps.max_jetty_depth);
+    // Match the independent RM probe queues. Some providers reject a
+    // depth-one send queue even though the probe posts one byte at a time.
+    const auto probe =
+        limit(limit(std::max(1024u, probe_depth), caps.max_jfc_depth),
+              caps.max_jetty_depth);
+    return {jfc, jfr, jfs, probe};
+}
+
+Status buildLocalSendProfile(const DeviceInfo& device, int64_t priority,
+                             LocalSendProfile& output) {
+    const auto& capabilities = device.capabilities;
+    if (priority < 0 || priority > kUrmaMaxPriority) {
+        return Status::InvalidArgument("URMA JFS priority must be in [0, 15]");
+    }
+    if ((capabilities.transport_modes &
+         static_cast<uint16_t>(~kUrmaTransportModeMask)) != 0 ||
+        (capabilities.transport_modes & kUrmaTransportModeRm) == 0) {
+        return Status::InvalidArgument(
+            "URMA device transport_modes must be valid and include RM");
+    }
+    // Some providers report rm_tp_cap=0 despite exposing CTP in the priority
+    // table.
+    uint8_t selected_priority = static_cast<uint8_t>(priority);
+    uint32_t bind_tp_type_mask =
+        capabilities
+            .priority_tp_type_masks[static_cast<size_t>(selected_priority)];
+    if ((bind_tp_type_mask & kUrmaTpTypeCtpMask) == 0) {
+        bool ctp_priority_found = false;
+        for (uint8_t candidate = 0; candidate < kUrmaPriorityCount;
+             ++candidate) {
+            const uint32_t candidate_mask =
+                capabilities.priority_tp_type_masks[candidate];
+            if ((candidate_mask & kUrmaTpTypeCtpMask) != 0) {
+                selected_priority = candidate;
+                bind_tp_type_mask = candidate_mask;
+                ctp_priority_found = true;
+                break;
+            }
+        }
+        if (!ctp_priority_found) {
+            return Status::InvalidArgument(
+                "URMA JFS priority does not support the remote CTP target");
+        }
+    }
+
+    LocalSendProfile profile;
+    profile.priority = selected_priority;
+    profile.bind_tp_type_mask = bind_tp_type_mask;
+    profile.local_capabilities = capabilities;
+    output = profile;
+    return Status::OK();
+}
+
+bool InstallPlan::probes(const DeviceInfo& device) const {
+    if (!probe) return false;
+    if (probe_filter.empty()) return true;
+    const auto short_name =
+        device.native_device_name + ":eid" + std::to_string(device.eid_index);
+    return std::any_of(
+        probe_filter.begin(), probe_filter.end(), [&](const auto& name) {
+            return name == device.native_device_name ||
+                   name == device.topology_name || name == short_name;
+        });
+}
+
 namespace {
 using Json = nlohmann::json;
 constexpr uint16_t kRm = 1;
@@ -43,11 +120,20 @@ std::string normalizeEid(std::string eid) {
     return eid;
 }
 
-// EID scope is the first two groups and the low byte of group three.
-bool sameScope(const std::string& a, const std::string& b) {
-    return a.compare(0, 10, b, 0, 10) == 0 && a.compare(12, 2, b, 12, 2) == 0;
+}  // namespace
+
+// The third group encodes the scope in its low byte.
+EidScope eidScopeForEid(const std::string& eid) {
+    if (!canonical(eid)) return {};
+    return {normalizeEid(eid.substr(0, 10) + eid.substr(12, 2)), true};
 }
 
+bool sameEidScope(const std::string& a, const std::string& b) {
+    const auto left = eidScopeForEid(a), right = eidScopeForEid(b);
+    return !left.trusted || !right.trusted || left.key == right.key;
+}
+
+namespace {
 Status readPorts(const Json& probe, InstallPlan& plan) {
     if (!probe.contains("local_ports") && !probe.contains("peers") &&
         !probe.contains("adjacency"))
@@ -124,6 +210,10 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
     auto send = cfg.value("send_pool", Json::object());
     p.pool = pool.value("enable", false);
     p.probe = probe.value("enabled", false);
+    if ((p.reliable() || cfg.contains("queue_budget") ||
+         cfg.contains("business_queue_budget")) &&
+        params.queue_budget < params.max_slices_per_task)
+        return invalid("queue_budget below max_slices_per_task");
     p.physical_only = cfg.value("physical_only", p.pool);
     if (p.reliable() && params.bonding.transport_mode != TransportMode::kRm)
         return invalid(
@@ -146,8 +236,7 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
         out = n.get<uint32_t>();
         return Status::OK();
     };
-    // Keep validating the legacy deployment schema even for fixed policies
-    // such as on-demand verification and a single standalone probe slot.
+    // Keep validating the legacy deployment schema for on-demand probes.
     auto protocol =
         cfg.value("bootstrap", Json::object()).value("protocol", "auto");
     if (protocol != "auto" && protocol != "v1" && protocol != "v2")
@@ -157,23 +246,32 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
     CHECK_STATUS(number(observable, "sample_every", p.sample_every, true));
     CHECK_STATUS(number(observable, "topology_dump_limit", p.dump_limit, true));
     uint32_t unused{};
-    CHECK_STATUS(number(send, "max_creating_per_key", unused));
+    CHECK_STATUS(number(send, "max_creating_per_key", p.max_creating_per_key));
     CHECK_STATUS(number(pool, "cooldown_ms", p.cooldown_ms));
     CHECK_STATUS(number(pool, "drain_flush_batch", p.drain_batch));
     CHECK_STATUS(number(pool, "stop_timeout_ms", p.stop_ms));
     CHECK_STATUS(number(probe, "source_page_size", p.source_page_size, true));
+    if (p.probe && p.source_page_size) {
+        const auto page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0 || p.source_page_size % page)
+            return invalid(
+                "probe/source_page_size must be a multiple of the system page "
+                "size");
+    }
     for (auto k : {"drain_quarantine_threshold", "retire_timeout_ms"})
         CHECK_STATUS(number(pool, k, unused));
     for (auto k : {"business_fault_grace_ms", "area_reimport_threshold",
                    "credit_reserve"})
         CHECK_STATUS(number(probe, k, unused, true));
-    for (auto k : {"failure_threshold", "max_inflight_per_port",
-                   "max_retired_generations_per_port"})
+    for (auto k : {"failure_threshold", "max_retired_generations_per_port"})
         CHECK_STATUS(number(probe, k, unused));
     CHECK_STATUS(number(probe, "post_rejection_cap", p.post_rejection_cap));
     CHECK_STATUS(number(probe, "peer_budget", p.peer_budget));
+    CHECK_STATUS(
+        number(probe, "max_inflight_per_port", p.max_inflight_per_port));
     CHECK_STATUS(number(probe.value("adjacency_policy", Json::object()),
-                        "param_error_invalidate_threshold", unused, true));
+                        "param_error_invalidate_threshold",
+                        p.param_error_invalidate_threshold, true));
     const auto test = probe.value("test", Json::object());
     CHECK_STATUS(number(test, "interval_ms", unused));
     if (test.value("periodic_all", false) || !test.value("apply_health", true))
@@ -203,7 +301,8 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
         cfg.value("jetty_reuse", Json::object()).value("enable", false);
     if (p.jetty_reuse && params.bonding.transport_mode != TransportMode::kRm)
         return invalid("jetty_reuse requires RM");
-    if (p.pool) {
+    // Validate explicitly supplied values even when the pool is dormant.
+    {
         const auto budget = cfg.value("native_budget", Json::object());
         CHECK_STATUS(number(cfg, "max_target_jetties_per_node", p.max_targets));
         CHECK_STATUS(
@@ -216,7 +315,8 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
         CHECK_STATUS(number(cfg, "quarantine_budget", p.quarantine_budget));
         CHECK_STATUS(number(cfg, "tombstone_budget", p.tombstone_budget));
         auto renamed = [&](const char* key, const char* old, uint32_t& val) {
-            if (pool.contains(key) && send.contains(old))
+            if (pool.contains(key) && send.contains(old) &&
+                pool.at(key) != send.at(old))
                 return invalid(std::string("duplicate pool setting ") + key);
             return send.contains(old) ? number(send, old, val)
                                       : number(pool, key, val);
@@ -225,11 +325,20 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
                              p.members));
         p.refill_extra = p.members;
         CHECK_STATUS(
-            number(pool, "business_refill_extra_size", p.refill_extra));
-        uint32_t minimum = p.members, maximum = p.members;
-        CHECK_STATUS(number(pool, "business_min_size", minimum));
+            number(pool, "business_refill_extra_size", p.refill_extra, true));
+        p.min_members = p.members;
+        if (cfg.contains("jetty_per_endpoint") &&
+            (p.pool || pool.contains("business_min_size")))
+            p.min_members = params.jetty_per_endpoint;
+        CHECK_STATUS(number(pool, "business_min_size", p.min_members));
+        if (cfg.contains("jetty_per_endpoint") &&
+            pool.contains("business_min_size") &&
+            p.min_members != params.jetty_per_endpoint)
+            return invalid(
+                "business_min_size conflicts with jetty_per_endpoint");
+        uint32_t maximum = p.members;
         CHECK_STATUS(number(pool, "business_max_size", maximum));
-        if (p.members < minimum || p.members > maximum)
+        if (p.pool && (p.members < p.min_members || p.members > maximum))
             return invalid("business_desired_serving outside pool limits");
         uint32_t initial = p.members;
         CHECK_STATUS(number(pool, "business_initial_size", initial));
@@ -240,6 +349,12 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
                 "jetty_pool requires initial_size equal to desired_serving in "
                 "[1,65535]");
     }
+    if (!probe.value("stop_on_recovery", true) || probe.contains("target_map"))
+        return invalid("invalid probe recovery or obsolete target_map");
+    uint32_t successes = 1;
+    CHECK_STATUS(number(probe, "recover_success_threshold", successes));
+    if (successes != 1)
+        return invalid("probe recovery requires a single success");
     if (p.probe) {
         // In automatic discovery the old "pool" default resolved to a
         // standalone probe provider with a dedicated completion queue.
@@ -251,8 +366,6 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
             return invalid(
                 "probe requires provider=standalone and jfc_mode=dedicated");
         CHECK_STATUS(number(probe, "jfc_depth", p.probe_depth));
-        uint32_t successes = 1;
-        CHECK_STATUS(number(probe, "recover_success_threshold", successes));
         const auto hs = probe.value("handshake", Json::object());
         CHECK_STATUS(number(hs, "refresh_interval_ms", p.refresh_ms));
         CHECK_STATUS(number(hs, "retry_backoff_ms", p.retry_ms));
@@ -266,10 +379,7 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
         if (p.refresh_ms < 1000 || p.refresh_ms > 600000 || p.retry_ms < 100 ||
             p.retry_ms > 60000)
             return invalid("invalid probe handshake interval");
-        if (!probe.value("stop_on_recovery", true) || successes != 1 ||
-            p.probe_depth < 8 || probe.contains("target_map"))
-            return invalid(
-                "invalid probe recovery, JFC depth or obsolete target_map");
+        if (p.probe_depth < 8) return invalid("invalid probe JFC depth");
         CHECK_STATUS(number(probe, "interval_ms", p.interval_ms));
         CHECK_STATUS(number(probe, "timeout_ms", p.timeout_ms));
         CHECK_STATUS(number(probe, "backoff_max_ms", p.backoff_ms));
@@ -371,7 +481,7 @@ Status selectPorts(const Json& cfg, const UbParams& params,
             if (p.declared_scope) {
                 const auto local = normalizeEid(found->eid);
                 for (const auto& remote : port.remote_eids)
-                    if (!sameScope(local, remote))
+                    if (!sameEidScope(local, remote))
                         return invalid("probe/adjacency crosses EID scope: " +
                                        port.bind + " -> " + remote);
             }
@@ -405,27 +515,33 @@ Status selectPorts(const Json& cfg, const UbParams& params,
     if (p.pool && p.selected.size() > p.max_targets)
         return invalid(
             "max_target_jetties_per_node below number of physical ports");
-    std::map<std::string, uint64_t> per_device;
+    if (p.probe && std::none_of(p.selected.begin(), p.selected.end(),
+                                [&](const auto& d) { return p.probes(d); }))
+        return Status::DeviceNotFound(
+            "No selected physical device matches probe/device_filter");
+    std::map<std::string, uint64_t> per_device, probes;
     for (const auto& d : p.selected) {
         const auto& caps = d.capabilities;
         if (params.bonding.transport_mode == TransportMode::kRm &&
             !(caps.transport_modes & kRm))
             return invalid("missing RM capability on " + d.native_device_name);
         if (!p.reliable()) continue;
+        LocalSendProfile profile;
+        CHECK_STATUS(
+            buildLocalSendProfile(d, JettyOptions{}.priority, profile));
         const auto count = ++per_device[d.native_device_path];
-        const auto needed =
-            count * (1u + (p.pool ? p.members : 0u) + unsigned(p.probe));
+        auto& channels = probes[d.native_device_path];
+        if (p.probes(d)) channels += p.max_inflight_per_port;
+        const auto needed = count * (1u + (p.pool ? p.members : 0u)) + channels;
         const auto budget = p.max_jettys ? p.max_jettys : caps.max_jetty;
         if (budget > caps.max_jetty ||
             needed + (p.pool ? p.replacement_reserve : 0u) > budget)
             return invalid("insufficient native_budget for " +
                            d.native_device_name);
-        if (p.pool && caps.max_jfc_depth <= p.credit_reserve)
+        if (p.pool && queueDepths(caps, p.probe_depth).jfc <= p.credit_reserve)
             return invalid("no JFC credits left for business WRs");
-        if (!caps.max_jetty_depth ||
-            caps.max_jfc < count * (1u + unsigned(p.probe)) ||
-            !caps.max_jfc_depth || !caps.max_jfr_depth || !caps.max_send_sge ||
-            !caps.max_remote_sge)
+        if (caps.max_jfc < count + channels || !caps.max_recv_sge ||
+            !caps.max_send_sge || !caps.max_remote_sge)
             return invalid("insufficient Jetty/JFC/JFR or SGE capacity on " +
                            d.native_device_name);
     }

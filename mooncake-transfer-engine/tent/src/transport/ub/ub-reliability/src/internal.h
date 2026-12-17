@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include "edge_invalid_tracker.h"
+#include <array>
+#include <algorithm>
+#include <tuple>
 #include "ub_reliability/device.h"
 
 #include <cstdlib>
@@ -32,6 +36,19 @@ struct TargetLoad {
     uint64_t wrs{}, bytes{};
 };
 
+// The declared topology identifies a connection by local rail and remote
+// EID. Rebinding a Jetty must not reset an invalidated connection.
+struct DeclaredEdge {
+    PathId local;
+    std::array<uint8_t, 16> remote;
+    bool valid() const { return local != 0; }
+    bool operator<(const DeclaredEdge& other) const {
+        return std::tie(local, remote) < std::tie(other.local, other.remote);
+    }
+};
+
+enum class ProbePost { kStarted, kRetry, kRejected };
+
 struct Edge {
     std::shared_ptr<TargetLoad> load;
     Peer peer;
@@ -41,6 +58,8 @@ struct Edge {
     Clock::time_point next{}, forget_after{};
     uint64_t wrs{}, bytes{};
     double bandwidth{-1};
+    void reject(ProbePost result, Clock::time_point now,
+                const Options& options);
     void observe(urma_cr_status_t status, Clock::time_point now,
                  const Options& options);
 };
@@ -53,13 +72,16 @@ struct Lane {
     urma_jfr_t* jfr{};
     std::vector<SendSlot> slots;
     size_t cursor{};
+    size_t drain_cursor{};
     size_t idle{}, retired{}, quarantined{}, desired{}, serving{};
     Clock::time_point refill_at{};
     std::chrono::milliseconds backoff{};
     bool needsRefill() const { return retired || serving < desired; }
     bool service_edges{};
     std::vector<std::shared_ptr<Edge>> edges;
-    std::unique_ptr<ProbeChannel> probe;
+    // Slot zero publishes the receive area. Extra send channels are lazy.
+    std::vector<std::unique_ptr<ProbeChannel>> probes;
+    bool probing() const;
     std::shared_ptr<Edge> edgeFor(const Peer& peer);
 
     bool eligible{true};
@@ -93,8 +115,8 @@ struct ProbeChannel {
     urma_jfs_wr_t wr{};
 
     bool init(const Rail& rail, const Options& opts);
-    bool start(const std::shared_ptr<Edge>& path, Clock::time_point now,
-               const Options& options);
+    ProbePost start(const std::shared_ptr<Edge>& path, Clock::time_point now,
+                    const Options& options, urma_target_seg_t* source);
     void poll(Clock::time_point now, const Options& options, bool stopping);
     int releaseRemote();
     int release();
@@ -131,6 +153,7 @@ struct Target : Mapping<urma_target_jetty_t> {
 };
 
 struct Pending : std::enable_shared_from_this<Pending> {
+    bool rejected{};
     bool receive{}, via_jfr{}, notify{}, done{}, routed{}, failed{}, unknown{};
     size_t route{};
     size_t slot{};
@@ -151,12 +174,26 @@ struct Pending : std::enable_shared_from_this<Pending> {
 struct Device::Impl final : PooledHost, PooledLanePool {
     mutable std::mutex lock;
     Options options;
+    std::unique_ptr<ParamErrorEdgeTracker<DeclaredEdge>> param_errors;
+    static DeclaredEdge key(PathId local, const Edge& edge) {
+        DeclaredEdge result{local, {}};
+        const auto& bytes = edge.peer.jetty.jetty_id.eid.raw;
+        static_assert(sizeof(bytes) == sizeof(result.remote));
+        std::copy_n(bytes, result.remote.size(), result.remote.begin());
+        return result;
+    }
+    bool blocked(PathId local, const Edge& edge) const {
+        return edge.isolated ||
+               (param_errors && param_errors->invalid(key(local, edge)));
+    }
+
     std::vector<Lane> lanes;
     size_t active{};
     bool needs_peer_confirmation{};
     bool ordered{}, stopping{}, closed{};
     uint64_t peer_epoch{}, sequence{};
     size_t rotation{};
+    size_t probe_cursor{};
     // Valid only while chain() holds the device lock.
     const std::vector<uint8_t>* posting_ranks{};
     size_t send_capacity{};
@@ -188,6 +225,7 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     int chain(Wr* wr, Wr** bad, bool via_jfr,
               const std::vector<uint8_t>* ranks = nullptr);
     void fault(size_t index);
+    int pollLane(size_t index);
     void progress();
     void maintain();
     void repair(Lane& lane);

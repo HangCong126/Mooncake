@@ -15,6 +15,7 @@
 #ifndef TENT_TRANSPORT_UB_URMA_ADAPTER_H_
 #define TENT_TRANSPORT_UB_URMA_ADAPTER_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -42,6 +43,9 @@ struct DeviceCapabilities {
     uint32_t max_write_size = 0;
     uint32_t feature_flags = 0;
     uint16_t transport_modes = 0;
+    uint32_t max_recv_sge = 0;
+    uint32_t rm_tp_cap = 0;
+    std::array<uint32_t, 16> priority_tp_type_masks{};
 };
 
 // One DeviceInfo represents one native URMA device/EID pair. A native device
