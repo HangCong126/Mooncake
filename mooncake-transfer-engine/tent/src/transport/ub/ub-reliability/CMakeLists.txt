@@ -11,11 +11,16 @@ set(UB_RELIABILITY_CORE_TARGET ub_reliability_portable)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../ub-reliability-core/portable.cmake")
 target_include_directories(ub_reliability_portable PUBLIC include)
 
-option(UB_RELIABILITY_DEVICE "Build the URMA work request interface" ON)
+if(TARGET tent_xport_ub)
+  set(UB_RELIABILITY_DEVICE ON)
+else()
+  option(UB_RELIABILITY_DEVICE "Build the URMA work request interface" ON)
+endif()
 if(UB_RELIABILITY_DEVICE)
   find_path(
     UB_RELIABILITY_URMA_INCLUDE urma_api.h
-    HINTS ${URMA_INCLUDE_DIR} ${urma_INCLUDE_DIR} ${URMA_ROOT}
+    HINTS ${URMA_API_INCLUDE_DIR} ${URMA_INCLUDE_DIR} ${urma_INCLUDE_DIR}
+          ${URMA_ROOT}
     PATH_SUFFIXES include include/urma urma)
   if(NOT UB_RELIABILITY_URMA_INCLUDE)
     message(
@@ -74,8 +79,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
 endif()
 
-if(USE_TENT
-   AND USE_UB
-   AND TARGET ub_reliability_device)
+if(TARGET tent_xport_ub AND TARGET ub_reliability_device)
   add_subdirectory(tent)
 endif()

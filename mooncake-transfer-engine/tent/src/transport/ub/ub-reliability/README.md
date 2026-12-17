@@ -23,28 +23,55 @@ reliable adapter maps its token, segments and direction into one URMA WR.
 The device selects a physical rail. The adapter returns one logical completion
 to the originating JFC. Quiescence requires proof for every outstanding WR.
 
-Build the optional targets from the Mooncake root with the normal TENT
-dependencies and the following extra arguments.
+Build the TENT integration from the Mooncake root with the URMA SDK.
 
 ```sh
-module="$PWD/mooncake-transfer-engine/tent/src/transport/ub/ub-reliability"
 cmake -S . -B build -DUSE_TENT=ON -DUSE_UB=ON -DBUILD_UNIT_TESTS=ON \
-  -DURMA_ROOT=/path/to/umdk -DCMAKE_PROJECT_mooncake_INCLUDE="$module/tent/enable.cmake"
+  -DURMA_ROOT=/path/to/umdk
 cmake --build build --target ub_reliability_tent_test
 ctest --test-dir build -R '^ub_reliability_tent_test$' --output-on-failure
 ```
 
-Link `ub_reliability_tent` and pass `makeTentAdapter(logical, rails, options)`
-to the `UbTransport` constructor. See [the integration test](tent/adapter_test.cpp).
-The default TENT loader still uses its default provider. The caller initializes
-the SDK and supplies a matching NIC_UB topology entry, active physical contexts,
-RM queue settings and any health or drain callbacks. Use `transports/ub/trans_mode=RM`
-on both peers. The physical queue depths come from the rail configuration.
-The adapter supports polling, one logical context, and one-sided READ/WRITE.
-The peers must use the same adapter, SDK ABI, byte order and ordered path IDs.
-The V2 Jetty bootstrap contains the stable Jetty ID and the probe segment
-for each rail in the existing opaque field. Upgrade both peers together.
-The adapter enables native verification unless a host probe is supplied.
+The default TENT loader reads these settings at installation time. To
+enable both capabilities on physical RM ports, configure both peers with
+
+```json
+{
+  "transports": {
+    "ub": {
+      "enable": true,
+      "trans_mode": "rm",
+      "jetty_pool": {"enable": true},
+      "probe": {"enabled": true}
+    }
+  }
+}
+```
+
+UB defaults to disabled, RC and both capabilities off. The two RM switches
+are independent. `MC_URMA_TRANS_MODE` and `MC_URMA_JETTY_POOL_ENABLE`
+override JSON. Drain and reinstall before changing the settings.
+
+| Pool | Probe | Installed RM device |
+| --- | --- | --- |
+| Off | Off | Native adapter with normal bonding preference. |
+| On | Off | Physical RM rails with send pools and no probe traffic. |
+| Off | On | Physical RM rails using the advertised Jetty directly with dedicated verification queues on demand. |
+| On | On | Physical RM rails with send pools and dedicated verification queues on demand. |
+
+Pooling implies `physical_only=true`. An explicit `false` conflicts with it.
+For probe-only installs, use `device_filter` or declared physical ports when
+the default would pick bonding. Declared adjacency requires probing.
+The adapter uses standalone probes with a dedicated JFC. Unsupported
+provider and JFC combinations fail installation.
+
+[Installation](tent/install.cpp) keeps the physical contexts alive and exposes
+one logical NIC at the first selected topology entry. Both peers need
+compatible settings, SDK ABI, byte order and ordered rail IDs. The V2 Jetty
+bootstrap carries the stable Jetty IDs and, when enabled, probe segments.
+The adapter supports polling and one-sided READ/WRITE. See the
+[default loader tests](tent/install_test.cpp) and the
+[explicit adapter tests](tent/adapter_test.cpp).
 
 ## Build
 
@@ -137,7 +164,9 @@ exercise a live YLT peer or SPDK controller.
 
 ## Routing and send pools
 
-Each rail has one stable advertised Jetty for ordered traffic and a separate
+With pooling disabled, each rail posts directly through its advertised
+Jetty, subject to SQ depth and JFC credits. With pooling enabled, each rail
+has one stable advertised Jetty for ordered traffic and a separate
 pool of `send_jettys_per_rail` send Jettys (default 6). An unordered READ or
 WRITE leases one member exclusively until completion or a proven fence.
 All business queues share the rail's JFC budget. A retired member loses its
@@ -148,9 +177,9 @@ marker and an empty software send queue, or equivalent provider proof.
 Only then may it enter RESET and be deleted. The replacement has to be
 created successfully before the pool returns its credit.
 
-For every unordered WR, `choosePoolPath` passes the peer's usable paths to
+For every unordered WR, `chooseReadWritePath` passes the peer's usable paths to
 the core router. A candidate needs a healthy local rail, a non-isolated
-peer path, JFC space and a free member. Lower topology rank wins. Ties use
+peer path, JFC space and a free member or direct SQ credit. Lower topology rank wins. Ties use
 JFC and pool occupancy, in-flight WRs and bytes on the path, then smoothed
 bandwidth from completed transfers. Equivalent candidates rotate.
 

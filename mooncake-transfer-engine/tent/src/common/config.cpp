@@ -294,6 +294,18 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                      "transports/ub/bonding_level", "IODIE", "PORT");
     setBondingConfig(config, "MC_URMA_TRANS_MODE", "transports/ub/trans_mode",
                      "RC", "RM", "UM");
+    if (const char* raw = std::getenv("MC_URMA_JETTY_POOL_ENABLE");
+        raw && *raw) {
+        const auto flag = normalizeBondingToken(raw);
+        if (flag == "TRUE" || flag == "1" || flag == "ON" || flag == "YES")
+            config.set("transports/ub/jetty_pool/enable", true);
+        else if (flag == "FALSE" || flag == "0" || flag == "OFF" ||
+                 flag == "NO")
+            config.set("transports/ub/jetty_pool/enable", false);
+        else
+            return Status::InvalidArgument(
+                "Invalid MC_URMA_JETTY_POOL_ENABLE, expected true or false");
+    }
     setBoolConfig(config, "MC_UB_NUMA_AFFINITY_ENABLE",
                   "transports/ub/numa_affinity");
     setBoolConfig(config, "MC_UB_ELECTRICAL_NETWORK_ENABLE",

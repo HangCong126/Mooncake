@@ -30,6 +30,7 @@ DeviceInfo logicalNic() {
 
 std::shared_ptr<UrmaAdapter> reliableAdapter(
     ub_reliability::Options options = {}) {
+    options.native_probe = true;
     std::vector<ub_reliability::Rail> rails(2);
     uint32_t id = 0;
     for (auto& r : rails) {
@@ -262,7 +263,9 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
         fake::state.finish(0, 32);
         ASSERT_TRUE(a->poll(q, 2, early).ok());
         EXPECT_EQ(early.size(), 1u);
-        if (!early.empty()) EXPECT_EQ(early.front().token, wr.token);
+        if (!early.empty()) {
+            EXPECT_EQ(early.front().token, wr.token);
+        }
         fake::state.calls.clear();
     }
     // The second WR repeats a live TENT token.

@@ -39,8 +39,8 @@ struct Options {
     // queue. A timer or a successful modify-to-error is not such proof.
     std::function<bool(PathId, urma_jetty_t*, urma_jfr_t*, urma_jfc_t*)>
         drained;
-    // Publish a dedicated remote-write probe area. TENT enables this when no
-    // host probe is supplied. Native callers exchange probeSegments() in
+    // Publish a dedicated remote-write probe area. TENT selects this using
+    // transports/ub/probe/enabled. Native callers exchange probeSegments() in
     // the same rail order as jettyIds().
     bool native_probe{false};
     std::chrono::milliseconds probe_timeout{1000};
@@ -49,6 +49,8 @@ struct Options {
     // For independent, signalled reads and writes with unique cookies.
     // TENT matches tokens individually. Native callers retain FIFO by default.
     bool unordered_pool_completions{false};
+    // Probe-only RM sends directly through each rail's advertised Jetty.
+    bool pool_enabled{true};
     std::chrono::milliseconds refill_interval{50};
 };
 

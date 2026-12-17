@@ -111,7 +111,7 @@ struct Target : Mapping<urma_target_jetty_t> {
 };
 
 struct Pending : std::enable_shared_from_this<Pending> {
-    bool receive{}, via_jfr{}, notify{}, done{}, pooled{}, failed{};
+    bool receive{}, via_jfr{}, notify{}, done{}, routed{}, failed{};
     size_t slot{};
     size_t index{};
     AttemptToken token{};
@@ -137,7 +137,7 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     uint64_t peer_epoch{}, sequence{};
     size_t rotation{};
     size_t send_capacity{};
-    size_t pooled_pending{}, failed_pending{};
+    size_t routed_pending{}, failed_pending{};
     PooledReliability engine;
 
     std::unordered_map<urma_target_seg_t*, std::shared_ptr<Segment>> segments;
@@ -151,9 +151,9 @@ struct Device::Impl final : PooledHost, PooledLanePool {
                bool remote, uint64_t& total);
     int prepare(Pending& p, const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx);
     std::optional<size_t> selectPath(bool peer_handshake) const;
-    int choosePoolPath(const Target& target, size_t start,
-                       const std::vector<size_t>& rejected,
-                       size_t& index) const;
+    int chooseReadWritePath(const Target& target, size_t start,
+                            const std::vector<size_t>& rejected,
+                            size_t& index) const;
     void failAttempt(Pending& p, bool verify);
     void servicePaths(Clock::time_point now);
     int submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx, bool via_jfr);

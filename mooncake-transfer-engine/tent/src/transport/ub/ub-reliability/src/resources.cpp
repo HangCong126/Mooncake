@@ -138,7 +138,8 @@ Device::Device(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 std::unique_ptr<Device> Device::create(std::vector<Rail> rails,
                                        Options options) {
-    if (rails.empty() || !options.logical_id || !options.send_jettys_per_rail)
+    if (rails.empty() || !options.logical_id ||
+        (options.pool_enabled && !options.send_jettys_per_rail))
         return {};
     if (options.probe_interval.count() < 0 ||
         options.probe_timeout.count() <= 0 ||
@@ -163,8 +164,11 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails,
         auto& lane = impl->lanes.back();
         if (impl->options.native_probe)
             lane.probe = std::make_unique<ProbeChannel>();
-        impl->send_capacity += impl->options.send_jettys_per_rail;
-        if (!lane.create(impl->options.send_jettys_per_rail) ||
+        const auto members =
+            impl->options.pool_enabled ? impl->options.send_jettys_per_rail : 0;
+        impl->send_capacity +=
+            members ? members : lane.rail.jetty.jfs_cfg.depth;
+        if (!lane.create(members) ||
             (lane.probe && !lane.probe->init(lane.rail))) {
             impl->release();
             return {};

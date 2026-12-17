@@ -1918,6 +1918,16 @@ class RealUrmaAdapter final : public UrmaAdapter {
 
 }  // namespace
 
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr& ctx) {
+    auto real = std::dynamic_pointer_cast<RealContext>(ctx);
+    if (!real || real->isBondingDevice() ||
+        real->transportMode() != TransportMode::kRm)
+        return {};
+    return std::shared_ptr<urma_context_t>(ctx, real->native());
+}
+#endif
+
 std::shared_ptr<UrmaAdapter> createDefaultUrmaAdapter() {
 #if defined(TENT_UB_MOCK_ADAPTER) && TENT_UB_MOCK_ADAPTER
     // Test-only builds (USE_UB_MOCK=ON): MC_TENT_UB_MOCK=1 selects the

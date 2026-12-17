@@ -35,6 +35,7 @@
 #include "tent/transport/ub/slice.h"
 #include "tent/transport/ub/urma_adapter.h"
 #include "tent/transport/ub/workers.h"
+#include "ub-reliability/tent/install.h"
 
 namespace mooncake::tent {
 namespace {
@@ -144,6 +145,16 @@ struct UbTransport::Impl {
 
         std::vector<ub::DeviceInfo> discovered;
         status = adapter->discoverDevices(discovered);
+        if (!status.ok()) return failInstall(status);
+
+        std::set<std::string> topology_names;
+        for (size_t id = 0; id < local_topology->getNicCount(); ++id) {
+            const auto* nic = local_topology->getNicEntry(static_cast<int>(id));
+            if (nic && nic->type == Topology::NIC_UB)
+                topology_names.insert(nic->name);
+        }
+        status = reliability.install(*conf, params, topology_names, discovered,
+                                     adapter);
         if (!status.ok()) return failInstall(status);
 
         const bool explicit_filter = !params.device_filter.empty();
@@ -437,7 +448,7 @@ struct UbTransport::Impl {
         rails.reset();
         quota.reset();
         if (adapter_initialized && adapter) {
-            auto status = adapter->shutdown();
+            auto status = reliability.release(adapter);
             if (!status.ok()) {
                 // A failed provider shutdown remains an initialized adapter
                 // for lifecycle purposes. Do not permit reinstall or discard
@@ -619,6 +630,7 @@ struct UbTransport::Impl {
     // lifecycle state; each component guards its own internals.
     mutable std::shared_mutex lifecycle_mutex;
     std::shared_ptr<ub::UrmaAdapter> adapter;
+    ub::ReliabilityBinding reliability;
     bool adapter_initialized{false};
     bool callback_installed{false};
     std::atomic<bool> installed{false};

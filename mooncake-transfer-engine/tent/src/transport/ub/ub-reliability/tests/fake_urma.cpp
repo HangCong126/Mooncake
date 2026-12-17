@@ -24,6 +24,9 @@ void State::finish(size_t i, uint32_t bytes, urma_cr_status_t status) {
 using fake::state;
 
 namespace {
+uint32_t railId(const urma_context_t* ctx) {
+    return ctx->dev ? ctx->eid.raw[15] - 1 : ctx->eid_index;
+}
 template <class T>
 T* make(urma_context_t* ctx) {
     auto* p = new T{};
@@ -57,11 +60,12 @@ urma_jfr_t* urma_create_jfr(urma_context_t* ctx, urma_jfr_cfg_t* cfg) {
     return p;
 }
 urma_jetty_t* urma_create_jetty(urma_context_t* ctx, urma_jetty_cfg_t* cfg) {
-    if (state.fail_create == int(ctx->eid_index) || !cfg->shared.jfr ||
+    if (state.fail_create == int(railId(ctx)) || !cfg->shared.jfr ||
         !cfg->shared.jfc || cfg->shared.jfc != cfg->jfs_cfg.jfc)
         return nullptr;
     auto* p = make<urma_jetty_t>(ctx);
     p->jetty_id.id = ++state.next_id;
+    p->jetty_id.eid = ctx->eid;
     state.send_cq[p] = cfg->jfs_cfg.jfc;
     return p;
 }
@@ -110,11 +114,12 @@ urma_target_jetty_t* urma_import_jetty(urma_context_t* ctx, urma_rjetty_t* peer,
 }
 int urma_unimport_jetty(urma_target_jetty_t* p) { return drop(p); }
 urma_target_seg_t* urma_register_seg(urma_context_t* ctx, urma_seg_cfg_t* cfg) {
-    if (state.fail_registration == int(ctx->eid_index)) return nullptr;
+    if (state.fail_registration == int(railId(ctx))) return nullptr;
     auto* p = make<urma_target_seg_t>(ctx);
     p->seg.ubva.va = cfg->va;
     p->seg.len = cfg->len;
-    p->seg.token_id = ctx->eid_index;
+    p->seg.token_id = railId(ctx);
+    p->seg.ubva.eid = ctx->eid;
     return p;
 }
 int urma_unregister_seg(urma_target_seg_t* p) { return drop(p); }
@@ -129,7 +134,7 @@ int urma_unimport_seg(urma_target_seg_t* p) { return drop(p); }
 
 int urma_post_jetty_send_wr(urma_jetty_t* q, urma_jfs_wr_t* wr,
                             urma_jfs_wr_t** bad) {
-    state.calls.push_back({q->urma_ctx->eid_index,
+    state.calls.push_back({railId(q->urma_ctx),
                            wr->user_ctx,
                            *wr,
                            {},
@@ -151,7 +156,7 @@ int urma_post_jetty_send_wr(urma_jetty_t* q, urma_jfs_wr_t* wr,
 }
 int urma_post_jetty_recv_wr(urma_jetty_t* q, urma_jfr_wr_t* wr,
                             urma_jfr_wr_t** bad) {
-    state.calls.push_back({q->urma_ctx->eid_index,
+    state.calls.push_back({railId(q->urma_ctx),
                            wr->user_ctx,
                            {},
                            *wr,
@@ -162,7 +167,7 @@ int urma_post_jetty_recv_wr(urma_jetty_t* q, urma_jfr_wr_t* wr,
     return submit(wr, bad);
 }
 int urma_post_jfr_wr(urma_jfr_t* q, urma_jfr_wr_t* wr, urma_jfr_wr_t** bad) {
-    state.calls.push_back({q->urma_ctx->eid_index,
+    state.calls.push_back({railId(q->urma_ctx),
                            wr->user_ctx,
                            {},
                            *wr,

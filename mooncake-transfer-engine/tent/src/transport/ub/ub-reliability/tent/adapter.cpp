@@ -175,6 +175,38 @@ class Adapter final : public ub::UrmaAdapter {
     ub::DeviceInfo info_;
     std::vector<Rail> rails_;
     Options options_;
+    std::vector<std::vector<std::string>> adjacent_;
+
+    // Map both descriptors to the same declared remote EID before import.
+    template <typename T, typename Eid>
+    bool alignPeer(std::vector<T>& values, Eid get) const {
+        if (adjacent_.empty()) return true;
+        if (adjacent_.size() != values.size()) return false;
+        auto original = values;
+        for (size_t i = 0; i < values.size(); ++i) {
+            bool matched = false;
+            for (const auto& expected : adjacent_[i]) {
+                for (const auto& v : original) {
+                    char text[40]{};
+                    auto eid = get(v);
+                    constexpr char hex[] = "0123456789abcdef";
+                    size_t pos = 0;
+                    for (size_t k = 0; k < sizeof(eid.raw); ++k) {
+                        if (k && !(k % 2)) text[pos++] = ':';
+                        text[pos++] = hex[eid.raw[k] >> 4];
+                        text[pos++] = hex[eid.raw[k] & 15];
+                    }
+                    if (expected != text) continue;
+                    values[i] = v;
+                    matched = true;
+                    break;
+                }
+                if (matched) break;
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
     std::shared_ptr<Context> context_;
     std::mutex mutex_;
     uint32_t next_id_{};
@@ -189,10 +221,12 @@ class Adapter final : public ub::UrmaAdapter {
     }
 
    public:
-    Adapter(ub::DeviceInfo info, std::vector<Rail> rails, Options options)
+    Adapter(ub::DeviceInfo info, std::vector<Rail> rails, Options options,
+            std::vector<std::vector<std::string>> adjacent)
         : info_(std::move(info)),
           rails_(std::move(rails)),
-          options_(std::move(options)) {}
+          options_(std::move(options)),
+          adjacent_(std::move(adjacent)) {}
 
     bool available() const noexcept override {
         return !rails_.empty() && info_.active &&
@@ -220,7 +254,7 @@ class Adapter final : public ub::UrmaAdapter {
             return invalid();
         auto ctx = std::make_shared<Context>();
         ctx->info = info_;
-        options_.native_probe = !options_.probe;
+        if (options_.probe) options_.native_probe = false;
         options_.unordered_pool_completions = true;
         // 1113 WorkRequest has no deadline field. Start the physical
         // deadline only when the WR actually reaches the provider.
@@ -296,6 +330,8 @@ class Adapter final : public ub::UrmaAdapter {
             desc.urma_api_version != nativeApiVersion() ||
             desc.urma_abi_size != nativeSegmentDescriptorSize() ||
             !decode(rails_, desc.hex, kSegmentV1, values))
+            return invalid();
+        if (!alignPeer(values, [](const auto& v) { return v.ubva.eid; }))
             return invalid();
         std::vector<RemoteSegment> remote(values.size());
         for (size_t i = 0; i < remote.size(); ++i) {
@@ -381,6 +417,8 @@ class Adapter final : public ub::UrmaAdapter {
         if (!j || j->target ||
             remote.transport_mode != ub::TransportMode::kRm ||
             !decode(rails_, remote.context, kJettyV2, ids))
+            return invalid();
+        if (!alignPeer(ids, [](const auto& v) { return v.id.eid; }))
             return invalid();
         std::vector<Peer> peers(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -574,8 +612,9 @@ class Adapter final : public ub::UrmaAdapter {
 }  // namespace
 
 std::shared_ptr<tent::ub::UrmaAdapter> makeTentAdapter(
-    tent::ub::DeviceInfo logical, std::vector<Rail> rails, Options options) {
+    tent::ub::DeviceInfo logical, std::vector<Rail> rails, Options options,
+    std::vector<std::vector<std::string>> adjacent) {
     return std::make_shared<Adapter>(std::move(logical), std::move(rails),
-                                     std::move(options));
+                                     std::move(options), std::move(adjacent));
 }
 }  // namespace mooncake::ub_reliability

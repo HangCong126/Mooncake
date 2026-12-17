@@ -81,16 +81,18 @@ void Device::Impl::failAttempt(Pending& p, bool verify) {
     if (p.failed) return;
     p.failed = true;
     auto& lane = lanes[p.index];
-    if (!p.pooled) {
+    if (!p.routed) {
         // The ordered Jetty is visible to the peer and cannot be replaced
         // without a handshake. Retain the ordered connection drain protocol.
         fault(p.index);
         return;
     }
     ++failed_pending;
-    ++lane.retired;
-    lane.slots[p.slot].retired = true;
-    lane.slots[p.slot].beginFlush();
+    if (p.slot) {
+        ++lane.retired;
+        lane.slots[p.slot].retired = true;
+        lane.slots[p.slot].beginFlush();
+    }
     if (stopping || !verify || (!options.probe && !lane.probe)) return;
     auto& e = *p.target->edges[p.index];
     if (e.verify || e.isolated) return;
@@ -143,8 +145,9 @@ void Device::Impl::servicePaths(Time now) {
         auto& p = *it->second;
         ++it;
         auto& l = lanes[p.index];
-        if (!p.pooled || !p.failed) continue;
+        if (!p.routed || !p.failed) continue;
         auto& slot = l.slots[p.slot];
+        if (!slot.retired) continue;
         slot.beginFlush();
         if (!slot.drainSq()) {
             if (!options.drained ||

@@ -51,7 +51,8 @@ struct Fixture {
     urma_cr_t out[8]{};
 
     Fixture(int timeout_ms = 0, int slots = 1,
-            std::vector<Rail> paths = rails(), bool native = false) {
+            std::vector<Rail> paths = rails(), bool native = false,
+            bool pool = true) {
         CHECK(!state.live);
         state = {};
         Options options;
@@ -60,6 +61,7 @@ struct Fixture {
         options.send_timeout = std::chrono::milliseconds(timeout_ms);
         options.probe_interval = std::chrono::milliseconds(0);
         options.native_probe = native;
+        options.pool_enabled = pool;
         options.refill_interval = std::chrono::milliseconds(0);
         if (!native)
             options.probe = [&](PathId) {
@@ -658,9 +660,29 @@ void testRollback() {
     state.reject = EAGAIN;
     CHECK(f.post() == EAGAIN && f.bad == &f.send && state.calls.size() == 1);
 }
+
+void testProbeWithoutPool() {
+    auto single = rails();
+    single.resize(1);
+    Fixture f(0, 2, single, true, false);
+    f.write();
+    CHECK(!f.post() && !f.post() &&
+          state.calls[0].jetty == state.calls[1].jetty);
+    state.finish(0, 0, URMA_CR_LOC_ACCESS_ERR);
+    state.finish(1);
+    CHECK(f.poll() == 2 && state.calls.size() == 3);
+    state.finish(2, 1, URMA_CR_ACK_TIMEOUT_ERR);
+    CHECK(!f.poll() && f.post() == ENETDOWN);
+    state.finish(3, 1);
+    CHECK(!f.poll() && !f.post());
+    state.finish(4);
+    CHECK(f.poll() == 1);
+}
+
 }  // namespace
 
 int main() {
+    testProbeWithoutPool();
     testLiveRoutingAndExclusiveLeases();
     testBusinessFailureRequestsVerification();
     testNativeProbe(URMA_CR_SUCCESS);

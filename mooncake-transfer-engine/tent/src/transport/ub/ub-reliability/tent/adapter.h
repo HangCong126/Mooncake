@@ -12,7 +12,7 @@ namespace mooncake::ub_reliability {
 // supplies an existing NIC_UB topology entry and verified physical RM rails.
 // Both peers must supply the same ordered path IDs. One adapter per transport.
 std::shared_ptr<tent::ub::UrmaAdapter> makeTentAdapter(
-    tent::ub::DeviceInfo logical, std::vector<Rail> rails,
-    Options options = {});
+    tent::ub::DeviceInfo logical, std::vector<Rail> rails, Options options = {},
+    std::vector<std::vector<std::string>> adjacent = {});
 
 }  // namespace mooncake::ub_reliability
