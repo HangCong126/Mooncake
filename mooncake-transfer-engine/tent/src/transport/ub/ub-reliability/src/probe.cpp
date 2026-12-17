@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unistd.h>
 
 namespace mooncake::ub_reliability {
 namespace {
@@ -14,8 +15,8 @@ static_assert(URMA_CR_LOC_ACCESS_ERR == 4 && URMA_CR_ACK_TIMEOUT_ERR == 9);
 bool samePeer(const Peer& a, const Peer& b) {
     const auto& x = a.jetty.jetty_id;
     const auto& y = b.jetty.jetty_id;
-    return a.token.token == b.token.token && x.id == y.id &&
-           x.uasid == y.uasid &&
+    return a.incarnation == b.incarnation && a.token.token == b.token.token &&
+           x.id == y.id && x.uasid == y.uasid &&
            std::memcmp(x.eid.raw, y.eid.raw, sizeof(x.eid.raw)) == 0 &&
            a.probe_segment.ubva.va == b.probe_segment.ubva.va &&
            a.probe_segment.token_id == b.probe_segment.token_id;
@@ -54,27 +55,62 @@ std::shared_ptr<Edge> Lane::edgeFor(const Peer& peer) {
         }
     auto e = std::make_shared<Edge>();
     e->peer = peer;
+    e->load = std::make_shared<TargetLoad>();
     edges.push_back(e);
     return e;
 }
 
-void Lane::refill(Time now, std::chrono::milliseconds interval) {
-    for (size_t i = 1; i < slots.size(); ++i) {
+// Slots keep their native ID and generation until the provider confirms
+// destruction. An outstanding WR keeps its original index through refill.
+void Device::Impl::refill(Lane& lane, Time now) {
+    auto& slots = lane.slots;
+    size_t batch = options.drain_batch;
+    for (size_t i = 1; i < slots.size() && batch; ++i) {
         auto& s = slots[i];
-        if (!s.retired || s.outstanding || now < s.refill_at) continue;
-        // A terminal CQE or verified fence has released the only owner.
-        // Never advertise this slot as idle until both native calls succeed.
-        if (!s.destroyRetired()) continue;
-        s.refill_at = now + interval;
-        auto cfg = rail.jetty;
-        cfg.id = 0;
-        if (auto* replacement = urma_create_jetty(rail.context.get(), &cfg)) {
-            s = SendSlot{replacement};
-            ++idle;
-            --retired;
+        if (!s.retired || s.outstanding) continue;
+        --batch;
+        if (!s.destroyRetired()) {
+            if (s.fenced && !s.quarantined) {
+                s.quarantined = true;
+                ++lane.quarantined;
+            }
+            continue;
         }
-        break;  // Bound native work per rail and poll turn.
+        if (s.quarantined) --lane.quarantined;
+        --lane.retired;
+        s = {};
     }
+    if (lane.serving >= lane.desired || now < lane.refill_at) return;
+    // Initial serving capacity is reserved per EID. Only extra members
+    // consume replacement capacity shared across EIDs of the same NIC.
+    if (lane.serving + lane.retired >= lane.desired) {
+        if (lane.serving + lane.retired - lane.desired >= options.refill_extra)
+            return;
+        size_t used = 0;
+        for (const auto& l : lanes)
+            if (l.rail.device_group == lane.rail.device_group &&
+                l.serving + l.retired > l.desired)
+                used += l.serving + l.retired - l.desired;
+        if (used >= options.replacement_reserve) return;
+    }
+    size_t pos = 1;
+    while (pos < slots.size() && slots[pos].jetty) ++pos;
+    if (pos == slots.size()) slots.emplace_back();
+    auto cfg = lane.rail.jetty;
+    cfg.id = 0;
+    auto* replacement = urma_create_jetty(lane.rail.context.get(), &cfg);
+    if (!replacement) {
+        lane.backoff =
+            lane.backoff.count()
+                ? std::min(lane.backoff * 2, options.refill_backoff_max)
+                : options.refill_interval;
+        lane.refill_at = now + lane.backoff;
+        return;
+    }
+    lane.backoff = {};
+    slots[pos] = SendSlot{replacement};
+    ++lane.serving;
+    ++lane.idle;
 }
 
 void Device::Impl::failAttempt(Pending& p, bool verify) {
@@ -90,11 +126,15 @@ void Device::Impl::failAttempt(Pending& p, bool verify) {
     ++failed_pending;
     if (p.slot) {
         ++lane.retired;
+        --lane.serving;
         lane.slots[p.slot].retired = true;
         lane.slots[p.slot].beginFlush();
     }
-    if (stopping || !verify || (!options.probe && !lane.probe)) return;
-    auto& e = *p.target->edges[p.index];
+    if (stopping || !verify || !lane.rail.probe_enabled ||
+        (!options.probe && !lane.probe))
+        return;
+    auto& e = *p.target->edges[p.route];
+    if (lane.probe && !e.peer.probe_segment.len) return;
     if (e.verify || e.isolated) return;
     lane.service_edges = true;
     e.verify = true;
@@ -102,11 +142,13 @@ void Device::Impl::failAttempt(Pending& p, bool verify) {
 }
 
 void Device::Impl::servicePaths(Time now) {
+    size_t probe_budget = options.peer_budget;
     for (auto& lane : lanes) {
         if (lane.probe) lane.probe->poll(now, options, stopping);
         if (stopping || lane.draining || lane.awaiting_peer) continue;
         if (!lane.eligible) continue;
-        if (lane.retired) lane.refill(now, options.refill_interval);
+        if (lane.needsRefill() && !options.background_maintenance)
+            refill(lane, now);
         if (!lane.service_edges) continue;
         lane.service_edges = false;
         for (auto it = lane.edges.begin(); it != lane.edges.end();) {
@@ -125,9 +167,15 @@ void Device::Impl::servicePaths(Time now) {
             } else if (check && now >= edge.next) {
                 if (options.probe) {
                     edge.observe(options.probe(lane.rail.id), now, options);
-                } else if (lane.probe && !lane.probe->in_flight) {
-                    if (!lane.probe->start(*it, now, options))
+                } else if (lane.probe && !lane.probe->in_flight &&
+                           probe_budget) {
+                    --probe_budget;
+                    if (!lane.probe->start(*it, now, options)) {
                         edge.next = now + options.probe_interval;
+                        if (++edge.rejections >= options.post_rejection_cap)
+                            edge.verify = false;
+                    } else
+                        edge.rejections = 0;
                     // A failing peer cannot monopolize this port's probe JFC.
                     lane.service_edges = true;
                     std::rotate(it, it + 1, lane.edges.end());
@@ -172,9 +220,14 @@ PathState Device::pathState(PathId id, urma_target_jetty_t* target) const {
             return l.sends || l.receives ? PathState::kDraining
                                          : PathState::kRetired;
         if (l.awaiting_peer) return PathState::kAwaitingPeer;
-        return l.eligible && !it->second->edges[i]->isolated
-                   ? PathState::kReady
-                   : PathState::kFaulted;
+        auto result = PathState::kMissing;
+        for (size_t n = 0; n < it->second->lanes.size(); ++n) {
+            if (it->second->lanes[n] != i) continue;
+            if (l.eligible && !it->second->edges[n]->isolated)
+                return PathState::kReady;
+            result = PathState::kFaulted;
+        }
+        return result;
     }
     return PathState::kMissing;
 }
@@ -190,20 +243,34 @@ std::vector<urma_seg_t> Device::probeSegments() const {
     return areas;
 }
 
-bool ProbeChannel::init(const Rail& rail) {
+bool ProbeChannel::init(const Rail& rail, const Options& opts) {
     port.rail = rail;
     port.rail.jetty.id = 0;
     port.rail.jetty.shared = {};
     port.rail.jfr.id = 0;
-    port.rail.jfc.depth = std::min<uint32_t>(rail.jfc.depth, 8);
+    port.rail.jfc.depth = std::min<uint32_t>(rail.jfc.depth, opts.probe_depth);
     port.rail.jfr.depth = 1;
     port.rail.jetty.jfs_cfg.depth = 1;
     urma_seg_cfg_t cfg{};
-    cfg.va = reinterpret_cast<uint64_t>(memory);
-    cfg.len = sizeof(memory);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page < 2) return false;
+    const size_t bytes =
+        opts.source_page_size ? opts.source_page_size : size_t(page);
+    if (bytes % page) return false;
+    memory.reset(std::aligned_alloc(page, bytes));
+    if (!memory) return false;
+    std::memset(memory.get(), 0, bytes);
+    cfg.va = reinterpret_cast<uint64_t>(memory.get());
+    cfg.len = bytes;
     cfg.flag.bs.access = URMA_ACCESS_WRITE;
     cfg.flag.bs.token_policy = URMA_TOKEN_NONE;
     cfg.token_value = rail.jfr.token_value;
+    if (opts.native_descriptors) {
+        local_token = urma_alloc_token_id(rail.context.get());
+        if (!local_token) return false;
+        cfg.flag.bs.token_id_valid = 1;
+        cfg.token_id = local_token;
+    }
     local = urma_register_seg(rail.context.get(), &cfg);
     return local != nullptr;
 }
@@ -221,12 +288,12 @@ bool ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
     }
     auto peer = path->peer;
     auto* ctx = port.rail.context.get();
-    target = urma_import_jetty(ctx, &peer.jetty, &peer.token);
+    target = urma_import_jetty(ctx, peer.nativeJetty(), &peer.token);
     if (!target) return false;
     urma_import_seg_flag_t flags{};
     flags.bs.access = URMA_ACCESS_WRITE;
     flags.bs.mapping = URMA_SEG_NOMAP;
-    remote = urma_import_seg(ctx, &peer.probe_segment, &peer.token, 0, flags);
+    remote = urma_import_seg(ctx, peer.nativeArea(), &peer.token, 0, flags);
     if (!remote) return false;
     // Write only to the peer's dedicated probe area. Keep all descriptors
     // pinned until this probe completes or native drain is proved.
@@ -319,6 +386,9 @@ int ProbeChannel::release() {
     if (releaseRemote() || port.release()) return EBUSY;
     if (local && urma_unregister_seg(local)) return EBUSY;
     local = nullptr;
+    if (local_token && urma_free_token_id(local_token) != URMA_SUCCESS)
+        return EBUSY;
+    local_token = nullptr;
     return 0;
 }
 }  // namespace mooncake::ub_reliability

@@ -105,6 +105,7 @@ struct UbWorkers::Inflight {
     QuotaReservation quota;
     uint64_t posted_ns{0};
     uint64_t deadline_ns{0};
+    std::atomic<bool> not_executed{false};
     std::atomic<bool> timed_out{false};
     std::atomic<bool> timeout_recorded{false};
     std::atomic<bool> resources_released{false};
@@ -210,6 +211,11 @@ Status UbWorkers::stop() {
                 queue.pop_front();
             }
         }
+        while (!deferred_.empty()) {
+            abandoned.push_back(std::move(deferred_.front()));
+            deferred_.pop_front();
+        }
+        reflow_after_ns_ = 0;
         queued_hint_.store(0, std::memory_order_relaxed);
     }
     for (auto& pending : abandoned) {
@@ -380,6 +386,11 @@ Status UbWorkers::submitBatch(const std::vector<UbTask::Ptr>& tasks,
             return Status::InvalidArgument(
                 "UB workers stopped during submission" LOC_MARK);
         }
+        if (params_.reliable_device &&
+            (pending.size() > params_.queue_budget ||
+             queued_hint_.load(std::memory_order_relaxed) >
+                 params_.queue_budget - pending.size()))
+            return Status::TooManyRequests("UB business queue budget exceeded");
         queue_locked_ns = trace_clocks ? steadyNowNs() : 0;
 
         for (const auto& item : pending) {
@@ -456,6 +467,7 @@ size_t UbWorkers::queuedCount() const {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     size_t count = 0;
     for (const auto& queue : queues_) count += queue.size();
+    count += deferred_.size();
     return count;
 }
 
@@ -496,13 +508,34 @@ void UbWorkers::spinForPending() {
 bool UbWorkers::popPending(PendingSlice& pending) {
     spinForPending();
     std::unique_lock<std::mutex> lock(queue_mutex_);
-    queue_cv_.wait(lock, [this] {
-        if (!posting_.load(std::memory_order_acquire)) return true;
-        for (const auto& queue : queues_) {
-            if (!queue.empty()) return true;
+    while (posting_.load(std::memory_order_acquire)) {
+        const bool ready =
+            std::any_of(queues_.begin(), queues_.end(),
+                        [](const auto& q) { return !q.empty(); });
+        if (deferred_.empty()) {
+            if (ready) break;
+            queue_cv_.wait(lock);
+            continue;
         }
-        return false;
-    });
+        const auto now = steadyNowNs();
+        const uint64_t max_gap =
+            uint64_t(params_.defer_reflow_max_gap_ms) * 1000000;
+        if (ready && (!max_gap || now < reflow_after_ns_ + max_gap)) break;
+        if (now < reflow_after_ns_) {
+            queue_cv_.wait_for(
+                lock, std::chrono::nanoseconds(reflow_after_ns_ - now));
+            continue;
+        }
+        for (uint32_t n = 0;
+             n < params_.defer_reflow_batch && !deferred_.empty(); ++n) {
+            auto& entry = deferred_.front();
+            queues_[std::clamp(entry.priority, int(PRIO_HIGH), int(PRIO_LOW))]
+                .push_back(std::move(entry));
+            deferred_.pop_front();
+        }
+        reflow_after_ns_ = now + 50000;
+        break;
+    }
     if (!posting_.load(std::memory_order_acquire)) return false;
     for (auto& queue : queues_) {
         if (!queue.empty()) {
@@ -693,6 +726,22 @@ void UbWorkers::deferPending(const PendingSlice& pending) {
     }
     if (pending.task && pending.task->traceEnabled()) {
         pending.slice->noteDeferred();
+    }
+    // Park a blocked RM slice without putting the posting worker to sleep.
+    // It still contributes to queue_budget and cancellation/shutdown.
+    if (params_.reliable_device) {
+        std::unique_lock lock(queue_mutex_);
+        if (!posting_.load(std::memory_order_relaxed)) {
+            lock.unlock();
+            pending.slice->requestCancellation();
+            return;
+        }
+        if (deferred_.empty()) reflow_after_ns_ = steadyNowNs() + 50000;
+        deferred_.push_back(pending);
+        queued_hint_.fetch_add(1, std::memory_order_release);
+        lock.unlock();
+        queue_cv_.notify_one();
+        return;
     }
     // Capacity pressure is not a transfer failure. A short bounded backoff
     // prevents a posting lane from exhausting CPU while completions release
@@ -1077,6 +1126,8 @@ Status UbWorkers::chooseAndResolveEndpoint(
                           rail.retry_order, rail.local_id, rail.remote_id}});
     }
     if (candidates.empty()) {
+        if (params_.reliable_device && first_error.IsTooManyRequests())
+            return first_error;
         if (first_error.IsTooManyRequests()) {
             // Endpoint-cache/handshake pressure is different from live path
             // quota pressure below. Consume the slice's bounded retry budget
@@ -1127,6 +1178,14 @@ void UbWorkers::processPending(const PendingSlice& pending,
                                size_t worker_index) {
     if (pending.slice->cancellationRequested()) {
         pending.slice->requestCancellation();
+        return;
+    }
+    const auto deadline = params_.reliable_device &&
+                                  params_.honor_request_deadline && pending.task
+                              ? pending.task->request().deadline_ns
+                              : 0;
+    if (deadline && steadyNowNs() >= deadline) {
+        failUnposted(pending, TIMEOUT);
         return;
     }
     const bool traced = pending.task && pending.task->traceEnabled();
@@ -1206,8 +1265,24 @@ void UbWorkers::processPending(const PendingSlice& pending,
         return;
     }
 
+    if (deadline && steadyNowNs() >= deadline) {
+        endpoint->releaseOutstanding(pending.slice->spec().length);
+        (void)quota_->release(reservation);
+        failUnposted(pending, TIMEOUT);
+        return;
+    }
+    const bool limited =
+        params_.reliable_device && params_.task_max_inflight_attempts;
+    if (limited &&
+        !pending.task->acquireAttempt(params_.task_max_inflight_attempts)) {
+        endpoint->releaseOutstanding(pending.slice->spec().length);
+        (void)quota_->release(reservation);
+        deferPending(pending);
+        return;
+    }
     auto attempt = pending.slice->beginAttempt(path);
     if (!attempt) {
+        if (limited) pending.task->releaseAttempt();
         endpoint->releaseOutstanding(pending.slice->spec().length);
         (void)quota_->release(reservation);
         return;
@@ -1232,7 +1307,10 @@ void UbWorkers::processPending(const PendingSlice& pending,
         pending.slice->notePrepareCheckpoints(route_ready_ns, path_selected_ns,
                                               segments_ready_ns);
     }
+    if (deadline)
+        inflight->deadline_ns = std::min(deadline, inflight->deadline_ns);
     if (!pending.slice->tryCommitPost(*attempt, inflight->posted_ns)) {
+        if (limited) pending.task->releaseAttempt();
         endpoint->releaseOutstanding(pending.slice->spec().length);
         (void)quota_->release(reservation);
         return;
@@ -1250,6 +1328,28 @@ void UbWorkers::processPending(const PendingSlice& pending,
     work.remote_address = pending.slice->spec().remote_address;
     work.length = pending.slice->spec().length;
     work.token = completion_token;
+    work.deadline_ns = deadline;
+    work.defer_on_pressure = params_.reliable_device;
+    if (params_.reliable_device && local_topology_) {
+        if (const auto* memory =
+                local_topology_->getMemEntry(route.local_location)) {
+            const auto& names = params_.physical_names;
+            work.physical_ranks.assign(names.size(),
+                                       Topology::DevicePriorityRanks);
+            for (size_t rank = 0; rank < Topology::DevicePriorityRanks;
+                 ++rank) {
+                for (auto id : memory->device_list[rank]) {
+                    const auto* nic = local_topology_->getNicEntry(id);
+                    if (!nic) continue;
+                    auto it = std::find(names.begin(), names.end(), nic->name);
+                    if (it != names.end()) {
+                        auto& current = work.physical_ranks[it - names.begin()];
+                        current = std::min<uint8_t>(current, rank);
+                    }
+                }
+            }
+        }
+    }
     work.local_segment = local.segment;
     work.remote_segment = remote.segment;
     const auto remote_chip = chipForRange(
@@ -1327,7 +1427,14 @@ void UbWorkers::processPending(const PendingSlice& pending,
     }
     inflight_cv_.notify_all();
     releaseInflight(inflight);
-    rail_monitor_->recordError(path);
+    if (params_.reliable_device && status.IsTooManyRequests()) {
+        if (pending.slice->deferRejected(*attempt)) deferPending(pending);
+        return;
+    }
+    if (params_.reliable_device && status.IsNeedsRefreshCache() &&
+        pending.target_id != LOCAL_SEGMENT_ID)
+        (void)segment_manager_->invalidateRemote(pending.target_id);
+    if (!params_.reliable_device) rail_monitor_->recordError(path);
     if (endpoint_retirer_) endpoint_retirer_(endpoint);
     const auto resolution = pending.slice->resolveAttempt(
         *attempt, FAILED, 0, retryableStatus(status));
@@ -1428,7 +1535,9 @@ void UbWorkers::handleCompletion(const Completion& completion,
                             inflight->pending.slice->spec().length, false);
             break;
         case CompletionCategory::TIMEOUT:
-            rail_monitor_->recordTimeout(inflight->path, now);
+            inflight->not_executed.store(completion.not_executed);
+            if (!params_.reliable_device)
+                rail_monitor_->recordTimeout(inflight->path, now);
             if (endpoint_retirer_) endpoint_retirer_(inflight->endpoint);
             if (traced)
                 inflight->pending.slice->noteRailRecorded(steadyNowNs());
@@ -1438,7 +1547,8 @@ void UbWorkers::handleCompletion(const Completion& completion,
             if (inflight->endpoint && inflight->endpoint->context()) {
                 handleLocalDeviceFailure(inflight->endpoint->context());
             }
-            rail_monitor_->recordError(inflight->path, now);
+            if (!params_.reliable_device)
+                rail_monitor_->recordError(inflight->path, now);
             if (traced)
                 inflight->pending.slice->noteRailRecorded(steadyNowNs());
             if (endpoint_retirer_) endpoint_retirer_(inflight->endpoint);
@@ -1446,7 +1556,15 @@ void UbWorkers::handleCompletion(const Completion& completion,
             break;
         case CompletionCategory::REMOTE_PATH_ERROR:
         case CompletionCategory::ENDPOINT_ERROR:
-            rail_monitor_->recordError(inflight->path, now);
+            // A drained, ambiguous RM post is not proof of non-execution.
+            if (params_.reliable_device && completion.execution_unknown &&
+                inflight->pending.opcode == Request::WRITE) {
+                if (endpoint_retirer_) endpoint_retirer_(inflight->endpoint);
+                resolveInflight(inflight, TIMEOUT, 0, false);
+                break;
+            }
+            if (!params_.reliable_device)
+                rail_monitor_->recordError(inflight->path, now);
             if (traced)
                 inflight->pending.slice->noteRailRecorded(steadyNowNs());
             if (endpoint_retirer_) endpoint_retirer_(inflight->endpoint);
@@ -1454,7 +1572,8 @@ void UbWorkers::handleCompletion(const Completion& completion,
             break;
         case CompletionCategory::MEMORY_ERROR:
         case CompletionCategory::UNKNOWN_ERROR:
-            rail_monitor_->recordError(inflight->path, now);
+            if (!params_.reliable_device)
+                rail_monitor_->recordError(inflight->path, now);
             if (traced)
                 inflight->pending.slice->noteRailRecorded(steadyNowNs());
             resolveInflight(inflight, FAILED, 0, false);
@@ -1542,6 +1661,8 @@ void UbWorkers::releaseInflight(const std::shared_ptr<Inflight>& inflight) {
                          expected, true, std::memory_order_acq_rel)) {
         return;
     }
+    if (params_.reliable_device && params_.task_max_inflight_attempts)
+        inflight->pending.task->releaseAttempt();
     // Trace split of the release phase: the stamps below subdivide
     // cqh_release into the endpoint-accounting and quota stages; the notify
     // tail is closed by the caller's noteResourcesReleased. Gated exactly
@@ -1576,7 +1697,8 @@ void UbWorkers::recordTimeoutOnce(const std::shared_ptr<Inflight>& inflight,
     bool expected = false;
     if (inflight && inflight->timeout_recorded.compare_exchange_strong(
                         expected, true, std::memory_order_acq_rel)) {
-        rail_monitor_->recordTimeout(inflight->path, now_ns);
+        if (!params_.reliable_device)
+            rail_monitor_->recordTimeout(inflight->path, now_ns);
     }
 }
 
@@ -1600,6 +1722,21 @@ void UbWorkers::forgetEndpointDrain(
 void UbWorkers::resolveInflight(const std::shared_ptr<Inflight>& inflight,
                                 TransferStatusEnum outcome, size_t bytes,
                                 bool retryable) {
+    if (params_.reliable_device) {
+        const auto& pending = inflight->pending;
+        const auto deadline = params_.honor_request_deadline
+                                  ? pending.task->request().deadline_ns
+                                  : 0;
+        if (deadline && steadyNowNs() >= deadline && outcome != COMPLETED) {
+            outcome = TIMEOUT;
+            retryable = false;
+        }
+        // Every posted write timeout has an executed or unknown outcome.
+        // Only a proven zero-acceptance rejection may use the retry switch.
+        if (outcome == TIMEOUT && pending.opcode == Request::WRITE)
+            retryable = retryable && inflight->not_executed.load() &&
+                        params_.retry_timeout_write;
+    }
     const auto resolution = inflight->pending.slice->resolveAttempt(
         inflight->attempt, outcome, bytes, retryable);
     if (resolution == UbAttemptResolution::kRetryScheduled) {

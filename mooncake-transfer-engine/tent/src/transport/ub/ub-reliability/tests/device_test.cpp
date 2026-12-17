@@ -52,7 +52,7 @@ struct Fixture {
 
     Fixture(int timeout_ms = 0, int slots = 1,
             std::vector<Rail> paths = rails(), bool native = false,
-            bool pool = true) {
+            bool pool = true, bool maintain = false, uint32_t reserve = 0) {
         CHECK(!state.live);
         state = {};
         Options options;
@@ -62,6 +62,8 @@ struct Fixture {
         options.probe_interval = std::chrono::milliseconds(0);
         options.native_probe = native;
         options.pool_enabled = pool;
+        options.background_maintenance = maintain;
+        options.refill_extra = options.replacement_reserve = reserve;
         options.refill_interval = std::chrono::milliseconds(0);
         if (!native)
             options.probe = [&](PathId) {
@@ -608,6 +610,61 @@ void testNativeMemberFence() {
     CHECK(f.poll() == 1);
 }
 
+void testReplacementWhileDrainPending() {
+    auto paths = rails();
+    paths.resize(1);
+    Fixture f(0, 1, paths, false, true, false, 1);
+    f.write();
+    state.hold_marker = true;
+    state.unknown = EIO;
+    CHECK(!f.post());
+    CHECK(!f.poll());
+    CHECK(!f.post());
+    CHECK(state.calls.size() == 2 &&
+          state.calls[0].jetty != state.calls[1].jetty);
+    state.finish(1);
+    auto& old = state.calls.front();
+    urma_cr_t marker{};
+    marker.local_id = old.jetty->jetty_id.id;
+    marker.status = URMA_CR_WR_FLUSH_ERR_DONE;
+    state.cq[old.jfc].push_back(marker);
+    CHECK(f.poll() == 2 && f.out[0].status == URMA_CR_WR_FLUSH_ERR &&
+          f.out[1].status == URMA_CR_SUCCESS);
+    CHECK(!f.poll() && state.resets == 1);
+    CHECK(!f.post() && f.post() == EAGAIN);
+    state.finish(2);
+    CHECK(f.poll() == 1);
+}
+
+void testBackgroundRepairRequiresPeerBinding() {
+    auto paths = rails();
+    paths.resize(1);
+    Fixture f(1, 1, paths, false, false, true);
+    f.write();
+    const auto old = f.d->jettyIds().front().id;
+    CHECK(!f.post());
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    int completed = 0;
+    for (int i = 0; i < 1000 && f.d->pathState(1) != PathState::kAwaitingPeer;
+         ++i) {
+        completed += f.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    completed += f.poll();
+    CHECK(completed == 1 && f.d->pathState(1) == PathState::kAwaitingPeer);
+    CHECK(f.d->jettyIds().front().id != old && f.post() == ENETDOWN);
+    CHECK(!f.d->unimportJetty(f.target));
+    Peer peer{};
+    peer.jetty.type = URMA_JETTY;
+    peer.jetty.trans_mode = URMA_TM_RM;
+    peer.jetty.jetty_id.id = 102;
+    f.send.tjetty = f.target = f.d->importJetty({peer});
+    CHECK(f.target && f.d->pathState(1) == PathState::kReady);
+    CHECK(!f.post());
+    state.finish(1);
+    CHECK(f.poll() == 1);
+}
+
 void testRetirementAndRefill() {
     auto paths = rails();
     paths.resize(1);
@@ -689,6 +746,8 @@ int main() {
     testNativeProbe(URMA_CR_REM_ACCESS_ABORT_ERR);
     testNativeProbe(URMA_CR_LOC_ACCESS_ERR);
     testNativeProbe(URMA_CR_ACK_TIMEOUT_ERR);
+    testReplacementWhileDrainPending();
+    testBackgroundRepairRequiresPeerBinding();
     testRetirementAndRefill();
     testRecoveryCadence();
     testRecoveryNeedsSuccess();

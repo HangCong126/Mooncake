@@ -204,7 +204,11 @@ Status UbEndpoint::prepare() {
     jetties_.reserve(jetty_count_);
     jfc_indices_.reserve(jetty_count_);
     for (uint32_t index = 0; index < jetty_count_; ++index) {
-        const size_t jfc_index = index % context_->jfcs().size();
+        // Unpooled RM rotates across the context's JFCs even when each
+        // endpoint owns one Jetty. A RESET Jetty is never posted again.
+        const size_t jfc_index = jetty_options_.rotate_jfc
+                                     ? context_->nextJfcIndex()
+                                     : index % context_->jfcs().size();
         auto jfc = context_->jfc(jfc_index);
         if (!jfc || !jfc->valid()) {
             return failLocked(Status::InvalidArgument(

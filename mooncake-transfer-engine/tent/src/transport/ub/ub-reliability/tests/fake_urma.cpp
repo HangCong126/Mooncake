@@ -112,6 +112,34 @@ urma_target_jetty_t* urma_import_jetty(urma_context_t* ctx, urma_rjetty_t* peer,
     p->id = peer->jetty_id;
     return p;
 }
+urma_status_t urma_get_rjetty(urma_jetty_t* jetty, urma_rjetty_t** out,
+                              uint32_t* size) {
+    auto* value = new urma_rjetty_t{};
+    value->jetty_id = jetty->jetty_id;
+    value->type = URMA_JETTY;
+    value->trans_mode = URMA_TM_RM;
+    value->tp_type = URMA_CTP;
+    *size = sizeof(*value);
+    *out = value;
+    return URMA_SUCCESS;
+}
+void urma_put_rjetty(urma_rjetty_t* desc) { delete desc; }
+urma_status_t urma_get_seg_ctx(urma_target_seg_t* seg, urma_seg_t** out,
+                               uint32_t* size) {
+    *out = new urma_seg_t(seg->seg);
+    *size = sizeof(**out);
+    return URMA_SUCCESS;
+}
+void urma_put_seg_ctx(urma_seg_t* seg) { delete seg; }
+urma_token_id_t* urma_alloc_token_id(urma_context_t*) {
+    ++state.live;
+    return new urma_token_id_t{};
+}
+urma_status_t urma_free_token_id(urma_token_id_t* token) {
+    delete token;
+    --state.live;
+    return URMA_SUCCESS;
+}
 int urma_unimport_jetty(urma_target_jetty_t* p) { return drop(p); }
 urma_target_seg_t* urma_register_seg(urma_context_t* ctx, urma_seg_cfg_t* cfg) {
     if (state.fail_registration == int(railId(ctx))) return nullptr;

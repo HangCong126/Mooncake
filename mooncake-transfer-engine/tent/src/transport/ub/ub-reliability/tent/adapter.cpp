@@ -3,8 +3,14 @@
 
 #include "adapter.h"
 #include "tent/transport/ub/params.h"
+#include "tent/transport/ub/slice.h"
 
+#include <glog/logging.h>
 #include <array>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <random>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -21,73 +27,127 @@ Status invalid() {
 }
 Status busy() { return Status::RdmaError("Reliable UB resource is busy"); }
 
-// The existing TENT bootstrap transports opaque hex. Keep the envelope private
-// to this adapter. Check version, type, ABI, length and each ordered path ID
-// before making any native import. Both peers use the same URMA ABI.
-template <typename T>
-std::string encode(const std::vector<Rail>& rails, const std::vector<T>& values,
-                   uint32_t kind) {
-    if (values.size() != rails.size()) return {};
+// The wire carries complete variable-size provider contexts. Path numbers
+// are local to the publishing process, never indices into the receiver.
+constexpr uint32_t kJetty = 0x55424a03;
+constexpr uint32_t kSegment = 0x55425302;
+constexpr size_t kMaxContext = 1u << 20;
+struct Published {
+    Descriptor native;
+    Descriptor area;
+    urma_eid_t eid{};
+};
+uint64_t nextIncarnation() {
+    static std::atomic<uint64_t> seed{uint64_t(std::random_device{}()) << 32 |
+                                      std::random_device{}()};
+    return ++seed;
+}
+
+std::string encode(uint32_t kind, uint64_t incarnation,
+                   const std::vector<Descriptor>& descriptors,
+                   const std::vector<Descriptor>& areas = {}) {
+    if (descriptors.empty() ||
+        (!areas.empty() && descriptors.size() != areas.size()))
+        return {};
     std::string hex;
-    auto put = [&](const auto& value) {
+    auto append = [&](const void* data, size_t n) {
         constexpr char digits[] = "0123456789abcdef";
-        auto* p = reinterpret_cast<const unsigned char*>(&value);
-        for (size_t i = 0; i < sizeof(value); ++i) {
-            hex.push_back(digits[p[i] >> 4]);
-            hex.push_back(digits[p[i] & 15]);
+        auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            hex.push_back(digits[bytes[i] >> 4]);
+            hex.push_back(digits[bytes[i] & 15]);
         }
     };
+    auto put = [&](auto value) { append(&value, sizeof(value)); };
     put(kind);
     put(uint64_t{URMA_API_VERSION});
-    put(uint32_t{sizeof(T)});
-    for (size_t i = 0; i < rails.size(); ++i) {
-        put(rails[i].id);
-        put(values[i]);
+    put(incarnation);
+    put(uint32_t(descriptors.size()));
+    for (size_t i = 0; i < descriptors.size(); ++i) {
+        auto& desc = descriptors[i];
+        put(uint32_t(desc.size()));
+        append(desc.data(), desc.size());
+        put(uint32_t(areas.empty() ? 0 : areas[i].size()));
+        if (!areas.empty()) append(areas[i].data(), areas[i].size());
     }
     return hex;
 }
 
-template <typename T>
-bool decode(const std::vector<Rail>& rails, const std::string& hex,
-            uint32_t kind, std::vector<T>& values) {
-    if (hex.size() != 2 * (2 * sizeof(uint32_t) + sizeof(uint64_t) +
-                           rails.size() * (sizeof(PathId) + sizeof(T))))
-        return false;
-    auto digit = [](char c) {
+bool decode(const std::string& hex, uint32_t kind, uint64_t& incarnation,
+            std::vector<Published>& values) {
+    size_t pos = 0;
+    auto digit = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         return -1;
     };
-    size_t offset = 0;
-    auto get = [&](auto& value) {
-        auto* p = reinterpret_cast<unsigned char*>(&value);
-        for (size_t i = 0; i < sizeof(value); ++i) {
-            int hi = digit(hex[offset++]);
-            int lo = digit(hex[offset++]);
+    auto read = [&](void* dst, size_t n) {
+        if (n > (hex.size() - pos) / 2) return false;
+        for (size_t i = 0; i < n; ++i) {
+            int hi = digit(hex[pos++]), lo = digit(hex[pos++]);
             if (hi < 0 || lo < 0) return false;
-            p[i] = static_cast<unsigned char>(hi * 16 + lo);
+            static_cast<uint8_t*>(dst)[i] = uint8_t((hi << 4) | lo);
         }
         return true;
     };
-    uint32_t tag, size;
+    auto get = [&](auto& v) { return read(&v, sizeof(v)); };
+    uint32_t tag, count;
     uint64_t api;
     if (!get(tag) || tag != kind || !get(api) || api != URMA_API_VERSION ||
-        !get(size) || size != sizeof(T))
+        !get(incarnation) || !incarnation || !get(count) || !count ||
+        count > (hex.size() - pos) / (2 * sizeof(uint32_t) * 2))
         return false;
-    values.resize(rails.size());
-    for (size_t i = 0; i < rails.size(); ++i) {
-        PathId path;
-        if (!get(path) || path != rails[i].id || !get(values[i])) return false;
+    auto blob = [&](Descriptor& out, size_t min) {
+        uint32_t size;
+        if (!get(size) || size < min || size > kMaxContext ||
+            size > (hex.size() - pos) / 2)
+            return false;
+        out.resize(size);
+        return read(out.data(), size);
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        Published v;
+        if (!blob(v.native, kind == kJetty ? sizeof(urma_rjetty_t)
+                                           : sizeof(urma_seg_t)) ||
+            !blob(v.area, 0))
+            return false;
+        if (kind == kJetty) {
+            urma_rjetty_t j;
+            std::memcpy(&j, v.native.data(), sizeof(j));
+            if (!j.jetty_id.id || j.type != URMA_JETTY ||
+                j.trans_mode != URMA_TM_RM)
+                return false;
+            v.eid = j.jetty_id.eid;
+            if (!v.area.empty()) {
+                if (v.area.size() < sizeof(urma_seg_t)) return false;
+                urma_seg_t area;
+                std::memcpy(&area, v.area.data(), sizeof(area));
+                if (std::memcmp(&v.eid, &area.ubva.eid, sizeof(v.eid)))
+                    return false;
+            }
+        } else {
+            urma_seg_t segment;
+            std::memcpy(&segment, v.native.data(), sizeof(segment));
+            if (!v.area.empty() || !segment.len ||
+                segment.len > UINT64_MAX - segment.ubva.va)
+                return false;
+            v.eid = segment.ubva.eid;
+        }
+        values.push_back(std::move(v));
     }
-    return true;
+    return pos == hex.size();
 }
-// Probe writes use a separate registered page, never a user's data segment.
-struct RailDescriptor {
-    urma_jetty_id_t id{};
-    urma_seg_t probe{};
-};
-constexpr uint32_t kJettyV2 = 0x55424a02;
-constexpr uint32_t kSegmentV1 = 0x55425301;
+
+std::string eidText(const urma_eid_t& eid) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string text;
+    for (size_t k = 0; k < sizeof(eid.raw); ++k) {
+        if (k && !(k % 2)) text.push_back(':');
+        text.push_back(hex[eid.raw[k] >> 4]);
+        text.push_back(hex[eid.raw[k] & 15]);
+    }
+    return text;
+}
 
 struct Context final : ub::Context {
     ub::DeviceInfo info;
@@ -177,35 +237,66 @@ class Adapter final : public ub::UrmaAdapter {
     Options options_;
     std::vector<std::vector<std::string>> adjacent_;
 
-    // Map both descriptors to the same declared remote EID before import.
-    template <typename T, typename Eid>
-    bool alignPeer(std::vector<T>& values, Eid get) const {
-        if (adjacent_.empty()) return true;
-        if (adjacent_.size() != values.size()) return false;
-        auto original = values;
-        for (size_t i = 0; i < values.size(); ++i) {
-            bool matched = false;
-            for (const auto& expected : adjacent_[i]) {
-                for (const auto& v : original) {
-                    char text[40]{};
-                    auto eid = get(v);
-                    constexpr char hex[] = "0123456789abcdef";
-                    size_t pos = 0;
-                    for (size_t k = 0; k < sizeof(eid.raw); ++k) {
-                        if (k && !(k % 2)) text[pos++] = ':';
-                        text[pos++] = hex[eid.raw[k] >> 4];
-                        text[pos++] = hex[eid.raw[k] & 15];
-                    }
-                    if (expected != text) continue;
-                    values[i] = v;
-                    matched = true;
-                    break;
-                }
-                if (matched) break;
+    std::vector<ub::InstallPlan::PeerGraph> graphs_;
+    const uint64_t incarnation_ = nextIncarnation();
+
+    // Visit the diagonal first, then rotate through all remaining pairs.
+    // Use the same predicate for target and memory imports.
+    template <class Add>
+    bool pair(const std::vector<Published>& remote, Add add) const {
+        const auto* edges = &adjacent_;
+        if (!graphs_.empty()) {
+            const ub::InstallPlan::PeerGraph* matched = nullptr;
+            for (const auto& graph : graphs_) {
+                const auto hits = std::count_if(
+                    graph.eids.begin(), graph.eids.end(), [&](const auto& eid) {
+                        return std::any_of(remote.begin(), remote.end(),
+                                           [&](const auto& v) {
+                                               return eid == eidText(v.eid);
+                                           });
+                    });
+                if (!hits) continue;
+                if (options_.require_peer_ports &&
+                    size_t(hits) < graph.eids.size())
+                    LOG(WARNING)
+                        << "UB peer omitted " << (graph.eids.size() - hits)
+                        << " declared ports";
+                if (matched) return false;
+                matched = &graph;
             }
             if (!matched) return false;
+            edges = &matched->edges;
         }
-        return true;
+        if (!edges->empty() && edges->size() != rails_.size()) return false;
+        bool any = false;
+        for (size_t j = 0; j < remote.size(); ++j) {
+            for (size_t i = 0; i < rails_.size(); ++i) {
+                const auto& r = remote[(i + j) % remote.size()];
+                const auto& l = rails_[i].context->eid;
+                if (!edges->empty()) {
+                    const auto& allowed = edges->at(i);
+                    if (std::find(allowed.begin(), allowed.end(),
+                                  eidText(r.eid)) == allowed.end())
+                        continue;
+                } else if (options_.require_same_eid_scope) {
+                    auto known = [](const auto& eid) {
+                        return std::any_of(std::begin(eid.raw),
+                                           std::end(eid.raw),
+                                           [](auto b) { return b != 0; });
+                    };
+                    if (known(l) && known(r.eid) &&
+                        (std::memcmp(l.raw, r.eid.raw, 4) ||
+                         l.raw[5] != r.eid.raw[5]))
+                        continue;
+                    // Without an EID key preserve the ordered native mapping.
+                    if (!known(l) && !known(r.eid) && (j || i >= remote.size()))
+                        continue;
+                }
+                add(i, r);
+                any = true;
+            }
+        }
+        return any;
     }
     std::shared_ptr<Context> context_;
     std::mutex mutex_;
@@ -222,11 +313,13 @@ class Adapter final : public ub::UrmaAdapter {
 
    public:
     Adapter(ub::DeviceInfo info, std::vector<Rail> rails, Options options,
-            std::vector<std::vector<std::string>> adjacent)
+            std::vector<std::vector<std::string>> adjacent,
+            std::vector<tent::ub::InstallPlan::PeerGraph> graphs)
         : info_(std::move(info)),
           rails_(std::move(rails)),
           options_(std::move(options)),
-          adjacent_(std::move(adjacent)) {}
+          adjacent_(std::move(adjacent)),
+          graphs_(std::move(graphs)) {}
 
     bool available() const noexcept override {
         return !rails_.empty() && info_.active &&
@@ -256,21 +349,31 @@ class Adapter final : public ub::UrmaAdapter {
         ctx->info = info_;
         if (options_.probe) options_.native_probe = false;
         options_.unordered_pool_completions = true;
-        // 1113 WorkRequest has no deadline field. Start the physical
-        // deadline only when the WR actually reaches the provider.
+        // The physical timeout starts on post. The request deadline also
+        // covers waiting for a connection or a free send slot.
         if (!options_.send_timeout.count())
             options_.send_timeout =
                 std::chrono::milliseconds(ub::UbParams{}.slice_timeout_ms);
-        ctx->device = Device::create(rails_, options_);
-        if (!ctx->device) return Status::RdmaError("Cannot create RM device");
+        std::unique_ptr<Device> rollback;
+        ctx->device = Device::create(rails_, options_, &rollback);
+        if (!ctx->device) {
+            if (rollback) {
+                ctx->device = std::move(rollback);
+                out = context_ = ctx;
+            }
+            return Status::RdmaError("Cannot create RM device");
+        }
         out = context_ = std::move(ctx);
         return Status::OK();
     }
     Status closeContext(ub::ContextPtr& ctx) override {
         if (!context_ || ctx != context_) return invalid();
-        if (context_.use_count() > 2 || !pending_.empty() ||
-            context_->device->close())
-            return busy();
+        if (context_.use_count() > 2 || !pending_.empty()) return busy();
+        const auto deadline = Clock::now() + options_.stop_timeout;
+        while (context_->device->close()) {
+            if (Clock::now() >= deadline) return busy();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         context_->device.reset();
         context_.reset();
         ctx.reset();
@@ -314,8 +417,12 @@ class Adapter final : public ub::UrmaAdapter {
         if (!seg->handle) return Status::RdmaError("RM registration failed");
         seg->desc.urma_api_version = nativeApiVersion();
         seg->desc.urma_abi_size = nativeSegmentDescriptorSize();
-        seg->desc.hex = encode(
-            rails_, context_->device->descriptors(seg->handle), kSegmentV1);
+        seg->desc.hex = encode(kSegment, incarnation_,
+                               context_->device->exportSegments(seg->handle));
+        if (seg->desc.hex.empty()) {
+            out = std::move(seg);
+            return Status::RdmaError("urma_get_seg_ctx failed for RM segment");
+        }
         out = std::move(seg);
         return Status::OK();
     }
@@ -323,33 +430,37 @@ class Adapter final : public ub::UrmaAdapter {
                                const ub::SegmentDescriptor& desc,
                                const ub::SegmentOptions& opts,
                                ub::RemoteSegmentPtr& out) override {
-        std::vector<urma_seg_t> values;
+        std::vector<Published> values;
+        uint64_t epoch;
         if (!context_ || ctx != context_ || !accessMask(opts.access) ||
             opts.access == ub::SEGMENT_ACCESS_LOCAL_ONLY ||
             desc.schema_version != ub::SegmentDescriptor::kSchemaVersion ||
             desc.urma_api_version != nativeApiVersion() ||
             desc.urma_abi_size != nativeSegmentDescriptorSize() ||
-            !decode(rails_, desc.hex, kSegmentV1, values))
+            !decode(desc.hex, kSegment, epoch, values))
             return invalid();
-        if (!alignPeer(values, [](const auto& v) { return v.ubva.eid; }))
-            return invalid();
-        std::vector<RemoteSegment> remote(values.size());
-        for (size_t i = 0; i < remote.size(); ++i) {
-            auto& r = remote[i];
-            r.segment = values[i];
-            if (!r.segment.len ||
-                r.segment.len > UINT64_MAX - r.segment.ubva.va)
-                return invalid();
-            r.token.token = opts.token;
-            r.flag.bs.access = accessMask(opts.access);
-            r.flag.bs.cacheable =
-                opts.cacheable ? URMA_CACHEABLE : URMA_NON_CACHEABLE;
-            r.flag.bs.mapping = URMA_SEG_NOMAP;
-        }
+        std::vector<size_t> lanes;
+        std::vector<RemoteSegment> remote;
+        if (!pair(values, [&](size_t i, const Published& v) {
+                RemoteSegment r{};
+                std::memcpy(&r.segment, v.native.data(), sizeof(r.segment));
+                r.context = v.native;
+                r.incarnation = epoch;
+                r.token.token = opts.token;
+                r.flag.bs.access = accessMask(opts.access);
+                r.flag.bs.cacheable =
+                    opts.cacheable ? URMA_CACHEABLE : URMA_NON_CACHEABLE;
+                r.flag.bs.mapping = URMA_SEG_NOMAP;
+                lanes.push_back(i);
+                remote.push_back(std::move(r));
+            }))
+            return Status::InvalidArgument(
+                "No legal remote segment in UB EID scope or adjacency");
         auto seg = std::make_shared<Segment<ub::RemoteSegment>>();
         seg->owner = context_;
         seg->desc = desc;
-        seg->handle = context_->device->importSegment(std::move(remote));
+        seg->handle = context_->device->importSegment(std::move(remote),
+                                                      std::move(lanes));
         if (!seg->handle) return Status::RdmaError("RM import failed");
         out = std::move(seg);
         return Status::OK();
@@ -396,43 +507,47 @@ class Adapter final : public ub::UrmaAdapter {
                               std::string& out) override {
         std::lock_guard lock(mutex_);
         if (!lookup(ptr)) return invalid();
-        const auto ids = context_->device->jettyIds();
-        const auto areas = context_->device->probeSegments();
+        auto ids = context_->device->exportJettys();
+        std::vector<Descriptor> areas;
+        if (options_.native_probe)
+            areas = context_->device->exportSegments(nullptr);
         if (ids.size() != rails_.size() ||
             (options_.native_probe && areas.size() != ids.size()))
-            return invalid();
-        std::vector<RailDescriptor> desc(ids.size());
-        for (size_t i = 0; i < ids.size(); ++i) {
-            desc[i].id = ids[i];
-            if (options_.native_probe) desc[i].probe = areas[i];
-        }
-        out = encode(rails_, desc, kJettyV2);
+            return Status::RdmaError("Cannot export RM Jetty or probe area");
+        out = encode(kJetty, incarnation_, ids, areas);
         return out.empty() ? invalid() : Status::OK();
     }
     Status bindJetty(const ub::JettyPtr& ptr,
                      const ub::RemoteJettyInfo& remote) override {
         std::lock_guard lock(mutex_);
         auto j = lookup(ptr);
-        std::vector<RailDescriptor> ids;
+        std::vector<Published> ids;
+        uint64_t epoch;
         if (!j || j->target ||
             remote.transport_mode != ub::TransportMode::kRm ||
-            !decode(rails_, remote.context, kJettyV2, ids))
+            !decode(remote.context, kJetty, epoch, ids))
             return invalid();
-        if (!alignPeer(ids, [](const auto& v) { return v.id.eid; }))
-            return invalid();
-        std::vector<Peer> peers(ids.size());
-        for (size_t i = 0; i < ids.size(); ++i) {
-            if (!ids[i].id.id) return invalid();
-            peers[i].jetty.type = URMA_JETTY;
-            peers[i].jetty.trans_mode = URMA_TM_RM;
-            // Match the RM target import used by the physical UB adapter.
-            // The independent probe imports this same peer descriptor.
-            peers[i].jetty.tp_type = URMA_CTP;
-            peers[i].jetty.jetty_id = ids[i].id;
-            peers[i].probe_segment = ids[i].probe;
-            peers[i].token.token = remote.token;
-        }
-        j->target = context_->device->importJetty(std::move(peers));
+        std::vector<Peer> peers;
+        std::vector<size_t> lanes;
+        if (!pair(ids, [&](size_t i, const Published& v) {
+                Peer p{};
+                p.jetty_context = v.native;
+                std::memcpy(&p.jetty, v.native.data(), sizeof(p.jetty));
+                p.jetty.tp_type = URMA_CTP;
+                std::memcpy(p.jetty_context.data(), &p.jetty, sizeof(p.jetty));
+                p.incarnation = epoch;
+                p.probe_context = v.area;
+                if (!v.area.empty())
+                    std::memcpy(&p.probe_segment, v.area.data(),
+                                sizeof(p.probe_segment));
+                p.token.token = remote.token;
+                peers.push_back(std::move(p));
+                lanes.push_back(i);
+            }))
+            return Status::InvalidArgument(
+                "No legal RM target in UB EID scope or adjacency");
+        j->target =
+            context_->device->importJetty(std::move(peers), std::move(lanes));
         if (!j->target) return Status::RdmaError("RM target import failed");
         j->stopped = false;
         return Status::OK();
@@ -479,9 +594,26 @@ class Adapter final : public ub::UrmaAdapter {
                 (w.operation != ub::Operation::READ &&
                  w.operation != ub::Operation::WRITE))
                 return invalid();
-            if (j->pending >= j->depth) return busy();
+            if (j->pending >= j->depth)
+                return w.defer_on_pressure
+                           ? Status::TooManyRequests("UB Jetty at capacity")
+                           : busy();
             if (!pending_.emplace(w.token, j).second) return invalid();
             int rc = submitOne(*j, w, l->handle, r->handle);
+            if (rc == ETIMEDOUT) {
+                j->queue->ready.push_back({ub::CompletionCategory::TIMEOUT, rc,
+                                           w.token, 0, j->id(), true});
+                pending_.erase(w.token);
+                ++posted;
+                continue;
+            }
+            if (rc == ESTALE || (rc == EAGAIN && w.defer_on_pressure)) {
+                pending_.erase(w.token);
+                return rc == ESTALE
+                           ? Status::NeedsRefreshCache(
+                                 "UB peer publication changed")
+                           : Status::TooManyRequests("No RM credit available");
+            }
             if (rc == EAGAIN) {
                 try {
                     waiting_.push_back(w);
@@ -502,6 +634,8 @@ class Adapter final : public ub::UrmaAdapter {
     int submitOne(const Jetty& j, const ub::WorkRequest& w,
                   urma_target_seg_t* local_handle,
                   urma_target_seg_t* remote_handle) {
+        if (w.deadline_ns && tent::ub::steadyNowNs() >= w.deadline_ns)
+            return ETIMEDOUT;
         uint32_t length = static_cast<uint32_t>(w.length);
         urma_sge_t local{w.local_address, length, local_handle, nullptr};
         urma_sge_t remote{w.remote_address, length, remote_handle, nullptr};
@@ -513,7 +647,7 @@ class Adapter final : public ub::UrmaAdapter {
         wr.user_ctx = w.token;
         wr.flag.bs.complete_enable = 1;
         wr.tjetty = j.target;
-        return context_->device->postJettySendWr(&wr, &bad);
+        return context_->device->postJettySendWr(&wr, &bad, w.physical_ranks);
     }
 
     // Retry only proven zero-acceptance pressure, and only once per poll.
@@ -534,8 +668,9 @@ class Adapter final : public ub::UrmaAdapter {
                 waiting_.push_back(w);
             } else if (rc) {
                 j.queue->ready.push_back(
-                    {ub::CompletionCategory::ENDPOINT_ERROR, rc, w.token, 0,
-                     j.id()});
+                    {rc == ETIMEDOUT ? ub::CompletionCategory::TIMEOUT
+                                     : ub::CompletionCategory::ENDPOINT_ERROR,
+                     rc, w.token, 0, j.id(), true});
                 --j.pending;
                 pending_.erase(it);
             }
@@ -547,7 +682,9 @@ class Adapter final : public ub::UrmaAdapter {
     // completion only to the JFC associated with its originating Jetty.
     Status progress() {
         std::array<urma_cr_t, 32> records{};
-        int n = context_->device->pollJfc(records.size(), records.data());
+        std::array<bool, 32> unknown{};
+        int n = context_->device->pollJfc(records.size(), records.data(),
+                                          unknown.data());
         if (n < 0) return Status::RdmaError("RM poll failed");
         for (int i = 0; i < n; ++i) {
             const auto& cr = records[i];
@@ -555,7 +692,8 @@ class Adapter final : public ub::UrmaAdapter {
             if (it == pending_.end()) continue;
             auto& j = *it->second;
             j.queue->ready.push_back({classify(cr.status), int(cr.status),
-                                      cr.user_ctx, cr.completion_len, j.id()});
+                                      cr.user_ctx, cr.completion_len, j.id(),
+                                      false, unknown[i]});
             --j.pending;
             pending_.erase(it);
         }
@@ -613,8 +751,10 @@ class Adapter final : public ub::UrmaAdapter {
 
 std::shared_ptr<tent::ub::UrmaAdapter> makeTentAdapter(
     tent::ub::DeviceInfo logical, std::vector<Rail> rails, Options options,
-    std::vector<std::vector<std::string>> adjacent) {
+    std::vector<std::vector<std::string>> adjacent,
+    std::vector<tent::ub::InstallPlan::PeerGraph> graphs) {
     return std::make_shared<Adapter>(std::move(logical), std::move(rails),
-                                     std::move(options), std::move(adjacent));
+                                     std::move(options), std::move(adjacent),
+                                     std::move(graphs));
 }
 }  // namespace mooncake::ub_reliability

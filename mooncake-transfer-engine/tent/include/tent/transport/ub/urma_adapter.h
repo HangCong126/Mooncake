@@ -188,6 +188,7 @@ struct JettyOptions {
     uint8_t max_sge = 1;
     uint8_t rnr_retry = 7;
     uint8_t error_timeout = 17;
+    bool rotate_jfc{false};
 };
 
 struct RemoteJettyInfo {
@@ -222,6 +223,10 @@ struct WorkRequest {
     bool chip_affinity = false;
     uint8_t src_chip_id = 0xff;
     uint8_t dst_chip_id = 0xff;
+    // Optional RM hints for the already formed WR. No task ownership.
+    uint64_t deadline_ns{};
+    std::vector<uint8_t> physical_ranks{};
+    bool defer_on_pressure{false};
 };
 
 enum class CompletionCategory : uint8_t {
@@ -242,6 +247,8 @@ struct Completion {
     // Native Jetty ID that produced the completion. This is also populated
     // for entity-level flush markers whose token is deliberately zero.
     uint32_t local_jetty_id = 0;
+    bool not_executed{false};
+    bool execution_unknown{false};
 };
 
 // Pure, injectable URMA boundary. It deliberately does not know about TENT

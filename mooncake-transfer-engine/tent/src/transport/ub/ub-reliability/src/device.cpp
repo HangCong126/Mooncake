@@ -30,7 +30,27 @@ int Device::Impl::mapSgl(Pending& p, urma_sg_t& sg,
         if (it == segments.end() || it->second->closing ||
             (it->second->destroy == urma_unimport_seg) != remote)
             return EINVAL;
-        auto* physical = it->second->physical[p.index];
+        const auto& mapping = *it->second;
+        size_t route = p.index;
+        if (remote && !mapping.lanes.empty()) {
+            if (!p.target || p.target->incarnation != mapping.incarnation)
+                return ESTALE;
+            // Segment and Jetty publications can arrive in different orders.
+            const auto& eid = p.target->edges[p.route]->peer.jetty.jetty_id.eid;
+            route = p.route;
+            auto matches = [&](size_t pos) {
+                return pos < mapping.lanes.size() &&
+                       mapping.lanes[pos] == p.index &&
+                       std::equal(std::begin(eid.raw), std::end(eid.raw),
+                                  mapping.physical[pos]->seg.ubva.eid.raw);
+            };
+            if (!matches(route)) {
+                route = 0;
+                while (route < mapping.lanes.size() && !matches(route)) ++route;
+                if (route == mapping.lanes.size()) return ESTALE;
+            }
+        }
+        auto* physical = mapping.physical[route];
         const auto base = it->second->physical.front()->seg.ubva.va;
         const auto offset = s.addr - base;
         if (s.addr < base || offset > physical->seg.len ||
@@ -62,7 +82,7 @@ int Device::Impl::prepare(Pending& p, const urma_jfs_wr_t* tx,
     p.target = it->second;
     p.tx = *tx;
     p.tx.next = nullptr;
-    p.tx.tjetty = p.target->physical[p.index];
+    p.tx.tjetty = p.target->physical[p.route];
     p.cookie = tx->user_ctx;
     p.notify = tx->flag.bs.complete_enable;
     // Track even unsignalled WRs. Hide successful internal CQEs on delivery.
@@ -103,8 +123,18 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
     auto& lane = lanes[p->index];
     auto& rail = lane.rail;
     if (!lane.eligible || path.id != rail.id ||
-        lane.sends + lane.receives >= rail.jfc.depth)
+        lane.sends + lane.receives >= businessDepth(lane))
         return {};
+    if (p->routed && options.pool_enabled) {
+        size_t pending_retire = 0, quarantined = 0;
+        for (const auto& l : lanes) {
+            pending_retire += l.retired;
+            quarantined += l.quarantined;
+        }
+        if (quarantined >= options.quarantine_budget ||
+            pending_retire >= options.tombstone_budget)
+            return {};
+    }
     if (p->receive) {
         if (lane.receives >= rail.jfr.depth) return {};
         ++lane.receives;
@@ -128,7 +158,9 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
     }
     if (p->routed) {
         ++routed_pending;
-        auto& edge = *p->target->edges[p->index];
+        auto& edge = *p->target->edges[p->route];
+        ++edge.load->wrs;
+        edge.load->bytes += p->bytes;
         ++edge.wrs;
         edge.bytes += p->bytes;
     }
@@ -138,8 +170,9 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
 bool Device::Impl::claimPost(const Candidate& path, const Lease& lease) {
     const auto& p = *static_cast<Pending*>(lease.lane_context);
     const auto& lane = lanes[p.index];
+    if (p.routed && !options.claim) return !stopping;
     if (p.routed &&
-        (lane.slots[p.slot].retired || p.target->edges[p.index]->isolated))
+        (lane.slots[p.slot].retired || p.target->edges[p.route]->isolated))
         return false;
     return core::checkClaim(stopping, lane.eligible && lane.rail.id == path.id,
                             lane.generation, lease.context_incarnation,
@@ -154,7 +187,9 @@ void Device::Impl::releaseUnused(Lease lease) {
         if (p->slot && !lane.slots[p->slot].retired) ++lane.idle;
         --routed_pending;
         if (p->failed) --failed_pending;
-        auto& edge = *p->target->edges[p->index];
+        auto& edge = *p->target->edges[p->route];
+        --edge.load->wrs;
+        edge.load->bytes -= p->bytes;
         --edge.wrs;
         edge.bytes -= p->bytes;
     }
@@ -226,7 +261,10 @@ std::optional<size_t> Device::Impl::selectPath(bool peer_handshake) const {
                        if (peer_handshake) {
                            for (const auto& item : targets) {
                                const auto& t = *item.second;
-                               if (!t.closing && t.edges[begin + i]->isolated) {
+                               if (!t.closing &&
+                                   (begin + i >= t.edges.size() ||
+                                    t.lanes[begin + i] != begin + i ||
+                                    t.edges[begin + i]->isolated)) {
                                    facts.healthy = false;
                                    break;
                                }
@@ -253,30 +291,36 @@ int Device::Impl::chooseReadWritePath(const Target& target, size_t start,
                                       size_t& index) const {
     bool reachable = false;
     auto decision = core::PathRouter::select(
-        lanes.size(), start,
+        target.edges.size(), start % target.edges.size(),
         [&](size_t begin, size_t n, core::PathFacts* out) {
             for (size_t i = 0; i < n; ++i) {
-                size_t k = begin + i;
+                const size_t route = begin + i;
+                const size_t k = target.lanes[route];
                 const auto& l = lanes[k];
-                const auto& e = *target.edges[k];
+                const auto& e = *target.edges[route];
                 auto& f = out[i];
                 f.reachable = l.eligible && !l.draining && !l.awaiting_peer &&
                               std::find(rejected.begin(), rejected.end(), k) ==
                                   rejected.end();
+                if (!f.reachable) continue;
                 f.healthy = !e.isolated;
                 reachable |= f.reachable && f.healthy;
                 const auto depth = l.rail.jetty.jfs_cfg.depth;
                 f.leaseable =
                     options.pool_enabled ? l.idle != 0 : l.sends < depth;
                 auto& score = f.score;
-                score.quota_available = l.sends + l.receives < l.rail.jfc.depth;
-                score.topology_rank = l.rail.topology_rank;
+                score.quota_available = l.sends + l.receives < businessDepth(l);
+                score.topology_rank = posting_ranks && k < posting_ranks->size()
+                                          ? (*posting_ranks)[k]
+                                          : l.rail.topology_rank;
                 score.normalized_inflight =
                     double(l.sends + l.receives) / l.rail.jfc.depth;
                 score.normalized_quota_wrs =
-                    options.pool_enabled ? double(l.slots.size() - 1 - l.idle) /
-                                               (l.slots.size() - 1)
-                                         : double(l.sends) / depth;
+                    options.pool_enabled
+                        ? double(l.desired - l.idle) / l.desired
+                        : double(l.sends) / depth;
+                score.target_inflight_wrs = e.load->wrs;
+                score.target_inflight_bytes = e.load->bytes;
                 score.path_inflight_wrs = e.wrs;
                 score.path_inflight_bytes = e.bytes;
                 score.has_bandwidth_sample = e.bandwidth >= 0;
@@ -310,9 +354,14 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
     std::vector<size_t> rejected;
     for (size_t i = 0; i < lanes.size(); ++i) {
         size_t index = active;
+        size_t route = active;
         if (routed) {
-            int rc = chooseReadWritePath(*target, rotation, rejected, index);
+            int rc = chooseReadWritePath(*target, rotation, rejected, route);
             if (rc) return rc;
+            index = target->lanes[route];
+        } else if (target && (index >= target->lanes.size() ||
+                              target->lanes[index] != index)) {
+            return ENOTCONN;
         } else if (!lanes[index].eligible ||
                    (target && target->edges[index]->isolated)) {
             return ENETDOWN;
@@ -322,9 +371,11 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
         size_t capacity =
             rx ? lane.rail.jfr.depth
                : (routed ? send_capacity : lane.rail.jetty.jfs_cfg.depth);
+        if (routed && options.pool_enabled) capacity += failed_pending;
         if (queue.size() >= capacity) return EAGAIN;
         auto p = std::make_shared<Pending>();
         p->index = index;
+        p->route = route;
         p->via_jfr = via_jfr;
         p->routed = routed;
         int rc = prepare(*p, tx, rx);
@@ -355,7 +406,7 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
             continue;
         }
         if (routed) {
-            rotation = (index + 1) % lanes.size();
+            rotation = (route + 1) % target->edges.size();
             if (active != index) needs_peer_confirmation = true;
             active = index;
         }
@@ -366,11 +417,17 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
 }
 
 template <class Wr>
-int Device::Impl::chain(Wr* wr, Wr** bad, bool via_jfr) {
+int Device::Impl::chain(Wr* wr, Wr** bad, bool via_jfr,
+                        const std::vector<uint8_t>* ranks) {
     if (!bad) return EINVAL;
     *bad = wr;
     if (!wr) return EINVAL;
     std::lock_guard guard(lock);
+    posting_ranks = ranks;
+    struct ClearRanks {
+        Impl& owner;
+        ~ClearRanks() { owner.posting_ranks = nullptr; }
+    } clear{*this};
     for (auto *fast = wr, *slow = wr; fast && fast->next;) {
         fast = fast->next->next;
         slow = slow->next;
@@ -395,6 +452,11 @@ int Device::Impl::chain(Wr* wr, Wr** bad, bool via_jfr) {
 
 int Device::postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad) {
     return impl_->chain(wr, bad, false);
+}
+
+int Device::postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad,
+                            const std::vector<uint8_t>& ranks) {
+    return impl_->chain(wr, bad, false, &ranks);
 }
 
 int Device::postJettyRecvWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad) {
@@ -475,6 +537,7 @@ void Device::Impl::settle(AttemptToken token) {
     auto settlement = engine.progress(token, lane.eligible);
     if (!settlement) return;
     if (settlement->execution == Execution::kUnknown) {
+        p.unknown = true;
         p.cr = {};
         p.cr.status = URMA_CR_WR_FLUSH_ERR;
         p.cr.flag.bs.s_r = p.receive;
@@ -486,7 +549,9 @@ void Device::Impl::settle(AttemptToken token) {
         p.via_jfr ? lane.rail.jfr.user_ctx : lane.rail.jetty.user_ctx;
     if (p.receive) {
         for (auto& [key, target] : targets) {
-            if (target->closing) continue;
+            if (target->closing || p.index >= target->physical.size() ||
+                target->lanes[p.index] != p.index)
+                continue;
             const auto& id = target->physical[p.index]->id;
             if (id.id == p.cr.remote_id.id &&
                 id.uasid == p.cr.remote_id.uasid &&
@@ -500,7 +565,7 @@ void Device::Impl::settle(AttemptToken token) {
     if (p.routed && settlement->execution == Execution::kSucceeded) {
         double dt =
             std::chrono::duration<double>(Clock::now() - p.posted).count();
-        auto& rate = p.target->edges[p.index]->bandwidth;
+        auto& rate = p.target->edges[p.route]->bandwidth;
         if (dt > 0) {
             double sample = p.bytes / dt;
             rate = rate < 0 ? sample : 0.875 * rate + 0.125 * sample;
@@ -509,6 +574,45 @@ void Device::Impl::settle(AttemptToken token) {
     p.done = true;
     releaseUnused(std::move(settlement->lease));
     pending.erase(it);
+}
+
+// TENT only submits unordered one-sided WRs. Rebuild a failed local rail
+// after its own outstanding WRs drain, keeping other rails operational.
+// The new anchor remains unavailable until a fresh bootstrap imports a peer.
+void Device::Impl::repair(Lane& lane) {
+    if (ordered || !lane.draining || lane.sends || lane.receives ||
+        (lane.probe && lane.probe->in_flight))
+        return;
+    if (lane.release()) return;
+    lane.rail.jetty.shared = {};
+    if (!lane.create(options.pool_enabled ? options.send_jettys_per_rail : 0))
+        return;
+    ++lane.generation;
+    lane.rx_error = lane.draining = false;
+    lane.awaiting_peer = true;
+    lane.service_edges = !lane.edges.empty();
+}
+
+void Device::Impl::maintain() {
+    std::unique_lock guard(lock);
+    auto tick = std::max(
+        std::chrono::milliseconds(1),
+        std::min(options.refill_interval, std::chrono::milliseconds(10)));
+    while (!stopping) {
+        wake.wait_for(guard, tick, [&] { return stopping; });
+        if (stopping) break;
+        if (std::any_of(lanes.begin(), lanes.end(), [](const auto& l) {
+                return l.retired || l.draining || l.service_edges ||
+                       (l.probe && l.probe->in_flight);
+            }))
+            progress();
+        for (auto& lane : lanes) {
+            if (lane.draining)
+                repair(lane);
+            else if (lane.needsRefill() && !lane.awaiting_peer)
+                refill(lane, Clock::now());
+        }
+    }
 }
 
 void Device::Impl::progress() {
@@ -557,13 +661,18 @@ void Device::Impl::progress() {
     }
 }
 
-int Device::pollJfc(int count, urma_cr_t* records) {
+int Device::pollJfc(int count, urma_cr_t* records, bool* unknown) {
     if (count <= 0 || !records) return -EINVAL;
     auto& d = *impl_;
     std::lock_guard guard(d.lock);
     if (d.closed) return -ESHUTDOWN;
     d.progress();
     int out = 0;
+    auto emit = [&](const Pending& p) {
+        if (!p.notify && p.cr.status == URMA_CR_SUCCESS) return;
+        if (unknown) unknown[out] = p.unknown;
+        records[out++] = p.cr;
+    };
     // TENT matches independent slices by token. A missing CQE on one rail
     // must not delay a completed slice on a different rail. Preserve the
     // native FIFO contract for messages and default standalone callers.
@@ -575,8 +684,7 @@ int Device::pollJfc(int count, urma_cr_t* records) {
                 ++it;
                 continue;
             }
-            if (p.notify || p.cr.status != URMA_CR_SUCCESS)
-                records[out++] = p.cr;
+            emit(p);
             it = d.sends.erase(it);
         }
         return out;
@@ -589,7 +697,7 @@ int Device::pollJfc(int count, urma_cr_t* records) {
             !first->empty() && first->front()->done ? *first : *second;
         if (queue.empty() || !queue.front()->done) break;
         auto& p = *queue.front();
-        if (p.notify || p.cr.status != URMA_CR_SUCCESS) records[out++] = p.cr;
+        emit(p);
         d.prefer_recv = !p.receive;
         queue.pop_front();
     }
@@ -707,6 +815,7 @@ int Device::activate(PathId id, uint64_t peer_epoch) {
 void Device::Impl::stop() {
     if (stopping) return;
     stopping = true;
+    wake.notify_all();
     engine.beginStop();
     for (size_t i = 0; i < lanes.size(); ++i) fault(i);
 }

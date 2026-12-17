@@ -41,13 +41,14 @@ struct ReliabilityBinding::TargetReservation {
 
 // Aliases the provider's owning ContextPtr. Keep all native types inside
 // this bridge and the provider implementation.
-std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr&);
+std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr&, uint32_t&);
 
 namespace {
 ub_reliability::Rail makeRail(uint32_t id, const ContextPtr& ctx) {
     ub_reliability::Rail r;
     r.id = id;
-    r.context = borrowRmContext(ctx);
+    uint32_t priority{};
+    r.context = borrowRmContext(ctx, priority);
     const auto& caps = ctx->deviceInfo().capabilities;
     const JfcOptions cq;
     const JettyOptions tx;
@@ -59,11 +60,12 @@ ub_reliability::Rail makeRail(uint32_t id, const ContextPtr& ctx) {
     r.jfr.max_sge = 1;
     auto& sq = r.jetty.jfs_cfg;
     sq.trans_mode = URMA_TM_RM;
-    sq.max_sge = sq.max_rsge = 1;
+    sq.max_sge = 1;
+    sq.max_rsge = 0;
     sq.depth = std::min(tx.depth, caps.max_jetty_depth);
-    sq.priority = tx.priority;
+    sq.priority = priority;
     sq.rnr_retry = tx.rnr_retry;
-    sq.err_timeout = tx.error_timeout;
+    sq.err_timeout = 0;
     return r;
 }
 }  // namespace
@@ -73,7 +75,6 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
                                    const std::set<std::string>& topology,
                                    std::vector<DeviceInfo>& snapshot,
                                    std::shared_ptr<UrmaAdapter>& adapter) {
-    InstallPlan plan;
     CHECK_STATUS(planInstallation(config, params, snapshot, topology, plan));
     if (!plan.reliable()) {
         if (plan.physical_only) snapshot = std::move(plan.selected);
@@ -85,10 +86,20 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
         CHECK_STATUS(targets->acquire(plan));
     }
     std::vector<ub_reliability::Rail> rails;
+    DeviceInfo logical;
+
+    std::map<std::string, uint32_t> groups;
     physical.reserve(plan.selected.size());
     for (const auto& d : plan.selected) {
         physical.emplace_back();
-        CHECK_STATUS(adapter->openContext(d, params.bonding, physical.back()));
+        auto opened = adapter->openContext(d, params.bonding, physical.back());
+        if (!opened.ok()) {
+            if (!plan.ports.empty() || physical.back()) return opened;
+            physical.pop_back();
+            LOG(WARNING) << "Disable UB device " << d.topology_name << ": "
+                         << opened.ToString();
+            continue;
+        }
         const auto& ctx = physical.back();
         if (!ctx || !ctx->valid() || !ctx->deviceInfo().active ||
             ctx->deviceInfo().native_device_name != d.native_device_name ||
@@ -104,14 +115,63 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
         if (!rail.context)
             return Status::InvalidArgument(
                 "Expected native physical RM Context");
+        rail.device_group =
+            groups.emplace(d.native_device_path, groups.size()).first->second;
+        if (rails.empty()) logical = d;
+        // Publish the most restrictive nonzero native limits. TENT alone
+        // owns the slice size and splitting policy.
+        auto include_limit = [](uint32_t& limit, uint32_t n) {
+            if (n && (!limit || n < limit)) limit = n;
+        };
+        const auto& caps = ctx->deviceInfo().capabilities;
+        include_limit(logical.capabilities.max_read_size, caps.max_read_size);
+        include_limit(logical.capabilities.max_write_size, caps.max_write_size);
+        if (plan.probe && !plan.probe_filter.empty()) {
+            rail.probe_enabled =
+                std::any_of(plan.probe_filter.begin(), plan.probe_filter.end(),
+                            [&](const auto& name) {
+                                return name == d.native_device_name ||
+                                       name == d.topology_name ||
+                                       name == d.native_device_name + ":eid" +
+                                                   std::to_string(d.eid_index);
+                            });
+        }
+        if (plan.verbose &&
+            (!plan.dump_limit || rails.size() < plan.dump_limit))
+            LOG(INFO) << "UB physical port " << d.topology_name
+                      << " eid=" << d.eid;
+        params.physical_names.push_back(d.topology_name);
         rails.push_back(std::move(rail));
     }
     // Anchor the logical NIC at a real topology entry already visible to
     // TENT. Only this context is advertised; physical ports stay private.
-    auto logical = plan.selected.front();
+    if (rails.empty())
+        return Status::DeviceNotFound("No physical RM Context opened");
+    // TENT queues are logical fan-in views. Native JFC counts are checked
+    // per physical device in selectPorts, never against the first NIC again.
+    logical.capabilities.max_jfc = 0;
+    params.reliable_device = true;
+    if (!plan.pool) params.task_max_inflight_attempts = 0;
     logical.native_device_name = "reliable_dev";
     ub_reliability::Options options;
     options.pool_enabled = plan.pool;
+    options.require_same_eid_scope = plan.require_scope;
+    options.native_descriptors = true;
+    options.jfc_reserve = plan.pool ? plan.credit_reserve : 0;
+    options.probe_depth = plan.probe_depth;
+    options.source_page_size = plan.source_page_size;
+    options.refill_extra = plan.refill_extra;
+    options.replacement_reserve = plan.replacement_reserve;
+    options.drain_batch = plan.drain_batch;
+    options.refill_backoff_max = std::chrono::milliseconds(plan.cooldown_ms);
+    options.stop_timeout = std::chrono::milliseconds(plan.stop_ms);
+    options.claim = plan.claim;
+    options.require_peer_ports = plan.require_peer_ports;
+    options.post_rejection_cap = plan.post_rejection_cap;
+    options.peer_budget = plan.peer_budget;
+    options.background_maintenance = true;
+    options.quarantine_budget = plan.quarantine_budget;
+    options.tombstone_budget = plan.tombstone_budget;
     options.send_jettys_per_rail = plan.members;
     options.native_probe = plan.probe;
     options.send_timeout = std::chrono::milliseconds(params.slice_timeout_ms);
@@ -120,10 +180,10 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
     options.probe_backoff_max = std::chrono::milliseconds(plan.backoff_ms);
     options.probe_retire_interval = plan.retire_interval;
     options.refill_interval = std::chrono::milliseconds(plan.refill_ms);
-    std::vector<std::vector<std::string>> adjacent;
-    for (const auto& port : plan.ports) adjacent.push_back(port.remote_eids);
-    auto next = ub_reliability::makeTentAdapter(logical, std::move(rails),
-                                                options, std::move(adjacent));
+    auto next = ub_reliability::makeTentAdapter(
+        logical, std::move(rails), options, {},
+        plan.enforce_adjacency ? plan.graphs
+                               : std::vector<InstallPlan::PeerGraph>{});
     CHECK_STATUS(next->initialize());
     provider = std::move(adapter);
     adapter = std::move(next);

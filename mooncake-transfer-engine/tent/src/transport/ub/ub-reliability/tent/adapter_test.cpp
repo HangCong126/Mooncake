@@ -29,20 +29,160 @@ DeviceInfo logicalNic() {
 }
 
 std::shared_ptr<UrmaAdapter> reliableAdapter(
-    ub_reliability::Options options = {}) {
-    options.native_probe = true;
-    std::vector<ub_reliability::Rail> rails(2);
+    ub_reliability::Options options = {},
+    const std::vector<uint16_t>& scopes = {}, bool probe = true) {
+    options.native_probe = probe;
+    std::vector<ub_reliability::Rail> rails(scopes.empty() ? 2 : scopes.size());
     uint32_t id = 0;
     for (auto& r : rails) {
         r.id = ++id;
         r.context = std::make_shared<urma_context_t>();
         r.context->eid_index = id;
+        if (!scopes.empty()) {
+            auto& eid = r.context->eid;
+            eid.raw[0] = 0xfe;
+            eid.raw[1] = 0x80;
+            eid.raw[4] = scopes[id - 1] >> 8;
+            eid.raw[5] = scopes[id - 1] & 0xff;
+            eid.raw[15] = id;
+        }
         r.jfc.depth = r.jfr.depth = r.jetty.jfs_cfg.depth = 64;
         r.jfr.max_sge = r.jetty.jfs_cfg.max_sge = 1;
         r.jfr.trans_mode = r.jetty.jfs_cfg.trans_mode = URMA_TM_RM;
     }
     return ub_reliability::makeTentAdapter(logicalNic(), std::move(rails),
                                            std::move(options));
+}
+
+struct PeerSide {
+    std::shared_ptr<UrmaAdapter> adapter;
+    ContextPtr ctx;
+    JfcPtr queue;
+    JettyPtr jetty;
+    LocalSegmentPtr local;
+    RemoteSegmentPtr remote;
+    RemoteJettyInfo info;
+    bool bound{};
+
+    void open(const std::vector<uint16_t>& scopes, bool require_scope = true,
+              bool probe = true) {
+        ub_reliability::Options options;
+        options.require_same_eid_scope = require_scope;
+        adapter = reliableAdapter(options, scopes, probe);
+        BondingOptions opts;
+        opts.transport_mode = TransportMode::kRm;
+        ASSERT_TRUE(adapter->initialize().ok());
+        ASSERT_TRUE(adapter->openContext(logicalNic(), opts, ctx).ok());
+        ASSERT_TRUE(adapter->createJfc(ctx, {}, queue).ok());
+        ASSERT_TRUE(adapter->createJetty(ctx, queue, {}, jetty).ok());
+        info.transport_mode = TransportMode::kRm;
+        ASSERT_TRUE(adapter->exportJettyContext(jetty, info.context).ok());
+        ASSERT_TRUE(
+            adapter->registerLocalSegment(ctx, 4096, 128, {}, local).ok());
+    }
+    ~PeerSide() {
+        if (!adapter) return;
+        if (remote) {
+            EXPECT_TRUE(adapter->unimportRemoteSegment(remote).ok());
+        }
+        if (local) {
+            EXPECT_TRUE(adapter->unregisterLocalSegment(local).ok());
+        }
+        if (bound) {
+            EXPECT_TRUE(adapter->unbindJetty(jetty).ok());
+        }
+        if (jetty) {
+            EXPECT_TRUE(adapter->deleteJetty(jetty).ok());
+        }
+        if (queue) {
+            EXPECT_TRUE(adapter->deleteJfc(queue).ok());
+        }
+        if (ctx) {
+            EXPECT_TRUE(adapter->closeContext(ctx).ok());
+        }
+        EXPECT_TRUE(adapter->shutdown().ok());
+    }
+};
+
+TEST(PhysicalRouting, PairsJettyAndSegmentByEidNotOrdinal) {
+    struct Case {
+        std::vector<uint16_t> local, remote;
+        bool require_scope, allowed;
+    };
+    for (const auto& c :
+         std::vector<Case>{{{0x3f}, {0x3e}, true, false},
+                           {{0x3f}, {0x3e}, false, true},
+                           {{0x3f, 0x3e}, {0xab3e, 0xcd3f}, true, true},
+                           {{0x3f, 0x3e}, {0x3e}, true, true},
+                           {{0x3e}, {0x3f, 0x3e}, true, true}}) {
+        ASSERT_EQ(fake::state.live, 0);
+        fake::state = {};
+        PeerSide a, b;
+        ASSERT_NO_FATAL_FAILURE(a.open(c.local, c.require_scope));
+        ASSERT_NO_FATAL_FAILURE(b.open(c.remote));
+        auto& api = *a.adapter;
+        a.bound = api.bindJetty(a.jetty, b.info).ok();
+        EXPECT_EQ(a.bound, c.allowed);
+        EXPECT_EQ(
+            api.importRemoteSegment(a.ctx, b.local->descriptor(), {}, a.remote)
+                .ok(),
+            c.allowed);
+        if (!a.bound || !a.remote) continue;
+        WorkRequest wr;
+        wr.operation = Operation::WRITE;
+        wr.local_address = wr.remote_address = 4096;
+        wr.length = 32;
+        wr.local_segment = a.local;
+        wr.remote_segment = a.remote;
+        for (size_t n = 0; n < 2; ++n) {
+            wr.token = n + 1;
+            size_t posted{};
+            ASSERT_TRUE(api.post(a.jetty, {wr}, posted).ok());
+            ASSERT_EQ(posted, 1u);
+            const auto& call = fake::state.calls.at(n);
+            const auto& dst = call.tx.rw.dst.sge->tseg->seg.ubva.eid;
+            EXPECT_EQ(call.tx.tjetty->id.eid.raw[15], dst.raw[15]);
+            if (c.require_scope) {
+                EXPECT_EQ(dst.raw[5], c.local.at(call.rail - 1) & 0xff);
+            }
+            fake::state.finish(n, 32);
+            std::vector<Completion> out;
+            ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+            ASSERT_EQ(out.size(), 1u);
+            EXPECT_EQ(out[0].category, CompletionCategory::SUCCESS);
+        }
+    }
+    EXPECT_EQ(fake::state.live, 0);
+}
+
+TEST(PhysicalRouting, MissingProbeAreaDoesNotDisableBusinessTraffic) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide a, b;
+    ASSERT_NO_FATAL_FAILURE(a.open({0x3f}));
+    ASSERT_NO_FATAL_FAILURE(b.open({0x3f}, true, false));
+    auto& api = *a.adapter;
+    a.bound = api.bindJetty(a.jetty, b.info).ok();
+    ASSERT_TRUE(a.bound);
+    ASSERT_TRUE(
+        api.importRemoteSegment(a.ctx, b.local->descriptor(), {}, a.remote)
+            .ok());
+    WorkRequest wr;
+    wr.operation = Operation::WRITE;
+    wr.local_address = wr.remote_address = 4096;
+    wr.length = 32;
+    wr.local_segment = a.local;
+    wr.remote_segment = a.remote;
+    wr.token = 27;
+    size_t posted = 0;
+    ASSERT_TRUE(api.post(a.jetty, {wr}, posted).ok());
+    ASSERT_EQ(posted, 1u);
+    fake::state.finish(0, 0, URMA_CR_LOC_ACCESS_ERR);
+    std::vector<Completion> out;
+    ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().native_status, 4);
+    EXPECT_EQ(fake::state.calls.size(), 1u);
 }
 
 class ReliableTransport : public ::testing::TestWithParam<bool> {};

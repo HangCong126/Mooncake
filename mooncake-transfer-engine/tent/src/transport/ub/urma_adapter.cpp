@@ -1919,11 +1919,13 @@ class RealUrmaAdapter final : public UrmaAdapter {
 }  // namespace
 
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
-std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr& ctx) {
+std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr& ctx,
+                                                uint32_t& priority) {
     auto real = std::dynamic_pointer_cast<RealContext>(ctx);
     if (!real || real->isBondingDevice() ||
         real->transportMode() != TransportMode::kRm)
         return {};
+    priority = real->ctpPriority();
     return std::shared_ptr<urma_context_t>(ctx, real->native());
 }
 #endif

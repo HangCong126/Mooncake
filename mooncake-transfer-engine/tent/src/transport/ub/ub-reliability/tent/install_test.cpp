@@ -166,7 +166,138 @@ TEST_F(Selection, ProbeOnlyUsesNativePreferenceAndRequiresPhysicalBinding) {
     cfg->set("transports/ub/device_filter", Json::array({"bonding0"}));
     EXPECT_FALSE(select(*cfg).ok());
     cfg->set("transports/ub/device_filter", Json::array({"udma2", "missing"}));
+    ASSERT_TRUE(select(*cfg).ok());
+    ASSERT_EQ(plan.selected.size(), 1u);
+    EXPECT_EQ(plan.selected.front().native_device_name, "udma2");
+}
+
+TEST_F(Selection, PooledFilterAllowsHostSpecificDeviceNames) {
+    auto cfg = engineConfig(true, true);
+    cfg->set("transports/ub/physical_only", true);
+    cfg->set("transports/ub/auto_import/eids_per_device", 2);
+    cfg->set("transports/ub/device_filter",
+             Json::array({"udmac0d1e2", "udmac0d1e3", "udmac0d1e4",
+                          "udmac1d1e2", "udmac1d1e3", "udmac1d1e4"}));
+    const auto sample = devices.back();
+    devices.clear();
+    topology.clear();
+    for (const auto* name : {"udmac0d1e3", "udmac1d1e3", "other"}) {
+        for (auto index : {2u, 35u, 68u}) {
+            auto d = sample;
+            d.native_device_name = name;
+            d.native_device_path = std::string("/fake/") + name;
+            d.eid_index = index;
+            d.eid = "fe80:0000:003f:0000:0000:0000:0000:000" +
+                    std::to_string(devices.size() + 1);
+            d.topology_name =
+                "ub:" + d.native_device_name + ":eid" + std::to_string(index);
+            topology.insert(d.topology_name);
+            devices.push_back(d);
+        }
+    }
+    ASSERT_TRUE(select(*cfg).ok());
+    ASSERT_EQ(plan.selected.size(), 4u);
+    for (size_t i = 0; i < plan.selected.size(); ++i) {
+        EXPECT_EQ(plan.selected[i].native_device_name,
+                  i < 2 ? "udmac0d1e3" : "udmac1d1e3");
+        EXPECT_EQ(plan.selected[i].eid_index, i % 2 ? 68u : 35u);
+    }
+    cfg->set("transports/ub/device_filter", Json::array({"missing"}));
     EXPECT_FALSE(select(*cfg).ok());
+}
+
+TEST_F(Selection, ImportLimitPrecedesActiveAndFilterChecks) {
+    auto cfg = engineConfig(true, false);
+    ASSERT_TRUE(select(*cfg).ok());
+    auto d = plan.selected.front();
+    devices = {d, d};
+    devices[0].eid_index = 39;
+    devices[0].active = false;
+    devices[1].eid_index = 72;
+    devices[1].topology_name = "ub:" + d.native_device_name + ":eid72";
+    topology.insert(devices[1].topology_name);
+    EXPECT_FALSE(select(*cfg).ok());
+    cfg->set("transports/ub/auto_import/eids_per_device", 2);
+    ASSERT_TRUE(select(*cfg).ok());
+    ASSERT_EQ(plan.selected.size(), 1u);
+    EXPECT_EQ(plan.selected.front().eid_index, 72u);
+}
+
+TEST_F(Selection, DeclaredScopeMatchesTwoGroupsAndLowByteOfThird) {
+    auto cfg = engineConfig(true, true);
+    ASSERT_TRUE(select(*cfg).ok());
+    devices = {plan.selected.front()};
+    auto& d = devices.front();
+    d.eid = "fe80:1234:003f:0000:0000:0000:0000:0001";
+    cfg->set("transports/ub/probe/local_ports",
+             Json::array({Json{{"id", "l"},
+                               {"bind", d.native_device_name + ":eid" +
+                                            std::to_string(d.eid_index)}}}));
+    cfg->set("transports/ub/probe/adjacency",
+             Json::parse(R"({"p":{"l":["r"]}})"));
+    for (const std::string prefix : {"FE80:1234:ab3F", "fe80:1234:003e",
+                                     "fe81:1234:003f", "fe80:1235:003f"}) {
+        cfg->set(
+            "transports/ub/probe/peers/p/ports",
+            Json::array({Json{{"id", "r"},
+                              {"eid", prefix + ":0000:0000:0000:0000:0002"}}}));
+        EXPECT_EQ(select(*cfg).ok(), prefix == "FE80:1234:ab3F") << prefix;
+    }
+    cfg->set("transports/ub/probe/adjacency_policy/require_same_eid_scope",
+             false);
+    ASSERT_TRUE(select(*cfg).ok());
+    cfg->set("transports/ub/device_filter",
+             Json::array({d.native_device_name}));
+    EXPECT_FALSE(select(*cfg).ok());
+}
+
+TEST(ReliableWrite, DistinguishesExpiryAmbiguityAndBackpressure) {
+    enum Scenario { Expired, Unknown, Pressure };
+    for (auto scenario : {Expired, Unknown, Pressure}) {
+        ASSERT_EQ(fake::state.live, 0);
+        fake::state = {};
+        fake::state.loopback = true;
+        auto cfg = engineConfig(true, false);
+        cfg->set("transports/ub/honor_request_deadline", true);
+        cfg->set("transports/ub/retry_timeout_write", false);
+        if (scenario == Pressure) cfg->set("transports/ub/max_retries", 0);
+        {
+            TransferEngine engine(cfg);
+            ASSERT_TRUE(engine.hasTransport(UB));
+            std::array<uint8_t, 128> data{};
+            ASSERT_TRUE(
+                engine.registerLocalMemory(data.data(), data.size()).ok());
+            Request req{Request::WRITE,
+                        data.data(),
+                        LOCAL_SEGMENT_ID,
+                        reinterpret_cast<uint64_t>(data.data() + 64),
+                        64,
+                        PRIO_HIGH,
+                        std::nullopt,
+                        UB};
+            if (scenario == Expired)
+                req.deadline_ns = 1;
+            else if (scenario == Pressure)
+                fake::state.reject = EAGAIN;
+            else
+                fake::state.unknown = EIO;
+            auto batch = engine.allocateBatch(1);
+            ASSERT_TRUE(engine.submitTransfer(batch, {req}).ok());
+            TransferStatus result{PENDING, 0};
+            for (int i = 0; i < 3000 && result.s == PENDING; ++i) {
+                ASSERT_TRUE(engine.getTransferStatus(batch, result).ok());
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            EXPECT_NE(result.s, PENDING);
+            EXPECT_EQ(result.s == COMPLETED, scenario == Pressure);
+            EXPECT_TRUE(engine.freeBatch(batch).ok());
+            EXPECT_TRUE(
+                engine.unregisterLocalMemory(data.data(), data.size()).ok());
+        }
+        EXPECT_EQ(fake::state.calls.size(),
+                  scenario == Expired ? 0u : (scenario == Pressure ? 2u : 1u));
+        EXPECT_EQ(fake::state.live, 0);
+    }
 }
 
 TEST_F(Selection, RejectsIncompatibleModesAndOverrides) {

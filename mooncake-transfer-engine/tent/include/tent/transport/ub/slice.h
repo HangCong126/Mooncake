@@ -347,6 +347,19 @@ class UbSlice : public std::enable_shared_from_this<UbSlice> {
         return !canceled;
     }
 
+    // Only for a provider-confirmed zero acceptance. Keep the attempt ID
+    // monotonic, but do not spend a retry or report this WR as posted.
+    bool deferRejected(const UbAttemptToken& token) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!matchesActiveAttemptLocked(token) ||
+            state_ != UbSliceState::kPosted)
+            return false;
+        state_ = UbSliceState::kQueued;
+        posted_ns_ = 0;
+        queued_ns_ = steadyNowNs();
+        return true;
+    }
+
     // Resolves exactly one posting attempt. Retriable errors move the logical
     // slice back to kRetryPending without notifying the task. Duplicate or
     // stale completions are ignored by matching attempt and endpoint
@@ -658,6 +671,17 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
 
     [[nodiscard]] const Request& request() const { return request_; }
 
+    bool acquireAttempt(uint32_t limit) {
+        auto current = attempts_.load(std::memory_order_relaxed);
+        while (current < limit) {
+            if (attempts_.compare_exchange_weak(current, current + 1,
+                                                std::memory_order_relaxed))
+                return true;
+        }
+        return false;
+    }
+    void releaseAttempt() { attempts_.fetch_sub(1, std::memory_order_relaxed); }
+
     // Must be called before the task is submitted to the workers.
     void enableTrace() { trace_enabled_ = true; }
     [[nodiscard]] bool traceEnabled() const { return trace_enabled_; }
@@ -860,6 +884,7 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
         return true;
     }
 
+    std::atomic<uint32_t> attempts_{0};
     const Request request_;
     const uint64_t created_ns_;
     mutable std::mutex mutex_;

@@ -68,16 +68,6 @@ urma_status_t urma_bind_jetty(urma_jetty_t*, urma_target_jetty_t*) {
     return URMA_FAIL;
 }
 urma_status_t urma_unbind_jetty(urma_jetty_t*) { return URMA_FAIL; }
-urma_status_t urma_get_rjetty(urma_jetty_t*, urma_rjetty_t**, uint32_t*) {
-    return URMA_FAIL;
-}
-void urma_put_rjetty(urma_rjetty_t*) {}
-urma_status_t urma_get_seg_ctx(urma_target_seg_t*, urma_seg_t**, uint32_t*) {
-    return URMA_FAIL;
-}
-void urma_put_seg_ctx(urma_seg_t*) {}
 urma_jfce_t* urma_create_jfce(urma_context_t*) { return nullptr; }
 urma_status_t urma_delete_jfce(urma_jfce_t*) { return URMA_FAIL; }
-urma_token_id_t* urma_alloc_token_id(urma_context_t*) { return nullptr; }
-urma_status_t urma_free_token_id(urma_token_id_t*) { return URMA_FAIL; }
 }

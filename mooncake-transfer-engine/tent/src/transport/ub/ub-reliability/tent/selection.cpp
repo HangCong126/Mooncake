@@ -43,6 +43,11 @@ std::string normalizeEid(std::string eid) {
     return eid;
 }
 
+// EID scope is the first two groups and the low byte of group three.
+bool sameScope(const std::string& a, const std::string& b) {
+    return a.compare(0, 10, b, 0, 10) == 0 && a.compare(12, 2, b, 12, 2) == 0;
+}
+
 Status readPorts(const Json& probe, InstallPlan& plan) {
     if (!probe.contains("local_ports") && !probe.contains("peers") &&
         !probe.contains("adjacency"))
@@ -87,7 +92,10 @@ Status readPorts(const Json& probe, InstallPlan& plan) {
                 !eids.insert(eid).second)
                 return invalid("probe/peers invalid or duplicate port");
         }
+        auto& declared = plan.graphs.emplace_back();
+        declared.eids = eids;
         for (auto& p : plan.ports) {
+            auto& links = declared.edges.emplace_back();
             const auto& adjacent = edges.at(p.id);
             if (!adjacent.is_array() || adjacent.empty())
                 return invalid("probe/adjacency missing remote port");
@@ -98,6 +106,7 @@ Status readPorts(const Json& probe, InstallPlan& plan) {
                     return invalid(
                         "probe/adjacency unknown or duplicate remote id");
                 p.remote_eids.push_back(ids.at(id));
+                links.push_back(ids.at(id));
             }
         }
     }
@@ -137,28 +146,130 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
         out = n.get<uint32_t>();
         return Status::OK();
     };
+    // Keep validating the legacy deployment schema even for fixed policies
+    // such as on-demand verification and a single standalone probe slot.
+    auto protocol =
+        cfg.value("bootstrap", Json::object()).value("protocol", "auto");
+    if (protocol != "auto" && protocol != "v1" && protocol != "v2")
+        return invalid("unknown bootstrap/protocol");
+    const auto observable = cfg.value("observability", Json::object());
+    p.verbose = observable.value("verbose_events", false);
+    CHECK_STATUS(number(observable, "sample_every", p.sample_every, true));
+    CHECK_STATUS(number(observable, "topology_dump_limit", p.dump_limit, true));
+    uint32_t unused{};
+    CHECK_STATUS(number(send, "max_creating_per_key", unused));
+    CHECK_STATUS(number(pool, "cooldown_ms", p.cooldown_ms));
+    CHECK_STATUS(number(pool, "drain_flush_batch", p.drain_batch));
+    CHECK_STATUS(number(pool, "stop_timeout_ms", p.stop_ms));
+    CHECK_STATUS(number(probe, "source_page_size", p.source_page_size, true));
+    for (auto k : {"drain_quarantine_threshold", "retire_timeout_ms"})
+        CHECK_STATUS(number(pool, k, unused));
+    for (auto k : {"business_fault_grace_ms", "area_reimport_threshold",
+                   "credit_reserve"})
+        CHECK_STATUS(number(probe, k, unused, true));
+    for (auto k : {"failure_threshold", "max_inflight_per_port",
+                   "max_retired_generations_per_port"})
+        CHECK_STATUS(number(probe, k, unused));
+    CHECK_STATUS(number(probe, "post_rejection_cap", p.post_rejection_cap));
+    CHECK_STATUS(number(probe, "peer_budget", p.peer_budget));
+    CHECK_STATUS(number(probe.value("adjacency_policy", Json::object()),
+                        "param_error_invalidate_threshold", unused, true));
+    const auto test = probe.value("test", Json::object());
+    CHECK_STATUS(number(test, "interval_ms", unused));
+    if (test.value("periodic_all", false) || !test.value("apply_health", true))
+        return invalid(
+            "probe test overrides require an injected test provider");
+    p.enforce_adjacency = probe.value("enforce_adjacency", true);
+    if (probe.contains("device_filter")) {
+        const auto& filter = probe.at("device_filter");
+        if (filter.is_string())
+            p.probe_filter.push_back(filter.get<std::string>());
+        else
+            p.probe_filter = filter.get<std::vector<std::string>>();
+        for (auto& name : p.probe_filter)
+            if (name.empty()) return invalid("empty probe/device_filter entry");
+    }
     CHECK_STATUS(number(cfg.value("auto_import", Json::object()),
                         "eids_per_device", p.eids_per_device));
+    p.require_scope = cfg.value("require_same_eid_scope", true);
+    p.declared_scope = probe.value("adjacency_policy", Json::object())
+                           .value("require_same_eid_scope", true);
+    if (probe.contains("local_ports") &&
+        (!params.device_filter.empty() ||
+         !probe.value("device_filter", Json::array()).empty()))
+        return invalid(
+            "declared probe ports cannot be combined with device_filter");
+    p.jetty_reuse =
+        cfg.value("jetty_reuse", Json::object()).value("enable", false);
+    if (p.jetty_reuse && params.bonding.transport_mode != TransportMode::kRm)
+        return invalid("jetty_reuse requires RM");
     if (p.pool) {
         const auto budget = cfg.value("native_budget", Json::object());
         CHECK_STATUS(number(cfg, "max_target_jetties_per_node", p.max_targets));
-        CHECK_STATUS(number(budget, "max_jetty_per_device", p.max_jettys));
+        CHECK_STATUS(
+            number(budget, "max_jetty_per_device", p.max_jettys, true));
         CHECK_STATUS(
             number(budget, "replacement_reserve", p.replacement_reserve, true));
-        CHECK_STATUS(number(pool, "business_desired_serving", p.members));
+        p.claim = pool.value("claim", Json::object()).value("enabled", true);
+        CHECK_STATUS(
+            number(send, "jfc_credit_reserve", p.credit_reserve, true));
+        CHECK_STATUS(number(cfg, "quarantine_budget", p.quarantine_budget));
+        CHECK_STATUS(number(cfg, "tombstone_budget", p.tombstone_budget));
+        auto renamed = [&](const char* key, const char* old, uint32_t& val) {
+            if (pool.contains(key) && send.contains(old))
+                return invalid(std::string("duplicate pool setting ") + key);
+            return send.contains(old) ? number(send, old, val)
+                                      : number(pool, key, val);
+        };
+        CHECK_STATUS(renamed("business_desired_serving", "desired_per_context",
+                             p.members));
+        p.refill_extra = p.members;
+        CHECK_STATUS(
+            number(pool, "business_refill_extra_size", p.refill_extra));
+        uint32_t minimum = p.members, maximum = p.members;
+        CHECK_STATUS(number(pool, "business_min_size", minimum));
+        CHECK_STATUS(number(pool, "business_max_size", maximum));
+        if (p.members < minimum || p.members > maximum)
+            return invalid("business_desired_serving outside pool limits");
         uint32_t initial = p.members;
         CHECK_STATUS(number(pool, "business_initial_size", initial));
-        CHECK_STATUS(number(pool, "refill_interval_ms", p.refill_ms));
+        CHECK_STATUS(
+            renamed("refill_interval_ms", "refill_interval_ms", p.refill_ms));
         if (p.members > UINT16_MAX || initial != p.members)
             return invalid(
                 "jetty_pool requires initial_size equal to desired_serving in "
                 "[1,65535]");
     }
     if (p.probe) {
-        if (probe.value("provider", "standalone") != "standalone" ||
+        // In automatic discovery the old "pool" default resolved to a
+        // standalone probe provider with a dedicated completion queue.
+        const auto provider = probe.value("provider", "standalone");
+        const bool automatic =
+            !probe.contains("local_ports") && provider == "pool";
+        if ((!automatic && provider != "standalone") ||
             probe.value("jfc_mode", "dedicated") != "dedicated")
             return invalid(
                 "probe requires provider=standalone and jfc_mode=dedicated");
+        CHECK_STATUS(number(probe, "jfc_depth", p.probe_depth));
+        uint32_t successes = 1;
+        CHECK_STATUS(number(probe, "recover_success_threshold", successes));
+        const auto hs = probe.value("handshake", Json::object());
+        CHECK_STATUS(number(hs, "refresh_interval_ms", p.refresh_ms));
+        CHECK_STATUS(number(hs, "retry_backoff_ms", p.retry_ms));
+        CHECK_STATUS(number(hs, "threads", p.handshake_threads));
+        CHECK_STATUS(number(hs, "timeout_ms", p.handshake_timeout_ms));
+        CHECK_STATUS(number(hs, "withdraw_grace", p.withdraw_grace));
+        p.require_peer_ports = hs.value("require_peer_ports", false);
+        if (p.handshake_timeout_ms < 100 || p.handshake_timeout_ms > 30000 ||
+            p.handshake_timeout_ms > p.refresh_ms || p.handshake_threads > 4)
+            return invalid("invalid probe handshake timeout or thread count");
+        if (p.refresh_ms < 1000 || p.refresh_ms > 600000 || p.retry_ms < 100 ||
+            p.retry_ms > 60000)
+            return invalid("invalid probe handshake interval");
+        if (!probe.value("stop_on_recovery", true) || successes != 1 ||
+            p.probe_depth < 8 || probe.contains("target_map"))
+            return invalid(
+                "invalid probe recovery, JFC depth or obsolete target_map");
         CHECK_STATUS(number(probe, "interval_ms", p.interval_ms));
         CHECK_STATUS(number(probe, "timeout_ms", p.timeout_ms));
         CHECK_STATUS(number(probe, "backoff_max_ms", p.backoff_ms));
@@ -219,18 +330,12 @@ Status selectPorts(const Json& cfg, const UbParams& params,
             "device_filter");
     std::vector<const DeviceInfo*> candidates;
     for (const auto& d : devices) {
-        if (!d.active || !topology.count(d.topology_name) ||
-            isBondingDevice(d) || d.native_device_name.empty() ||
+        if (isBondingDevice(d) || d.native_device_name.empty() ||
             d.native_device_path.empty() || !canonical(d.eid))
             continue;
         if (!records.empty()) {
             if (!physical.count(&d)) continue;
         } else if (d.eid_index && d.eid_index < 34)
-            continue;
-        if (!params.device_filter.empty() &&
-            std::none_of(params.device_filter.begin(),
-                         params.device_filter.end(),
-                         [&](const auto& f) { return matches(d, f); }))
             continue;
         candidates.push_back(&d);
     }
@@ -248,7 +353,10 @@ Status selectPorts(const Json& cfg, const UbParams& params,
         for (const auto& port : p.ports) {
             const DeviceInfo* found = nullptr;
             for (auto d : candidates) {
-                if (!matches(*d, port.bind) ||
+                if (!d->active || !topology.count(d->topology_name)) continue;
+                const auto short_name = d->native_device_name + ":eid" +
+                                        std::to_string(d->eid_index);
+                if ((!matches(*d, port.bind) && short_name != port.bind) ||
                     (!port.eid.empty() && port.eid != normalizeEid(d->eid)))
                     continue;
                 if (found)
@@ -260,6 +368,13 @@ Status selectPorts(const Json& cfg, const UbParams& params,
                 return invalid(
                     "probe/local_ports missing or duplicate physical port " +
                     port.bind);
+            if (p.declared_scope) {
+                const auto local = normalizeEid(found->eid);
+                for (const auto& remote : port.remote_eids)
+                    if (!sameScope(local, remote))
+                        return invalid("probe/adjacency crosses EID scope: " +
+                                       port.bind + " -> " + remote);
+            }
             p.selected.push_back(*found);
         }
     } else {
@@ -268,16 +383,25 @@ Status selectPorts(const Json& cfg, const UbParams& params,
             if (records.empty() &&
                 count[d->native_device_path]++ >= p.eids_per_device)
                 continue;
+            if (!d->active || !topology.count(d->topology_name)) continue;
+            if (!params.device_filter.empty() &&
+                std::none_of(params.device_filter.begin(),
+                             params.device_filter.end(),
+                             [&](const auto& f) { return matches(*d, f); }))
+                continue;
             p.selected.push_back(*d);
         }
     }
-    for (const auto& name : params.device_filter)
-        if (std::none_of(p.selected.begin(), p.selected.end(),
-                         [&](const auto& d) { return matches(d, name); }))
-            return invalid("device_filter has no trusted physical match for " +
-                           name);
-    if (p.selected.empty())
+    // device_filter is an allowlist shared across hosts. Candidates
+    // already matched at least one entry. Explicit identities and probe
+    // bindings have separate, strict checks above.
+    if (p.selected.empty()) {
+        if (!params.device_filter.empty())
+            return invalid(
+                "device_filter matched no active trusted physical "
+                "EID in UB topology");
         return invalid("no active trusted physical EID in UB topology");
+    }
     if (p.pool && p.selected.size() > p.max_targets)
         return invalid(
             "max_target_jetties_per_node below number of physical ports");
@@ -296,6 +420,8 @@ Status selectPorts(const Json& cfg, const UbParams& params,
             needed + (p.pool ? p.replacement_reserve : 0u) > budget)
             return invalid("insufficient native_budget for " +
                            d.native_device_name);
+        if (p.pool && caps.max_jfc_depth <= p.credit_reserve)
+            return invalid("no JFC credits left for business WRs");
         if (!caps.max_jetty_depth ||
             caps.max_jfc < count * (1u + unsigned(p.probe)) ||
             !caps.max_jfc_depth || !caps.max_jfr_depth || !caps.max_send_sge ||
@@ -326,7 +452,19 @@ Status planInstallation(const Config& config, const UbParams& params,
         }
         InstallPlan result;
         CHECK_STATUS(settings(cfg, params, result));
-        CHECK_STATUS(selectPorts(cfg, params, snapshot, topology, result));
+        auto visible = topology;
+        const auto allow =
+            config.getArray<std::string>("topology/rdma_whitelist");
+        const auto deny =
+            config.getArray<std::string>("topology/rdma_blacklist");
+        for (const auto& dev : snapshot) {
+            const auto& key = dev.native_device_name;
+            if ((!allow.empty() &&
+                 std::find(allow.begin(), allow.end(), key) == allow.end()) ||
+                std::find(deny.begin(), deny.end(), key) != deny.end())
+                visible.erase(dev.topology_name);
+        }
+        CHECK_STATUS(selectPorts(cfg, params, snapshot, visible, result));
         plan = std::move(result);
         return Status::OK();
     } catch (const Json::exception& e) {

@@ -5,7 +5,10 @@
 
 #include "ub_reliability/device.h"
 
+#include <cstdlib>
 #include <deque>
+#include <condition_variable>
+#include <thread>
 #include <unordered_map>
 
 namespace mooncake::ub_reliability {
@@ -20,15 +23,21 @@ struct SendSlot {
     void beginFlush();
     bool drainSq();
     bool destroyRetired();
-    Clock::time_point refill_at{};
+    bool quarantined{};
 };
 
 // Shared by logical Jettys bound to the same remote path. A failed local
 // send slot and a failed path have separate lifetimes.
+struct TargetLoad {
+    uint64_t wrs{}, bytes{};
+};
+
 struct Edge {
+    std::shared_ptr<TargetLoad> load;
     Peer peer;
     bool verify{}, isolated{};
     uint64_t failures{};
+    uint32_t rejections{};
     Clock::time_point next{}, forget_after{};
     uint64_t wrs{}, bytes{};
     double bandwidth{-1};
@@ -44,12 +53,15 @@ struct Lane {
     urma_jfr_t* jfr{};
     std::vector<SendSlot> slots;
     size_t cursor{};
-    size_t idle{}, retired{};
+    size_t idle{}, retired{}, quarantined{}, desired{}, serving{};
+    Clock::time_point refill_at{};
+    std::chrono::milliseconds backoff{};
+    bool needsRefill() const { return retired || serving < desired; }
     bool service_edges{};
     std::vector<std::shared_ptr<Edge>> edges;
     std::unique_ptr<ProbeChannel> probe;
     std::shared_ptr<Edge> edgeFor(const Peer& peer);
-    void refill(Clock::time_point now, std::chrono::milliseconds interval);
+
     bool eligible{true};
     bool draining{};
     bool awaiting_peer{};
@@ -68,7 +80,8 @@ struct Lane {
 // credit, uses an application address, or appears in the user's CQ.
 struct ProbeChannel {
     Lane port;
-    alignas(4096) unsigned char memory[4096]{};
+    std::unique_ptr<void, decltype(&std::free)> memory{nullptr, std::free};
+    urma_token_id_t* local_token{};
     urma_target_seg_t* local{};
     urma_target_seg_t* remote{};
     urma_target_jetty_t* target{};
@@ -79,7 +92,7 @@ struct ProbeChannel {
     urma_sge_t src{}, dst{};
     urma_jfs_wr_t wr{};
 
-    bool init(const Rail& rail);
+    bool init(const Rail& rail, const Options& opts);
     bool start(const std::shared_ptr<Edge>& path, Clock::time_point now,
                const Options& options);
     void poll(Clock::time_point now, const Options& options, bool stopping);
@@ -91,6 +104,9 @@ template <class T>
 struct Mapping {
     T logical{};
     std::vector<T*> physical;
+    std::vector<size_t> lanes;
+    std::vector<urma_token_id_t*> tokens;
+    uint64_t incarnation{};
     int (*destroy)(T*);
     bool closing{};
 
@@ -100,6 +116,10 @@ struct Mapping {
             int rc = destroy(physical.back());
             if (rc) return rc;
             physical.pop_back();
+        }
+        while (!tokens.empty()) {
+            if (urma_free_token_id(tokens.back()) != URMA_SUCCESS) return EBUSY;
+            tokens.pop_back();
         }
         return 0;
     }
@@ -111,7 +131,8 @@ struct Target : Mapping<urma_target_jetty_t> {
 };
 
 struct Pending : std::enable_shared_from_this<Pending> {
-    bool receive{}, via_jfr{}, notify{}, done{}, routed{}, failed{};
+    bool receive{}, via_jfr{}, notify{}, done{}, routed{}, failed{}, unknown{};
+    size_t route{};
     size_t slot{};
     size_t index{};
     AttemptToken token{};
@@ -136,7 +157,13 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     bool ordered{}, stopping{}, closed{};
     uint64_t peer_epoch{}, sequence{};
     size_t rotation{};
+    // Valid only while chain() holds the device lock.
+    const std::vector<uint8_t>* posting_ranks{};
     size_t send_capacity{};
+    size_t businessDepth(const Lane& l) const {
+        return l.rail.jfc.depth -
+               (options.pool_enabled ? options.jfc_reserve : 0);
+    }
     size_t routed_pending{}, failed_pending{};
     PooledReliability engine;
 
@@ -158,9 +185,18 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     void servicePaths(Clock::time_point now);
     int submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx, bool via_jfr);
     template <class Wr>
-    int chain(Wr* wr, Wr** bad, bool via_jfr);
+    int chain(Wr* wr, Wr** bad, bool via_jfr,
+              const std::vector<uint8_t>* ranks = nullptr);
     void fault(size_t index);
     void progress();
+    void maintain();
+    void repair(Lane& lane);
+    void refill(Lane& lane, Clock::time_point now);
+    std::condition_variable wake;
+    std::thread maintenance;
+    ~Impl() {
+        if (maintenance.joinable()) maintenance.join();
+    }
     void complete(size_t index, const urma_cr_t& cr);
     void settle(AttemptToken token);
     void stop();

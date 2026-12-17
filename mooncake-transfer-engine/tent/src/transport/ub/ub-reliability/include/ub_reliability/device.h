@@ -14,8 +14,8 @@
 
 namespace mooncake::ub_reliability {
 
-// One verified physical rail per entry. Descriptors exchanged with the peer
-// must be in the same rail order. The context is pinned until close succeeds.
+// One verified physical rail per entry. The context is pinned until close
+// succeeds. Routed imports can map multiple peer descriptors to each rail.
 struct Rail {
     PathId id{};
     std::shared_ptr<urma_context_t> context;
@@ -24,6 +24,8 @@ struct Rail {
     urma_jetty_cfg_t jetty{};
     // Lower ranks are preferred at bootstrap and during failover.
     size_t topology_rank{};
+    bool probe_enabled{true};
+    uint32_t device_group{};  // EIDs sharing one native Jetty budget.
 };
 
 struct Options {
@@ -52,6 +54,18 @@ struct Options {
     // Probe-only RM sends directly through each rail's advertised Jetty.
     bool pool_enabled{true};
     std::chrono::milliseconds refill_interval{50};
+    bool require_same_eid_scope{true};
+    bool native_descriptors{};
+    bool require_peer_ports{};
+    uint32_t peer_budget{4}, post_rejection_cap{8};
+    bool background_maintenance{};
+    bool claim{true};
+    uint32_t jfc_reserve{};
+    uint32_t probe_depth{8};
+    uint32_t source_page_size{};
+    uint32_t refill_extra{}, replacement_reserve{}, drain_batch{64};
+    std::chrono::milliseconds refill_backoff_max{1000}, stop_timeout{0};
+    uint32_t quarantine_budget{64}, tombstone_budget{1024};
 };
 
 enum class PathState {
@@ -63,10 +77,26 @@ enum class PathState {
     kMissing
 };
 
+// Optional provider extension bytes follow the ABI header. Keep the full
+// allocation alive through import, including re-import by a probe.
+using Descriptor = std::vector<uint8_t>;
+
 struct Peer {
     urma_rjetty_t jetty{};
     urma_token_t token{};
     urma_seg_t probe_segment{};
+    Descriptor jetty_context{}, probe_context{};
+    uint64_t incarnation{};
+    urma_rjetty_t* nativeJetty() {
+        return jetty_context.empty()
+                   ? &jetty
+                   : reinterpret_cast<urma_rjetty_t*>(jetty_context.data());
+    }
+    urma_seg_t* nativeArea() {
+        return probe_context.empty()
+                   ? &probe_segment
+                   : reinterpret_cast<urma_seg_t*>(probe_context.data());
+    }
 };
 
 struct RemoteSegment {
@@ -74,6 +104,8 @@ struct RemoteSegment {
     urma_token_t token{};
     urma_import_seg_flag_t flag{};
     uint64_t address{};
+    Descriptor context{};
+    uint64_t incarnation{};
 };
 
 // One ordered logical RM Jetty, shared receive queue and completion queue.
@@ -81,27 +113,39 @@ struct RemoteSegment {
 // buffers. Methods are serialized. Do not destroy before close() succeeds.
 class Device final {
    public:
-    static std::unique_ptr<Device> create(std::vector<Rail> rails,
-                                          Options options = {});
+    // A failed install may still own provider resources. A supplied rollback
+    // handle lets the host retry close() after a transient provider failure.
+    static std::unique_ptr<Device> create(
+        std::vector<Rail> rails, Options options = {},
+        std::unique_ptr<Device>* rollback = nullptr);
     ~Device();
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
 
     std::vector<urma_jetty_id_t> jettyIds() const;
     std::vector<urma_seg_t> probeSegments() const;
-    urma_target_jetty_t* importJetty(std::vector<Peer> peers);
+    // Empty local_indices retains the original one-to-one ordered API.
+    // Routed imports carry one local lane index per legal remote descriptor.
+    urma_target_jetty_t* importJetty(std::vector<Peer> peers,
+                                     std::vector<size_t> local_indices = {});
+    std::vector<Descriptor> exportJettys() const;
+    std::vector<Descriptor> exportSegments(urma_target_seg_t* local) const;
     int unimportJetty(urma_target_jetty_t* target);
     urma_target_seg_t* registerSegment(std::vector<urma_seg_cfg_t> configs);
     std::vector<urma_seg_t> descriptors(urma_target_seg_t* local) const;
-    urma_target_seg_t* importSegment(std::vector<RemoteSegment> remote);
+    urma_target_seg_t* importSegment(std::vector<RemoteSegment> remote,
+                                     std::vector<size_t> local_indices = {});
     int releaseSegment(urma_target_seg_t* segment);
 
     // bad_wr points into the caller's chain. Only the prefix before it was
     // consumed. Ambiguous posts are owned by the device until settled.
     int postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad_wr);
+    int postJettySendWr(urma_jfs_wr_t* wr, urma_jfs_wr_t** bad_wr,
+                        const std::vector<uint8_t>& ranks);
     int postJettyRecvWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
     int postJfrWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
-    int pollJfc(int count, urma_cr_t* records);
+    // A fence can end ownership without proving whether a WRITE executed.
+    int pollJfc(int count, urma_cr_t* records, bool* unknown = nullptr);
 
     PathId activePath() const;
     PathState pathState(PathId id) const;
