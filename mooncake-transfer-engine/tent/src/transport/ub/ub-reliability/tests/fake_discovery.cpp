@@ -40,6 +40,7 @@ urma_status_t urma_query_device(urma_device_t*, urma_device_attr_t* attr) {
     caps.max_jfr_depth = 128;
     caps.max_jfs_depth = 64;
     caps.max_jfs_sge = 1;
+    caps.max_jfr_sge = 1;
     caps.max_jfs_rsge = 1;
     caps.trans_mode = URMA_TM_RM;
     caps.priority_info[0].tp_type.bs.ctp = 1;
