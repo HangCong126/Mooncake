@@ -1196,8 +1196,44 @@ void UbWorkers::processPending(const PendingSlice& pending,
     const bool traced = pending.task && pending.task->traceEnabled();
     if (traced) pending.slice->noteDequeued(steadyNowNs());
     Route route;
+    UbPostPath path;
+    using Event = UbTask::PrePostEvent;
+    auto logPrePost = [&](Event event, const char* stage, const Status* error,
+                          bool retryable = false) {
+        if (!params_.reliable_device || !pending.task ||
+            !pending.task->diagnosticsSampled())
+            return;
+        const bool deferred = event == Event::EndpointWait ||
+                              event == Event::Outstanding ||
+                              event == Event::AttemptLimit;
+        // Ordinary contention is expected. Keep it out of non-traced runs.
+        if (deferred && !traced && !sliceChipDiagnosticsEnabled()) return;
+        if (!pending.task->claimPrePostLog(event)) return;
+        const auto slice = pending.slice->snapshot();
+        mooncake::logging::ScopedTraceId trace(pending.task->logTraceId());
+        MC_LOG(INFO)
+            << "ub_pre_post trace_id=" << pending.task->logTraceId()
+            << " task_created_ns=" << pending.task->snapshot().created_ns
+            << " slice=" << slice.id << " worker=" << worker_index
+            << " target=" << pending.target_id
+            << " peer=" << (route.pin ? route.pin->name : "-")
+            << " local_nic=" << path.local_topology_id
+            << " remote_nic=" << path.remote_device_id
+            << " generation=" << path.endpoint_generation << " stage=" << stage
+            << " action="
+            << (deferred                                             ? "defer"
+                : retryable && slice.retry_count < slice.max_retries ? "retry"
+                                                                     : "fail")
+            << " retries=" << slice.retry_count << "/" << slice.max_retries
+            << " defers=" << slice.defer_count << " status="
+            << (error                         ? error->ToString()
+                : event == Event::Outstanding ? "endpoint or context inactive"
+                                              : "task attempt limit reached");
+    };
     auto status = buildRoute(pending, route);
     if (!status.ok()) {
+        logPrePost(Event::Route, "buildRoute", &status,
+                   retryableStatus(status));
         const auto resolution = pending.slice->resolveBeforePost(
             FAILED, 0, retryableStatus(status));
         if (resolution == UbAttemptResolution::kRetryScheduled) {
@@ -1216,11 +1252,14 @@ void UbWorkers::processPending(const PendingSlice& pending,
     const uint64_t route_ready_ns = traced ? steadyNowNs() : 0;
 
     std::shared_ptr<UbEndpoint> endpoint;
-    UbPostPath path;
     QuotaReservation reservation;
     status =
         chooseAndResolveEndpoint(pending, route, endpoint, path, reservation);
     if (!status.ok()) {
+        logPrePost(status.IsTooManyRequests() ? Event::EndpointWait
+                                              : Event::EndpointError,
+                   "chooseAndResolveEndpoint", &status,
+                   retryableStatus(status));
         if (status.IsTooManyRequests()) {
             deferPending(pending);
             return;
@@ -1240,6 +1279,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
         pending.slice->spec().length, path.local_topology_id, local);
     if (!status.ok()) {
         (void)quota_->release(reservation);
+        logPrePost(Event::LocalBuffer, "findLocal", &status);
         (void)pending.slice->resolveBeforePost(FAILED, 0, false);
         return;
     }
@@ -1252,6 +1292,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
     if (!status.ok()) {
         (void)quota_->release(reservation);
         const bool retryable = status.IsNeedsRefreshCache();
+        logPrePost(Event::RemoteBuffer, "importRemote", &status, retryable);
         if (retryable && pending.target_id != LOCAL_SEGMENT_ID) {
             (void)segment_manager_->invalidateRemote(pending.target_id);
         }
@@ -1266,6 +1307,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
 
     if (!endpoint->tryAcquireOutstanding(pending.slice->spec().length)) {
         (void)quota_->release(reservation);
+        logPrePost(Event::Outstanding, "tryAcquireOutstanding", nullptr);
         deferPending(pending);
         return;
     }
@@ -1282,6 +1324,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
         !pending.task->acquireAttempt(params_.task_max_inflight_attempts)) {
         endpoint->releaseOutstanding(pending.slice->spec().length);
         (void)quota_->release(reservation);
+        logPrePost(Event::AttemptLimit, "acquireAttempt", nullptr);
         deferPending(pending);
         return;
     }

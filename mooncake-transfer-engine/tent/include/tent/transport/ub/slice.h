@@ -708,6 +708,23 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     uint64_t logTraceId() const { return log_trace_id_; }
     bool diagnosticsSampled() const { return diagnostics_sampled_; }
 
+    // All slices share a diagnostic budget. A normal bootstrap wait must
+    // never suppress the error returned by the subsequent RPC.
+    enum class PrePostEvent : uint8_t {
+        Route,
+        EndpointWait,
+        EndpointError,
+        LocalBuffer,
+        RemoteBuffer,
+        Outstanding,
+        AttemptLimit
+    };
+    bool claimPrePostLog(PrePostEvent event) {
+        const uint32_t bit = 1u << static_cast<unsigned>(event);
+        if (pre_post_logs_.load(std::memory_order_relaxed) & bit) return false;
+        return !(pre_post_logs_.fetch_or(bit, std::memory_order_relaxed) & bit);
+    }
+
     // Keeps the first reported memory locations of this traced task.
     void noteTraceLocations(const std::string& local,
                             const std::string& remote) {
@@ -918,6 +935,7 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     bool trace_enabled_{false};
     uint64_t log_trace_id_{0};
     bool diagnostics_sampled_{false};
+    std::atomic<uint32_t> pre_post_logs_{0};
     std::string trace_local_location_;
     std::string trace_remote_location_;
 };
