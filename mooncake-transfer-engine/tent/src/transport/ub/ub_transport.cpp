@@ -313,8 +313,8 @@ struct UbTransport::Impl {
 
         buffers = std::make_unique<ub::UbBufferManager>(adapter, contexts);
         endpoints = std::make_unique<ub::EndpointStore>(
-            adapter, params.max_endpoints, params.jetty_per_endpoint,
-            jetty_options);
+            adapter, params.max_endpoints,
+            reliability.endpointJettyCount(params), jetty_options);
         ub::RailMonitorConfig rail_config;
         rail_config.cooldown_ns =
             static_cast<uint64_t>(params.endpoint_cooldown_ms) * 1'000'000ULL;
@@ -325,6 +325,8 @@ struct UbTransport::Impl {
             }
             return lhs * rhs;
         };
+        // Path capacity uses the local configuration even when bootstrap
+        // publishes a single logical Jetty for the entire pool.
         const uint64_t path_wrs =
             saturatedProduct(jetty_options.depth, params.jetty_per_endpoint);
         ub::QuotaLimits path_limits{

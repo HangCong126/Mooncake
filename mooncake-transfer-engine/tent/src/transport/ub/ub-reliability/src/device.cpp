@@ -172,7 +172,7 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
     auto* p = static_cast<Pending*>(request.host_cookie);
     auto& lane = lanes[p->index];
     auto& rail = lane.rail;
-    if (!lane.eligible || path.id != rail.id ||
+    if (!lane.eligible || lane.deleting || path.id != rail.id ||
         lane.sends + lane.receives >= businessDepth(lane))
         return {};
     if (p->routed && p->target->edges[p->route]->retired) return {};
@@ -190,17 +190,11 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
         if (lane.receives >= rail.jfr.depth) return {};
         ++lane.receives;
     } else if (p->routed && options.pool_enabled) {
-        const size_t count = lane.slots.size() - 1;
-        auto slot = core::reserveLane(count, lane.cursor, [&](size_t i) {
-            const auto& member = lane.slots[i + 1];
-            return member.jetty && !member.retired && !member.outstanding;
-        });
-        if (!slot) return {};
-        p->slot = *slot + 1;
+        if (lane.idle.empty()) return {};
+        p->slot = lane.idle.back();
+        lane.idle.pop_back();
         ++lane.slots[p->slot].outstanding;
-        --lane.idle;
         ++lane.sends;
-        lane.cursor = (*slot + 1) % count;
     } else {
         auto& anchor = lane.slots.front();
         if (anchor.outstanding >= rail.jetty.jfs_cfg.depth) return {};
@@ -235,7 +229,6 @@ void Device::Impl::releaseUnused(Lease lease) {
     auto* p = static_cast<Pending*>(lease.lane_context);
     auto& lane = lanes[p->index];
     if (p->routed) {
-        if (p->slot && !lane.slots[p->slot].retired) ++lane.idle;
         --routed_pending;
         if (p->failed) --failed_pending;
         auto& edge = *p->target->edges[p->route];
@@ -244,7 +237,15 @@ void Device::Impl::releaseUnused(Lease lease) {
         --edge.wrs;
         edge.bytes -= p->bytes;
     }
-    if (!p->receive) --lane.slots[p->slot].outstanding;
+    if (!p->receive) {
+        auto& member = lane.slots[p->slot];
+        --member.outstanding;
+        if (p->slot && !member.retired) lane.idle.push_back(p->slot);
+        if (p->slot && member.retired && options.background_maintenance) {
+            retire_pending = true;
+            wake.notify_all();
+        }
+    }
     --(p->receive ? lane.receives : lane.sends);
 }
 
@@ -377,8 +378,9 @@ int Device::Impl::chooseReadWritePath(const Target& target, size_t start,
                 f.healthy = !blocked(l.rail.id, e);
                 reachable |= f.reachable && f.healthy;
                 const auto depth = l.rail.jetty.jfs_cfg.depth;
-                f.leaseable =
-                    options.pool_enabled ? l.idle != 0 : l.sends < depth;
+                f.leaseable = options.pool_enabled
+                                  ? !l.deleting && !l.idle.empty()
+                                  : l.sends < depth;
                 auto& score = f.score;
                 score.quota_available = l.sends + l.receives < businessDepth(l);
                 score.topology_rank = posting_ranks && k < posting_ranks->size()
@@ -388,7 +390,7 @@ int Device::Impl::chooseReadWritePath(const Target& target, size_t start,
                     double(l.sends + l.receives) / l.rail.jfc.depth;
                 score.normalized_quota_wrs =
                     options.pool_enabled
-                        ? double(l.desired - l.idle) / l.desired
+                        ? double(l.desired - l.idle.size()) / l.desired
                         : double(l.sends) / depth;
                 score.target_inflight_wrs = e.load->wrs;
                 score.target_inflight_bytes = e.load->bytes;
@@ -720,18 +722,52 @@ void Device::Impl::maintain() {
                        l.probing();
             }))
             progress();
+        for (auto& lane : lanes)
+            if (lane.draining) repair(lane);
+    }
+}
+
+void Device::Impl::runPoolWorker(PoolWork work) {
+    std::unique_lock guard(lock);
+    const bool retire = work == PoolWork::Retire;
+    auto& requested = retire ? retire_pending : refill_pending;
+    const auto interval =
+        std::max(std::chrono::milliseconds(1), options.refill_interval);
+    bool retry = false;
+    while (!stopping) {
+        auto ready = [&] { return stopping || requested; };
+        if (retry)
+            wake.wait_for(guard, interval, ready);
+        else
+            wake.wait(guard, ready);
+        if (stopping) break;
+        requested = retry = false;
         for (auto& lane : lanes) {
-            if (lane.draining)
-                repair(lane);
-            else if (lane.needsRefill() && !lane.awaiting_peer)
-                refill(lane, Clock::now());
+            if (stopping) break;
+            if (lane.draining || lane.awaiting_peer) continue;
+            if (retire) {
+                if (lane.retired) retireMembers(lane, &guard);
+                retry |= lane.retired != 0;
+            } else {
+                if (lane.serving < lane.desired)
+                    refill(lane, Clock::now(), &guard);
+                retry |= lane.serving < lane.desired;
+            }
         }
     }
+}
+
+void Device::Impl::joinWorkers() {
+    if (maintenance.joinable()) maintenance.join();
+    if (retire_worker.joinable()) retire_worker.join();
+    if (refill_worker.joinable()) refill_worker.join();
 }
 
 int Device::Impl::pollLane(size_t i) {
     auto& lane = lanes[i];
     urma_cr_t records[32]{};
+    // Native delete can clean this JFC. Other rails can still progress.
+    if (lane.deleting) return 0;
     int n = urma_poll_jfc(lane.jfc, 32, records);
     if (n < 0) {
         fault(i);
@@ -954,8 +990,16 @@ void Device::beginStop() {
 
 int Device::close() {
     std::lock_guard control(impl_->import_lock);
-    std::lock_guard guard(impl_->lock);
+    std::unique_lock guard(impl_->lock);
     impl_->stop();
+    // Keep the caller's shutdown deadline even when a provider is slow.
+    // After stop no new provider call can start on either pool worker.
+    for (const auto& lane : impl_->lanes)
+        if (lane.creating || lane.deleting) return EBUSY;
+    // import_lock serializes close callers. Join without the device lock.
+    guard.unlock();
+    impl_->joinWorkers();
+    guard.lock();
     if (!impl_->sends.empty() || !impl_->receives.empty()) return EBUSY;
     // A transport may have stopped its pollers after all business records
     // were delivered. Continue progressing the independent probe fence on

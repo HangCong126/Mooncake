@@ -83,28 +83,51 @@ bool Lane::probing() const {
 
 // Slots keep their native ID and generation until the provider confirms
 // destruction. An outstanding WR keeps its original index through refill.
-void Device::Impl::refill(Lane& lane, Time now) {
+void Device::Impl::retireMembers(Lane& lane,
+                                 std::unique_lock<std::mutex>* guard) {
     auto& slots = lane.slots;
     size_t batch = options.drain_batch;
     // A member waiting for its flush marker must not consume the first
     // drain credit on every pass. Slot zero is the published receive Jetty.
     const size_t members = slots.empty() ? 0 : slots.size() - 1;
     for (size_t seen = 0; seen < members && batch && lane.retired; ++seen) {
-        auto& s = slots[1 + lane.drain_cursor];
+        const size_t pos = 1 + lane.drain_cursor;
         lane.drain_cursor = (lane.drain_cursor + 1) % members;
-        if (!s.retired || s.outstanding) continue;
+        if (!slots[pos].retired || slots[pos].outstanding) continue;
         --batch;
-        if (!s.destroyRetired()) {
-            if (s.fenced && !s.quarantined) {
-                s.quarantined = true;
+        slots[pos].beginFlush();
+        if (!slots[pos].drainSq()) continue;
+
+        // Keep the native budget charged and pin this slot through RESET
+        // and delete. Refill may grow the vector while the lock is dropped.
+        lane.deleting = pos;
+        auto member = slots[pos];
+        slots[pos] = {};
+        if (guard) guard->unlock();
+        const bool deleted = member.destroyRetired();
+        if (guard) guard->lock();
+        lane.deleting = 0;
+        if (!deleted) {
+            if (!member.quarantined) {
+                member.quarantined = true;
                 ++lane.quarantined;
             }
-            continue;
+            slots[pos] = member;
+        } else {
+            if (member.quarantined) --lane.quarantined;
+            --lane.retired;
+            if (guard && lane.serving < lane.desired) {
+                refill_pending = true;
+                wake.notify_all();
+            }
         }
-        if (s.quarantined) --lane.quarantined;
-        --lane.retired;
-        s = {};
+        if (stopping || lane.draining) return;
     }
+}
+
+void Device::Impl::refill(Lane& lane, Time now,
+                          std::unique_lock<std::mutex>* guard) {
+    auto& slots = lane.slots;
     if (lane.serving >= lane.desired || now < lane.refill_at) return;
     // Initial serving capacity is reserved per EID. Only extra members
     // consume replacement capacity shared across EIDs of the same NIC.
@@ -119,11 +142,18 @@ void Device::Impl::refill(Lane& lane, Time now) {
         if (used >= options.replacement_reserve) return;
     }
     size_t pos = 1;
-    while (pos < slots.size() && slots[pos].jetty) ++pos;
+    while (pos < slots.size() && (pos == lane.deleting || slots[pos].jetty))
+        ++pos;
     if (pos == slots.size()) slots.emplace_back();
     auto cfg = lane.rail.jetty;
     cfg.id = 0;
+    // Only one refill worker reserves replacements. Keep the parent
+    // resources alive until the provider returns, even on stop or repair.
+    lane.creating = true;
+    if (guard) guard->unlock();
     auto* replacement = urma_create_jetty(lane.rail.context.get(), &cfg);
+    if (guard) guard->lock();
+    lane.creating = false;
     if (!replacement) {
         lane.backoff =
             lane.backoff.count()
@@ -135,7 +165,8 @@ void Device::Impl::refill(Lane& lane, Time now) {
     lane.backoff = {};
     slots[pos] = SendSlot{replacement};
     ++lane.serving;
-    ++lane.idle;
+    // Fresh capacity follows all returned members in the LIFO order.
+    lane.idle.insert(lane.idle.begin(), pos);
 }
 
 void Device::Impl::failAttempt(Pending& p, bool verify) {
@@ -154,6 +185,10 @@ void Device::Impl::failAttempt(Pending& p, bool verify) {
         --lane.serving;
         lane.slots[p.slot].retired = true;
         lane.slots[p.slot].beginFlush();
+        if (options.background_maintenance) {
+            refill_pending = retire_pending = true;
+            wake.notify_all();
+        }
     }
     if (stopping || !verify || !lane.rail.probe_enabled ||
         (!options.probe && lane.probes.empty()))
@@ -189,8 +224,10 @@ void Device::Impl::servicePaths(Time now) {
         auto& lane = lanes[index];
         if (stopping || lane.draining || lane.awaiting_peer) continue;
         if (!lane.eligible) continue;
-        if (lane.needsRefill() && !options.background_maintenance)
-            refill(lane, now);
+        if (lane.needsRefill() && !options.background_maintenance) {
+            retireMembers(lane, nullptr);
+            refill(lane, now, nullptr);
+        }
         if (!lane.service_edges) continue;
         lane.service_edges = false;
         for (auto it = lane.edges.begin(); it != lane.edges.end();) {

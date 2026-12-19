@@ -33,6 +33,17 @@ std::shared_ptr<Config> engineConfig(bool pool, bool probe) {
     return cfg;
 }
 
+TEST(PooledRmConfig, DefaultsToEightAttemptsAndHonorsExplicitLimit) {
+    auto cfg = engineConfig(true, false);
+    UbParams params;
+    ASSERT_TRUE(UbParams::FromConfig(*cfg, params).ok());
+    EXPECT_EQ(params.task_max_inflight_attempts, 8u);
+
+    cfg->set("transports/ub/task_max_inflight_attempts", 4);
+    ASSERT_TRUE(UbParams::FromConfig(*cfg, params).ok());
+    EXPECT_EQ(params.task_max_inflight_attempts, 4u);
+}
+
 struct Switches {
     bool pool, probe, declared;
 };
@@ -154,13 +165,15 @@ TEST_F(Selection, PooledBootstrapSharesTargetsAcrossDifferentSendPoolSizes) {
                 .ok());
         EXPECT_EQ(side.binding.plan.min_members, count);
         EXPECT_EQ(side.binding.plan.members, count);
+        EXPECT_EQ(params.jetty_per_endpoint, count);
+        EXPECT_EQ(side.binding.endpointJettyCount(params), 1u);
         ASSERT_EQ(snapshot.size(), 1u);
         side.context = std::make_shared<UbContext>(
             0, snapshot.front(), side.adapter, params.bonding);
         ASSERT_TRUE(side.context->initialize(1, {}).ok());
         side.endpoint = std::make_shared<UbEndpoint>(
             UbEndpointKey{0, peer, 0, "peer"}, side.context, side.adapter,
-            params.jetty_per_endpoint);
+            side.binding.endpointJettyCount(params));
         ASSERT_TRUE(side.endpoint->prepare().ok());
     };
 
@@ -213,6 +226,7 @@ TEST_F(Selection, UnpooledEndpointKeepsConfiguredJettyCount) {
         ASSERT_TRUE(
             binding.install(*cfg, params, topology, snapshot, adapter).ok());
         EXPECT_EQ(params.jetty_per_endpoint, 3u);
+        EXPECT_EQ(binding.endpointJettyCount(params), 3u);
         EXPECT_TRUE(binding.release(adapter).ok());
     }
 }

@@ -93,6 +93,7 @@ struct UbParams {
             readBool(config, "transports/ub/jetty_pool/enable", false, pool));
         if (pool && parsed.bonding.transport_mode == TransportMode::kRm) {
             parsed.poller_count = parsed.jfc_per_context = 1;
+            parsed.task_max_inflight_attempts = 8;
         }
         CHECK_STATUS(readBool(config, "transports/ub/honor_request_deadline",
                               true, parsed.honor_request_deadline));

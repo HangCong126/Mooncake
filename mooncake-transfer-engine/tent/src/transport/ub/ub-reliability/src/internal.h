@@ -106,9 +106,13 @@ struct Lane {
     urma_jfc_t* jfc{};
     urma_jfr_t* jfr{};
     std::vector<SendSlot> slots;
-    size_t cursor{};
+    // The back is the most recently returned send member. Slot zero
+    // is the published target and never enters this stack.
+    std::vector<size_t> idle;
+    size_t deleting{};
+    bool creating{};
     size_t drain_cursor{};
-    size_t idle{}, retired{}, quarantined{}, desired{}, serving{};
+    size_t retired{}, quarantined{}, desired{}, serving{};
     Clock::time_point refill_at{};
     std::chrono::milliseconds backoff{};
     bool needsRefill() const { return retired || serving < desired; }
@@ -300,12 +304,15 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     void maintain();
     void confirmLane(size_t index);
     void repair(Lane& lane);
-    void refill(Lane& lane, Clock::time_point now);
+    enum class PoolWork { Retire, Refill };
+    void runPoolWorker(PoolWork work);
+    void retireMembers(Lane& lane, std::unique_lock<std::mutex>* guard);
+    void refill(Lane& lane, Clock::time_point now,
+                std::unique_lock<std::mutex>* guard);
+    bool retire_pending{}, refill_pending{};
     std::condition_variable wake;
-    std::thread maintenance;
-    ~Impl() {
-        if (maintenance.joinable()) maintenance.join();
-    }
+    std::thread maintenance, retire_worker, refill_worker;
+    void joinWorkers();
     void complete(size_t index, const urma_cr_t& cr);
     void settle(AttemptToken token);
     void stop();

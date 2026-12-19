@@ -97,6 +97,12 @@ struct ReliabilityBinding {
     std::shared_ptr<UrmaAdapter> provider;
     std::vector<ContextPtr> physical;
 
+    // One pooled logical Jetty publishes all per-rail targets. Keep the
+    // configured count available for local pool sizing and path quotas.
+    [[nodiscard]] uint32_t endpointJettyCount(const UbParams& params) const {
+        return plan.pool ? 1u : params.jetty_per_endpoint;
+    }
+
     Status install(const Config& config, UbParams& params,
                    const std::set<std::string>& topology,
                    std::vector<DeviceInfo>& snapshot,

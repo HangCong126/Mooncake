@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <thread>
 
 using namespace mooncake::ub_reliability;
@@ -169,6 +170,113 @@ void testCapsuleAndReceive() {
     CHECK(state.calls[2].tx.send.tseg->seg.ubva.va == 8192);
     state.finish(2);
     CHECK(f.poll() == 1);
+}
+
+void testLifoReturns() {
+    auto paths = rails();
+    paths.resize(1);
+    Fixture f(0, 3, paths);
+    f.write();
+    CHECK(!f.post() && !f.post() && !f.post());
+    // Return in CQE order 1, 0, 2. Reuse in order 2, 0, 1.
+    state.finish(1);
+    state.finish(0);
+    state.finish(2);
+    CHECK(f.poll() == 3);
+    for (size_t i : {2u, 0u, 1u}) {
+        CHECK(!f.post());
+        CHECK(state.calls.back().jetty == state.calls[i].jetty);
+    }
+    CHECK(f.post() == EAGAIN);
+    for (size_t i : {3u, 4u, 5u}) state.finish(i);
+    CHECK(f.poll() == 3);
+    state.reject = EAGAIN;
+    CHECK(f.post() == EAGAIN);
+    CHECK(!f.post() && state.calls.back().jetty == state.calls[5].jetty);
+    state.finish(7);
+    CHECK(f.poll() == 1);
+}
+
+void testNewMemberFollowsReturnedMember() {
+    auto paths = rails();
+    paths.resize(1);
+    Fixture f(0, 2, paths);
+    f.write();
+    CHECK(!f.post() && !f.post());
+    state.finish(0, 0, URMA_CR_ACK_TIMEOUT_ERR);
+    state.finish(1);
+    CHECK(f.poll() == 2);
+    CHECK(!f.poll() && state.resets == 1);
+    CHECK(!f.post() && state.calls.back().jetty == state.calls[1].jetty);
+    CHECK(!f.post() && state.calls.back().jetty != state.calls[1].jetty);
+    state.finish(2);
+    state.finish(3);
+    CHECK(f.poll() == 2);
+}
+
+void testIndependentPoolWorkers(bool stop) {
+    using namespace std::chrono_literals;
+    std::promise<std::thread::id> deleting, creating;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto paths = rails();
+    paths.resize(1);
+    Fixture f(0, 1, paths, false, true, true, 1);
+    f.write();
+    CHECK(!f.post());
+    // Hold both provider calls. A shared worker or a device lock held
+    // across either call would prevent the other one from entering.
+    const auto failed = state.calls.front().jetty->jetty_id.id;
+    state.on_delete_jetty = [&, first = true]() mutable {
+        if (!first) return;
+        first = false;
+        deleting.set_value(std::this_thread::get_id());
+        gate.wait();
+    };
+    state.on_create_jetty = [&] {
+        creating.set_value(std::this_thread::get_id());
+        gate.wait();
+    };
+    state.finish(0, 0, URMA_CR_ACK_TIMEOUT_ERR);
+    f.poll();
+    auto del = deleting.get_future();
+    auto add = creating.get_future();
+    CHECK(del.wait_for(2s) == std::future_status::ready);
+    CHECK(add.wait_for(2s) == std::future_status::ready);
+    CHECK(del.get() != add.get());
+    CHECK(f.post() == EAGAIN);
+    if (stop) {
+        CHECK(f.d->close() == EBUSY);
+        CHECK(f.post() == ESHUTDOWN);
+        release.set_value();
+        int rc = EBUSY;
+        for (int n = 0; n < 2000 && rc == EBUSY; ++n) {
+            std::this_thread::sleep_for(1ms);
+            f.poll();
+            rc = f.d->close();
+        }
+        CHECK(!rc && !state.live);
+        state.on_delete_jetty = {};
+        state.on_create_jetty = {};
+        return;
+    }
+    release.set_value();
+    int rc = EAGAIN;
+    for (int n = 0; n < 2000 && rc == EAGAIN; ++n) {
+        std::this_thread::sleep_for(1ms);
+        f.poll();
+        rc = f.post();
+    }
+    CHECK(!rc && state.calls.back().jetty->jetty_id.id != failed);
+    state.finish(1);
+    int completed = 0;
+    for (int n = 0; n < 2000 && !completed; ++n) {
+        completed = f.poll();
+        if (!completed) std::this_thread::sleep_for(1ms);
+    }
+    CHECK(completed == 1);
+    state.on_delete_jetty = {};
+    state.on_create_jetty = {};
 }
 
 void testPool() {
@@ -761,6 +869,10 @@ int main() {
     testCapsuleAndReceive();
     testFailoverRanking();
     testOneSided();
+    testLifoReturns();
+    testNewMemberFollowsReturnedMember();
+    testIndependentPoolWorkers(false);
+    testIndependentPoolWorkers(true);
     testPool();
     testPrefixAndCredits();
     testFaultAndFence();

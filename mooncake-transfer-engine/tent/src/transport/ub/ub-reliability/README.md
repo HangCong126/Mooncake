@@ -169,9 +169,17 @@ Jetty, subject to SQ depth and JFC credits. With pooling enabled, each rail
 has one stable advertised Jetty for ordered traffic and a separate
 pool of `send_jettys_per_rail` send Jettys (default 6). An unordered READ or
 WRITE leases one member exclusively until completion or a proven fence.
-All business queues share the rail's JFC budget. A retired member loses its
-credit until polling successfully replaces it. A failed replacement is
-retried after `refill_interval`. The advertised Jetty ID stays stable.
+After route selection, the pool leases the most recently returned member
+first (LIFO). Fresh replacements follow all previously returned members.
+All business queues share the rail's JFC budget. The advertised Jetty ID
+stays stable.
+
+TENT enables `background_maintenance`. Each pooled device runs separate
+retirement and refill workers alongside the maintenance loop. The workers
+release the device lock during native deletion and creation. Deletion
+temporarily pauses posting and polling on the affected JFC. Replacement
+capacity remains subject to the per-rail and shared device budgets.
+With background maintenance disabled, polling drives both operations.
 Retirement moves the faulty member to ERROR and waits for its own flush-done
 marker and an empty software send queue, or equivalent provider proof.
 Only then may it enter RESET and be deleted. The replacement has to be

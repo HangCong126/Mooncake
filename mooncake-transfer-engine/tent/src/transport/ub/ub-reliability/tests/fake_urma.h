@@ -32,6 +32,7 @@ struct State {
     size_t import_attempts{};
     size_t target_releases{};
     std::function<void()> on_target_import;
+    std::function<void()> on_create_jetty, on_delete_jetty;
     int fail_unimport_target{};
     std::map<std::pair<uint32_t, uint8_t>, int> segment_errors;
     std::map<std::pair<uint32_t, uint8_t>, size_t> segment_attempts;

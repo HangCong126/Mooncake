@@ -13,12 +13,14 @@ namespace mooncake::ub_reliability {
 
 bool Lane::create(size_t count) {
     slots.reserve(count + 1);
-    idle = desired = serving = count;
+    desired = serving = count;
+    idle.clear();
+    idle.reserve(count);
     retired = quarantined = 0;
     refill_at = {};
     backoff = {};
     service_edges = false;
-    cursor = drain_cursor = 0;
+    drain_cursor = 0;
     auto* ctx = rail.context.get();
     jfc = urma_create_jfc(ctx, &rail.jfc);
     if (!jfc) return false;
@@ -37,6 +39,7 @@ bool Lane::create(size_t count) {
         if (!jetty) return false;
         slots.push_back({jetty});
     }
+    for (size_t i = count; i; --i) idle.push_back(i);
     return true;
 }
 
@@ -97,7 +100,8 @@ void Lane::flush() {
 int Lane::release() {
     // Release runs only with no business or probe WR remaining. There is
     // no external poller to consume the final retirement markers here.
-    if (sends || receives) return EBUSY;
+    // A worker outside the device lock still owns the JFC/JFR.
+    if (sends || receives || creating || deleting) return EBUSY;
     bool pending_flush = false;
     for (auto& slot : slots) {
         if (!slot.retired || !slot.jetty || slot.fenced) continue;
@@ -217,9 +221,20 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
     impl->active = *initial;
     if (impl->options.background_maintenance) {
         try {
-            impl->maintenance =
-                std::thread([p = impl.get()] { p->maintain(); });
+            if (impl->options.pool_enabled) {
+                impl->retire_worker = std::thread(
+                    &Impl::runPoolWorker, impl.get(), Impl::PoolWork::Retire);
+                impl->refill_worker = std::thread(
+                    &Impl::runPoolWorker, impl.get(), Impl::PoolWork::Refill);
+            }
+            impl->maintenance = std::thread(&Impl::maintain, impl.get());
         } catch (const std::system_error&) {
+            {
+                std::lock_guard guard(impl->lock);
+                impl->stopping = true;
+                impl->wake.notify_all();
+            }
+            impl->joinWorkers();
             return fail();
         }
     }
