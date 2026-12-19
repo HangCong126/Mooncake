@@ -5,6 +5,7 @@
 #include "../tests/fake_urma.h"
 #include "tent/transfer_engine.h"
 #include "tent/transport/ub/device_selection.h"
+#include "tent/transport/ub/endpoint.h"
 #include <cstdlib>
 #include <optional>
 #include <gtest/gtest.h>
@@ -123,6 +124,98 @@ class Selection : public ::testing::Test {
         return planInstallation(cfg, params, devices, topology, plan);
     }
 };
+
+TEST_F(Selection, PooledBootstrapSharesTargetsAcrossDifferentSendPoolSizes) {
+    struct Side {
+        std::shared_ptr<UrmaAdapter> adapter = createDefaultUrmaAdapter();
+        ReliabilityBinding binding;
+        UbContextPtr context;
+        UbEndpointPtr endpoint;
+
+        ~Side() {
+            endpoint.reset();
+            if (context) {
+                EXPECT_TRUE(context->shutdown().ok());
+            }
+            context.reset();
+            EXPECT_TRUE(binding.release(adapter).ok());
+        }
+    };
+    auto open = [&](Side& side, uint32_t count, SegmentID peer) {
+        auto cfg = engineConfig(true, false);
+        cfg->set("transports/ub/jetty_per_endpoint", count);
+        cfg->set("transports/ub/jetty_pool/business_desired_serving", count);
+        UbParams params;
+        auto snapshot = devices;
+        ASSERT_TRUE(UbParams::FromConfig(*cfg, params).ok());
+        ASSERT_TRUE(side.adapter->initialize().ok());
+        ASSERT_TRUE(
+            side.binding.install(*cfg, params, topology, snapshot, side.adapter)
+                .ok());
+        EXPECT_EQ(side.binding.plan.min_members, count);
+        EXPECT_EQ(side.binding.plan.members, count);
+        ASSERT_EQ(snapshot.size(), 1u);
+        side.context = std::make_shared<UbContext>(
+            0, snapshot.front(), side.adapter, params.bonding);
+        ASSERT_TRUE(side.context->initialize(1, {}).ok());
+        side.endpoint = std::make_shared<UbEndpoint>(
+            UbEndpointKey{0, peer, 0, "peer"}, side.context, side.adapter,
+            params.jetty_per_endpoint);
+        ASSERT_TRUE(side.endpoint->prepare().ok());
+    };
+
+    for (auto client_size : {6u, 1u}) {
+        for (auto store_size : {1u, 6u}) {
+            SCOPED_TRACE(::testing::Message()
+                         << client_size << ":" << store_size);
+            ASSERT_EQ(fake::state.live, 0);
+            fake::state = {};
+            Side client, store;
+            ASSERT_NO_FATAL_FAILURE(open(client, client_size, 1));
+            ASSERT_NO_FATAL_FAILURE(open(store, store_size, LOCAL_SEGMENT_ID));
+            // Each side has two rails, each with its own send pool and target.
+            EXPECT_EQ(fake::state.send_cq.size(),
+                      2 * (client_size + store_size + 2));
+            UbBootstrapDesc request, response;
+            ASSERT_TRUE(client.endpoint
+                            ->makeBootstrapDesc("client", "a", "b", 1, request)
+                            .ok());
+            auto status = store.endpoint->bind(request);
+            ASSERT_TRUE(status.ok()) << status.ToString();
+            ASSERT_TRUE(store.endpoint
+                            ->makeBootstrapDesc("store", "b", "a", 1, response)
+                            .ok());
+            status = client.endpoint->bind(response);
+            ASSERT_TRUE(status.ok()) << status.ToString();
+            EXPECT_EQ(request.jetty_contexts.size(), 1u);
+            EXPECT_EQ(response.jetty_contexts.size(), 1u);
+            ASSERT_EQ(response.rm_paths.size(), 1u);
+            EXPECT_EQ(response.rm_paths.front().size(), 4u);
+            const auto imports = fake::state.import_attempts;
+            EXPECT_TRUE(store.endpoint->bind(request).ok());
+            EXPECT_TRUE(client.endpoint->bind(response).ok());
+            EXPECT_EQ(fake::state.import_attempts, imports);
+        }
+    }
+    EXPECT_EQ(fake::state.live, 0);
+}
+
+TEST_F(Selection, UnpooledEndpointKeepsConfiguredJettyCount) {
+    for (bool probe : {false, true}) {
+        auto cfg = engineConfig(false, probe);
+        cfg->set("transports/ub/jetty_per_endpoint", 3);
+        auto snapshot = devices;
+        auto adapter = createDefaultUrmaAdapter();
+        ReliabilityBinding binding;
+        UbParams params;
+        ASSERT_TRUE(UbParams::FromConfig(*cfg, params).ok());
+        ASSERT_TRUE(adapter->initialize().ok());
+        ASSERT_TRUE(
+            binding.install(*cfg, params, topology, snapshot, adapter).ok());
+        EXPECT_EQ(params.jetty_per_endpoint, 3u);
+        EXPECT_TRUE(binding.release(adapter).ok());
+    }
+}
 
 TEST_F(Selection, NativeDefaultAndPhysicalOnlyRollback) {
     Config cfg;

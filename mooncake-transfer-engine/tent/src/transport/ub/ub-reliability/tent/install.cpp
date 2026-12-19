@@ -229,6 +229,10 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
         CHECK_STATUS(targets->activate(physical.size()));
     }
     params.device_filter = {logical.topology_name};
+    // planInstallation already consumed jetty_per_endpoint as the local
+    // pool minimum. One logical Jetty exports the whole set of per-rail
+    // targets, independent of the number of local or remote send members.
+    if (plan.pool) params.jetty_per_endpoint = 1;
     snapshot = {logical};
     LOG(INFO) << "UB reliable_dev physical_ports=" << physical.size()
               << " jetty_pool=" << plan.pool << " probe=" << plan.probe;
