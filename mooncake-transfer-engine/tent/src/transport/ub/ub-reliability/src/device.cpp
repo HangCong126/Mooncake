@@ -679,8 +679,20 @@ void Device::Impl::settle(AttemptToken token) {
         }
     }
     if (p.routed && settlement->execution == Execution::kSucceeded) {
-        double dt =
-            std::chrono::duration<double>(Clock::now() - p.posted).count();
+        const auto settled = Clock::now();
+        if (timings.size() < timing_limit) {
+            const auto ns = [](Clock::time_point t) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           t.time_since_epoch())
+                    .count();
+            };
+            const auto& ctx = *lane.rail.context;
+            const auto& peer = p.target->edges[p.route]->peer.jetty.jetty_id;
+            timings.push_back({p.cookie, p.bytes, ns(p.posted), ns(settled),
+                               lane.rail.device_group, ctx.eid_index, ctx.eid,
+                               peer.eid, p.tx.opcode == URMA_OPC_READ});
+        }
+        double dt = std::chrono::duration<double>(settled - p.posted).count();
         auto& rate = p.target->edges[p.route]->bandwidth;
         if (dt > 0) {
             double sample = p.bytes / dt;
@@ -865,6 +877,19 @@ int Device::pollJfc(int count, urma_cr_t* records, bool* unknown) {
         queue.pop_front();
     }
     return out;
+}
+
+void Device::capturePathTimings(size_t limit) {
+    std::lock_guard guard(impl_->lock);
+    impl_->timings.reserve(limit);
+    impl_->timings.clear();
+    impl_->timing_limit = limit;
+}
+
+std::vector<PathTiming> Device::takePathTimings() {
+    std::lock_guard guard(impl_->lock);
+    impl_->timing_limit = 0;
+    return std::move(impl_->timings);
 }
 
 PathId Device::activePath() const {

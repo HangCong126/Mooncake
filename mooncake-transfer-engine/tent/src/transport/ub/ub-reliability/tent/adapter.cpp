@@ -10,6 +10,7 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <set>
@@ -403,6 +404,9 @@ class Adapter final : public ub::UrmaAdapter {
             }
             return Status::RdmaError("Cannot create RM device");
         }
+        const char* diag = std::getenv("MC_UB_RM_PATH_DIAG");
+        if (options_.pool_enabled && diag && !std::strcmp(diag, "1"))
+            ctx->device->capturePathTimings(2048);
         ++topology_epoch_;
         target_epoch_base_ = last_target_epoch_;
         out = context_ = std::move(ctx);
@@ -415,6 +419,18 @@ class Adapter final : public ub::UrmaAdapter {
         while (context_->device->close()) {
             if (Clock::now() >= deadline) return busy();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // Defer formatting and logging until the device is drained.
+        for (const auto& t : context_->device->takePathTimings()) {
+            LOG(INFO) << "ub_rm_path token=" << t.cookie
+                      << " op=" << (t.read ? "read" : "write")
+                      << " bytes=" << t.bytes
+                      << " device_group=" << t.device_group
+                      << " eid_index=" << t.eid_index
+                      << " local_eid=" << eidText(t.local)
+                      << " remote_eid=" << eidText(t.remote)
+                      << " post_ns=" << t.post_ns
+                      << " settle_ns=" << t.settle_ns;
         }
         context_->device.reset();
         context_.reset();

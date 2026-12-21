@@ -92,6 +92,16 @@ struct PathVersion {
     uint64_t target_epoch{1};
 };
 
+// Bounded trace of successful one-sided transfers. Timestamps include
+// provider and polling time, measured on the same host steady clock.
+struct PathTiming {
+    uint64_t cookie, bytes;
+    int64_t post_ns, settle_ns;
+    uint32_t device_group, eid_index;
+    urma_eid_t local, remote;
+    bool read;
+};
+
 struct PathSnapshot {
     PathId local{};
     uint64_t peer_incarnation{};
@@ -180,6 +190,9 @@ class Device final {
     int postJfrWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
     // A fence can end ownership without proving whether a WRITE executed.
     int pollJfc(int count, urma_cr_t* records, bool* unknown = nullptr);
+
+    void capturePathTimings(size_t limit);
+    std::vector<PathTiming> takePathTimings();
 
     PathId activePath() const;
     PathState pathState(PathId id) const;

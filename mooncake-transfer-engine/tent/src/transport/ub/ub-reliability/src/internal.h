@@ -243,6 +243,8 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     std::mutex import_lock;
     mutable std::mutex lock;
     Options options;
+    std::vector<PathTiming> timings;
+    size_t timing_limit{};
     std::unique_ptr<ParamErrorEdgeTracker<DeclaredEdge>> param_errors;
     static DeclaredEdge key(PathId local, const Edge& edge) {
         DeclaredEdge result{local, {}};
