@@ -68,8 +68,7 @@ struct PeerSide {
     bool bound{};
 
     void open(const std::vector<uint16_t>& scopes, bool require_scope = true,
-              bool probe = true) {
-        ub_reliability::Options options;
+              bool probe = true, ub_reliability::Options options = {}) {
         options.require_same_eid_scope = require_scope;
         adapter = reliableAdapter(options, scopes, probe);
         BondingOptions opts;
@@ -667,6 +666,69 @@ TEST(PhysicalRouting, AllPairsFailedLeavesNoBinding) {
         EXPECT_EQ(fake::state.import_attempts, 4u);
     }
     EXPECT_EQ(fake::state.live, 0);
+}
+
+TEST(PhysicalRouting, FaultLogDistinguishesProbeEvidenceFromBusinessFailures) {
+    static thread_local std::string events;
+    for (const auto status :
+         {URMA_CR_LOC_ACCESS_ERR, URMA_CR_ACK_TIMEOUT_ERR}) {
+        ASSERT_EQ(fake::state.live, 0);
+        fake::state = {};
+        events.clear();
+        ub_reliability::Options options;
+        options.probe_interval = std::chrono::milliseconds(0);
+        options.fault_log = [](const char* line) noexcept {
+            events += line;
+            events += '\n';
+        };
+        PeerSide a, b;
+        ASSERT_NO_FATAL_FAILURE(a.open({1}, true, true, options));
+        ASSERT_NO_FATAL_FAILURE(b.open({1}));
+        auto& api = *a.adapter;
+        a.bound = api.bindJetty(a.jetty, b.info).ok();
+        ASSERT_TRUE(a.bound);
+        ASSERT_TRUE(
+            api.importRemoteSegment(a.ctx, b.local->descriptor(), {}, a.remote)
+                .ok());
+        WorkRequest wr;
+        wr.operation = Operation::WRITE;
+        wr.local_address = wr.remote_address = 4096;
+        wr.length = 32;
+        wr.local_segment = a.local;
+        wr.remote_segment = a.remote;
+        wr.token = 27;
+        size_t posted{};
+        std::vector<Completion> out;
+        ASSERT_TRUE(api.post(a.jetty, {wr}, posted).ok());
+        ASSERT_EQ(posted, 1u);
+        fake::state.finish(0, 0, URMA_CR_ACK_TIMEOUT_ERR);
+        ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+        EXPECT_NE(events.find("source=cqe code=9"), std::string::npos);
+        EXPECT_NE(events.find("ub_rm_retire "), std::string::npos);
+        EXPECT_NE(events.find("event=post probe_jetty="), std::string::npos);
+        EXPECT_EQ(events.find("event=state"), std::string::npos);
+
+        ASSERT_EQ(fake::state.calls.size(), 2u);
+        fake::state.finish(1, 1, status);
+        ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+        EXPECT_NE(events.find("from=HEALTHY to=ISOLATED"), std::string::npos);
+        EXPECT_NE(events.find("event=deleted"), std::string::npos);
+        EXPECT_NE(events.find("ub_rm_refill "), std::string::npos);
+        ASSERT_EQ(fake::state.calls.size(), 3u);
+        // A late success from the previous Jetty cannot prove recovery.
+        urma_cr_t late{};
+        late.user_ctx = fake::state.calls[1].token;
+        late.status = URMA_CR_SUCCESS;
+        fake::state.cq[fake::state.calls[2].jfc].push_back(late);
+        ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+        EXPECT_NE(events.find("reason=token_mismatch"), std::string::npos);
+        EXPECT_EQ(events.find("to=HEALTHY"), std::string::npos);
+        fake::state.finish(2, 1);
+        ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+        EXPECT_NE(events.find("from=ISOLATED to=HEALTHY status=0"),
+                  std::string::npos);
+        EXPECT_NE(events.find("isolated_us="), std::string::npos);
+    }
 }
 
 TEST(PhysicalRouting, MissingProbeAreaDoesNotDisableBusinessTraffic) {

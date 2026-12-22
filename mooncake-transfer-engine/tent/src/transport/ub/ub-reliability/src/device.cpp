@@ -1,6 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
+#include "fault_diag.h"
 #include "internal.h"
 #include "ub_reliability/core/lane.h"
 #include "ub_reliability/core/path_router.h"
@@ -289,6 +290,8 @@ PostAcceptance Device::Impl::post(AttemptToken token, const Candidate&,
         rejected = bad == &p->tx;
     }
     if (!p->result) return PostAcceptance::kAccepted;
+    diag::fault(options, lane, *p, rejected ? "post_rejected" : "post_unknown",
+                p->result);
     if (rejected && p->slot) {
         // A bad-WR pointer can contradict an inline CQE. Before permitting
         // replay, process the shared JFC while this token is still registered
@@ -580,6 +583,9 @@ void Device::Impl::fault(size_t index) {
     }
     if (lane.eligible) {
         lane.eligible = false;
+        if (!stopping)
+            diag::log(options, lane.rail, "ub_rm_fault",
+                      " source=rail_disabled generation=", lane.generation);
         lane.epoch = engine.observePath({lane.rail.id, lane.generation},
                                         PathHealth::kFaulted);
     }
@@ -631,6 +637,9 @@ void Device::Impl::complete(size_t index, const urma_cr_t& cr) {
     if (!length_ok && cr.status == URMA_CR_SUCCESS)
         p.cr.status = URMA_CR_LOC_LEN_ERR;
     bool success = p.cr.status == URMA_CR_SUCCESS;
+    if (!success && !stopping)
+        diag::fault(options, lanes[index], p, length_ok ? "cqe" : "cqe_length",
+                    int(cr.status));
     engine.onCompletion(p.token, success, std::nullopt);
     if (!success || engine.needsFence(p.token)) {
         // A length/argument error still completes the business request. It
@@ -726,9 +735,14 @@ void Device::Impl::maintain() {
     auto tick = std::max(
         std::chrono::milliseconds(1),
         std::min(options.refill_interval, std::chrono::milliseconds(10)));
+    Clock::time_point next_stats{};
     while (!stopping) {
         wake.wait_for(guard, tick, [&] { return stopping; });
         if (stopping) break;
+        if (options.fault_log && Clock::now() >= next_stats) {
+            for (const auto& lane : lanes) diag::pool(options, lane);
+            next_stats = Clock::now() + std::chrono::seconds(1);
+        }
         if (std::any_of(lanes.begin(), lanes.end(), [](const auto& l) {
                 return l.retired || l.draining || l.service_edges ||
                        l.probing();
@@ -782,6 +796,9 @@ int Device::Impl::pollLane(size_t i) {
     if (lane.deleting) return 0;
     int n = urma_poll_jfc(lane.jfc, 32, records);
     if (n < 0) {
+        if (!stopping && lane.eligible)
+            diag::log(options, lane.rail, "ub_rm_fault",
+                      " source=poll_jfc code=", n);
         fault(i);
         if (!ordered && lane.retired) lane.draining = true;
     }
@@ -808,6 +825,7 @@ void Device::Impl::progress() {
             // expired one-sided operation into success. Ordered SEND keeps
             // its native completion semantics through connection drain.
             if (p->routed) p->unknown = true;
+            diag::fault(options, lanes[p->index], *p, "deadline", ETIMEDOUT);
             engine.reportFault(p->token);
             failAttempt(*p, true);
             if (p->routed && !p->slot) fault(p->index);

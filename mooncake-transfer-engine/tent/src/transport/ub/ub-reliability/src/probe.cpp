@@ -1,6 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 
+#include "fault_diag.h"
 #include "internal.h"
 
 #include <algorithm>
@@ -20,6 +21,43 @@ bool samePeer(const Peer& a, const Peer& b) {
            std::memcmp(x.eid.raw, y.eid.raw, sizeof(x.eid.raw)) == 0 &&
            a.probe_segment.ubva.va == b.probe_segment.ubva.va &&
            a.probe_segment.token_id == b.probe_segment.token_id;
+}
+
+// A probe result describes one local/peer edge. It does not change a
+// rail's administrative state or clear independent parameter errors.
+void observeProbe(Edge& edge, urma_cr_status_t status, Time now,
+                  const Options& options, const Rail& rail, uint32_t jetty,
+                  uint64_t token, Time posted) {
+    const bool was_isolated = edge.isolated;
+    edge.observe(status, now, options);
+    if (!options.fault_log) return;
+    const auto observed = Clock::now();
+    const char* result = status == URMA_CR_SUCCESS           ? "SUCCESS"
+                         : status == URMA_CR_LOC_ACCESS_ERR  ? "LOC_ACCESS_ERR"
+                         : status == URMA_CR_ACK_TIMEOUT_ERR ? "ACK_TIMEOUT_ERR"
+                                                             : "OTHER";
+    diag::log(options, rail, "ub_rm_probe", diag::Remote{edge},
+              " event=result probe_jetty=", jetty, " probe_token=", token,
+              " status=", int(status), " result=", result,
+              " elapsed_us=", diag::elapsedUs(posted, observed),
+              " failures=", edge.failures, " isolated=", edge.isolated,
+              " retired=", edge.retired, " retry_ms=",
+              edge.isolated
+                  ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                        edge.next - now)
+                        .count()
+                  : -1);
+    if (!edge.retired && was_isolated != edge.isolated) {
+        const auto start = was_isolated ? edge.isolated_at : edge.verify_at;
+        diag::log(options, rail, "ub_rm_probe", diag::Remote{edge},
+                  " event=state probe_jetty=", jetty, " probe_token=", token,
+                  " from=", was_isolated ? "ISOLATED" : "HEALTHY",
+                  " to=", edge.isolated ? "ISOLATED" : "HEALTHY",
+                  " status=", int(status),
+                  edge.isolated ? " verify_to_isolate_us=" : " isolated_us=",
+                  diag::elapsedUs(start, observed));
+        edge.isolated_at = edge.isolated ? observed : Time{};
+    }
 }
 
 }  // namespace
@@ -100,6 +138,12 @@ void Device::Impl::retireMembers(Lane& lane,
 
         // Keep the native budget charged and pin this slot through RESET
         // and delete. Refill may grow the vector while the lock is dropped.
+        const auto id = slots[pos].jetty->jetty_id.id;
+        if (options.fault_log && !slots[pos].quarantined)
+            diag::log(options, lane.rail, "ub_rm_drain",
+                      " event=fenced jetty=", id,
+                      " flush_done=", slots[pos].flush_done, " drain_us=",
+                      diag::elapsedUs(slots[pos].retired_at, Clock::now()));
         lane.deleting = pos;
         auto member = slots[pos];
         slots[pos] = {};
@@ -111,11 +155,21 @@ void Device::Impl::retireMembers(Lane& lane,
             if (!member.quarantined) {
                 member.quarantined = true;
                 ++lane.quarantined;
+                diag::log(options, lane.rail, "ub_rm_drain",
+                          " event=quarantined jetty=", id,
+                          " failed_step=", member.reset ? "delete" : "reset");
             }
             slots[pos] = member;
         } else {
             if (member.quarantined) --lane.quarantined;
             --lane.retired;
+            if (options.fault_log) {
+                ++lane.stats.deleted;
+                diag::log(options, lane.rail, "ub_rm_drain",
+                          " event=deleted jetty=", id,
+                          " retired=", lane.retired, " retire_to_delete_us=",
+                          diag::elapsedUs(member.retired_at, Clock::now()));
+            }
             if (guard && lane.serving < lane.desired) {
                 refill_pending = true;
                 wake.notify_all();
@@ -160,6 +214,12 @@ void Device::Impl::refill(Lane& lane, Time now,
                 ? std::min(lane.backoff * 2, options.refill_backoff_max)
                 : options.refill_interval;
         lane.refill_at = now + lane.backoff;
+        if (options.fault_log) {
+            ++lane.stats.refill_errors;
+            diag::log(options, lane.rail, "ub_rm_refill",
+                      " event=create_failed retry_ms=", lane.backoff.count(),
+                      " serving=", lane.serving, " desired=", lane.desired);
+        }
         return;
     }
     lane.backoff = {};
@@ -167,6 +227,15 @@ void Device::Impl::refill(Lane& lane, Time now,
     ++lane.serving;
     // Fresh capacity follows all returned members in the LIFO order.
     lane.idle.insert(lane.idle.begin(), pos);
+    if (options.fault_log) {
+        ++lane.stats.refilled;
+        diag::log(options, lane.rail, "ub_rm_refill",
+                  " event=created jetty=", replacement->jetty_id.id,
+                  " serving=", lane.serving, " desired=", lane.desired,
+                  " full=", lane.serving == lane.desired, " deficit_us=",
+                  diag::elapsedUs(lane.stats.deficit_since, Clock::now()));
+        if (lane.serving == lane.desired) lane.stats.deficit_since = {};
+    }
 }
 
 void Device::Impl::failAttempt(Pending& p, bool verify) {
@@ -184,20 +253,48 @@ void Device::Impl::failAttempt(Pending& p, bool verify) {
         ++lane.retired;
         --lane.serving;
         lane.slots[p.slot].retired = true;
+        if (options.fault_log) {
+            ++lane.stats.retired;
+            lane.slots[p.slot].retired_at = Clock::now();
+            if (lane.serving + 1 == lane.desired)
+                lane.stats.deficit_since = lane.slots[p.slot].retired_at;
+        }
         lane.slots[p.slot].beginFlush();
+        if (options.fault_log) {
+            const auto& slot = lane.slots[p.slot];
+            diag::log(options, lane.rail, "ub_rm_retire",
+                      diag::Remote{*p.target->edges[p.route]},
+                      " jetty=", slot.jetty->jetty_id.id, " token=", p.cookie,
+                      " attempt=", p.token, " flush_started=", slot.flushing,
+                      " serving=", lane.serving, " desired=", lane.desired,
+                      " retired=", lane.retired, " stopping=", stopping);
+        }
         if (options.background_maintenance) {
             refill_pending = retire_pending = true;
             wake.notify_all();
         }
     }
-    if (stopping || !verify || !lane.rail.probe_enabled ||
-        (!options.probe && lane.probes.empty()))
+    if (stopping || !verify) return;
+    if (!lane.rail.probe_enabled || (!options.probe && lane.probes.empty())) {
+        diag::log(options, lane.rail, "ub_rm_probe",
+                  diag::Remote{*p.target->edges[p.route]},
+                  " event=skipped reason=disabled token=", p.cookie);
         return;
+    }
     auto& e = *p.target->edges[p.route];
-    if (!lane.probes.empty() && !e.peer.probe_segment.len) return;
+    if (!lane.probes.empty() && !e.peer.probe_segment.len) {
+        diag::log(options, lane.rail, "ub_rm_probe", diag::Remote{e},
+                  " event=skipped reason=missing_peer_area token=", p.cookie);
+        return;
+    }
     if (e.retired || e.verify || e.isolated) return;
     lane.service_edges = true;
     e.verify = true;
+    if (options.fault_log) {
+        e.verify_at = Clock::now();
+        diag::log(options, lane.rail, "ub_rm_probe", diag::Remote{e},
+                  " event=verify_requested token=", p.cookie);
+    }
     e.rejections = 0;
     e.next = {};
 }
@@ -254,7 +351,8 @@ void Device::Impl::servicePaths(Time now) {
                 }
             } else if (check && now >= edge.next) {
                 if (options.probe) {
-                    edge.observe(options.probe(lane.rail.id), now, options);
+                    observeProbe(edge, options.probe(lane.rail.id), now,
+                                 options, lane.rail, 0, 0, {});
                 } else if (!lane.probes.empty()) {
                     auto& channels = lane.probes;
                     auto& used = outstanding[edge.peer.incarnation];
@@ -289,6 +387,14 @@ void Device::Impl::servicePaths(Time now) {
                             ->start(*it, now, options, channels.front()->local);
                     if (result != ProbePost::kStarted) {
                         edge.reject(result, now, options);
+                        diag::log(options, lane.rail, "ub_rm_probe",
+                                  diag::Remote{edge},
+                                  " event=not_started disposition=",
+                                  result == ProbePost::kRejected ? "rejected"
+                                                                 : "retry",
+                                  " verify=", edge.verify,
+                                  " isolated=", edge.isolated,
+                                  " rejections=", edge.rejections);
                     } else {
                         edge.rejections = 0;
                         ++used;
@@ -414,10 +520,25 @@ ProbePost ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
     if (in_flight || releaseRemote()) return ProbePost::kRetry;
     // A probe channel is built lazily after the first business failure.
     if (reset || port.slots.empty()) {
+        const auto old = !port.slots.empty() && port.slots.front().jetty
+                             ? port.slots.front().jetty->jetty_id.id
+                             : 0;
         if (reset && !port.slots.empty()) port.slots.front().retired = true;
-        if (port.release()) return ProbePost::kRetry;
+        if (port.release()) {
+            diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*path},
+                      " event=release_pending probe_jetty=", old);
+            return ProbePost::kRetry;
+        }
         port.rail.jetty.shared = {};
-        if (!port.create(0)) return ProbePost::kRetry;
+        if (!port.create(0)) {
+            diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*path},
+                      " event=create_failed");
+            return ProbePost::kRetry;
+        }
+        diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*path},
+                  " event=created probe_jetty=",
+                  port.slots.front().jetty->jetty_id.id,
+                  " previous_jetty=", old);
         reset = false;
     }
     auto peer = path->peer;
@@ -431,7 +552,11 @@ ProbePost ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
         target = imported->native;
     } else {
         target = urma_import_jetty(ctx, peer.nativeJetty(), &peer.token);
-        if (!target) return ProbePost::kRetry;
+        if (!target) {
+            diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*path},
+                      " event=target_import_failed");
+            return ProbePost::kRetry;
+        }
     }
     urma_import_seg_flag_t flags{};
     flags.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE;
@@ -439,6 +564,8 @@ ProbePost ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
     remote = urma_import_seg(ctx, peer.nativeArea(), &peer.token, 0, flags);
     if (!remote) {
         releaseRemote();
+        diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*path},
+                  " event=segment_import_failed");
         return ProbePost::kRetry;
     }
     // Write only to the peer's dedicated probe area. Keep all descriptors
@@ -453,7 +580,15 @@ ProbePost ProbeChannel::start(const std::shared_ptr<Edge>& path, Time now,
     wr.tjetty = target;
     wr.user_ctx = ++token;
     urma_jfs_wr_t* bad{};
+    if (options.fault_log) posted_at = Clock::now();
     int rc = urma_post_jetty_send_wr(port.slots.front().jetty, &wr, &bad);
+    diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*path},
+              " event=post probe_jetty=", port.slots.front().jetty->jetty_id.id,
+              " probe_token=", token, " bytes=1 rc=", rc, " acceptance=",
+              !rc          ? "accepted"
+              : bad == &wr ? "rejected"
+                           : "unknown",
+              " timeout_ms=", options.probe_timeout.count());
     if (rc && bad == &wr) {
         reset = true;
         releaseRemote();
@@ -477,9 +612,16 @@ void ProbeChannel::poll(Time now, const Options& options, bool stopping) {
         auto& cr = records[i];
         port.marker(cr);
         if (cr.status == URMA_CR_WR_SUSPEND_DONE ||
-            cr.status == URMA_CR_WR_FLUSH_ERR_DONE || cr.flag.bs.s_r ||
-            cr.user_ctx != token)
+            cr.status == URMA_CR_WR_FLUSH_ERR_DONE || cr.flag.bs.s_r)
             continue;
+        if (cr.user_ctx != token) {
+            diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*edge},
+                      " event=ignored reason=token_mismatch probe_jetty=",
+                      slot.jetty->jetty_id.id, " probe_token=", token,
+                      " received_token=", cr.user_ctx,
+                      " status=", int(cr.status));
+            continue;
+        }
         if (done) ambiguous = true;
         done = &cr;
     }
@@ -489,7 +631,8 @@ void ProbeChannel::poll(Time now, const Options& options, bool stopping) {
         const bool valid =
             done->status != URMA_CR_SUCCESS || done->completion_len <= 1;
         if (!reset && !stopping && now < deadline && valid) {
-            edge->observe(done->status, now, options);
+            observeProbe(*edge, done->status, now, options, port.rail,
+                         slot.jetty->jetty_id.id, token, posted_at);
             const auto interval = options.probe_retire_interval;
             reset = done->status == URMA_CR_ACK_TIMEOUT_ERR ||
                     (done->status == URMA_CR_LOC_ACCESS_ERR &&
@@ -497,11 +640,30 @@ void ProbeChannel::poll(Time now, const Options& options, bool stopping) {
                       (interval && edge->failures % interval == 0)));
         } else {
             // Stale or malformed evidence can retire only the token.
+            diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*edge},
+                      " event=ignored reason=",
+                      stopping ? "shutdown"
+                      : reset  ? "reset"
+                      : !valid ? "length"
+                               : "late",
+                      " probe_jetty=", slot.jetty->jetty_id.id,
+                      " probe_token=", token, " status=", int(done->status),
+                      " bytes=", done->completion_len);
             reset = true;
         }
     } else {
         if (!reset && !ambiguous && count >= 0 && !stopping && now < deadline)
             return;
+        if (!reset)
+            diag::log(options, port.rail, "ub_rm_probe", diag::Remote{*edge},
+                      " event=unconfirmed reason=",
+                      stopping    ? "shutdown"
+                      : ambiguous ? "ambiguous"
+                      : count < 0 ? "poll_error"
+                                  : "deadline",
+                      " probe_jetty=", slot.jetty->jetty_id.id,
+                      " probe_token=", token, " poll_rc=", count,
+                      " isolated=", edge->isolated);
         reset = true;
         slot.beginFlush();
         if (!slot.drainSq()) {
@@ -513,6 +675,10 @@ void ProbeChannel::poll(Time now, const Options& options, bool stopping) {
     }
     if (reset) {
         slot.beginFlush();
+        diag::log(
+            options, port.rail, "ub_rm_probe", diag::Remote{*edge},
+            " event=reset_requested probe_jetty=", slot.jetty->jetty_id.id,
+            " probe_token=", token, " flush_started=", slot.flushing);
         if (edge->next <= now) edge->next = now + options.probe_interval;
     }
     in_flight = false;

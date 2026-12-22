@@ -29,6 +29,7 @@ struct SendSlot {
     bool drainSq();
     bool destroyRetired();
     bool quarantined{};
+    Clock::time_point retired_at{};
 };
 
 // Shared by logical Jettys bound to the same remote path. A failed local
@@ -72,6 +73,7 @@ struct Edge {
     uint64_t failures{};
     uint32_t rejections{};
     Clock::time_point next{}, forget_after{};
+    Clock::time_point isolated_at{}, verify_at{};
     uint64_t wrs{}, bytes{};
     double bandwidth{-1};
     void reject(ProbePost result, Clock::time_point now,
@@ -113,6 +115,10 @@ struct Lane {
     bool creating{};
     size_t drain_cursor{};
     size_t retired{}, quarantined{}, desired{}, serving{};
+    struct {
+        uint64_t faults{}, retired{}, deleted{}, refilled{}, refill_errors{};
+        Clock::time_point deficit_since{};
+    } stats;
     Clock::time_point refill_at{};
     std::chrono::milliseconds backoff{};
     bool needsRefill() const { return retired || serving < desired; }
@@ -152,6 +158,7 @@ struct ProbeChannel {
     uint64_t token{};
     bool in_flight{}, reset{}, ambiguous{};
     Clock::time_point deadline{};
+    Clock::time_point posted_at{};
     urma_sge_t src{}, dst{};
     urma_jfs_wr_t wr{};
 

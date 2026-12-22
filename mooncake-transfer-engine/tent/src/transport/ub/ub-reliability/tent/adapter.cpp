@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "adapter.h"
+#include "mooncake_logging.h"
 #include "peer_control.h"
 #include "tent/transport/ub/params.h"
 #include "tent/transport/ub/slice.h"
@@ -389,6 +390,17 @@ class Adapter final : public ub::UrmaAdapter {
         auto ctx = std::make_shared<Context>();
         ctx->info = info_;
         if (options_.probe) options_.native_probe = false;
+        const char* fault_diag = std::getenv("MC_UB_RM_FAULT_DIAG");
+        if (!options_.fault_log && fault_diag &&
+            !std::strcmp(fault_diag, "1")) {
+            options_.fault_log = [](const char* event) noexcept {
+                try {
+                    MC_LOG(INFO) << event;
+                } catch (...) {
+                    // A diagnostic failure must not affect native ownership.
+                }
+            };
+        }
         options_.unordered_pool_completions = true;
         // The physical timeout starts on post. The request deadline also
         // covers waiting for a connection or a free send slot.

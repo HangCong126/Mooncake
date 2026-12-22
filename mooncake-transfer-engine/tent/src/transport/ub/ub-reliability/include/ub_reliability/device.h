@@ -72,6 +72,8 @@ struct Options {
     uint32_t max_inflight_per_port{1};
     // Zero disables parameter-error invalidation for undeclared paths.
     uint32_t param_error_invalidate_threshold{};
+    // Optional event sink. Called under the device lock, never re-enter.
+    void (*fault_log)(const char*) noexcept {};
 };
 
 enum class PathState {
