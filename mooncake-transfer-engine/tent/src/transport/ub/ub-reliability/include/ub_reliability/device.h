@@ -74,6 +74,9 @@ struct Options {
     uint32_t param_error_invalidate_threshold{};
     // Optional event sink. Called under the device lock, never re-enter.
     void (*fault_log)(const char*) noexcept {};
+    // Per-second routed READ/WRITE statistics. Called outside the device
+    // lock by background maintenance and on close. Do not re-enter.
+    void (*path_stats_log)(const char*) noexcept {};
 };
 
 enum class PathState {

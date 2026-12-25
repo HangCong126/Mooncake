@@ -73,6 +73,33 @@ The adapter supports polling and one-sided READ/WRITE. See the
 [default loader tests](tent/install_test.cpp) and the
 [explicit adapter tests](tent/adapter_test.cpp).
 
+### Per-path throughput
+
+Set `MC_UB_RM_PATH_STATS=1` before starting the TENT process that issues
+READs or WRITEs. The physical RM adapter logs one INFO line named
+`ub_rm_path_stats` per bound local rail and remote EID each second, including
+idle paths. This works with pools or probe-only RM. It is off by default and
+independent of request sampling, `MC_UB_RM_PATH_DIAG` and
+`MC_UB_RM_FAULT_DIAG`. A native bonding device does not expose these paths.
+
+Group rows from one device by `end_ns` (host steady clock) to compare paths.
+Each row includes `rail`, `device_group`, `eid_index`, `local_eid` and
+`remote_eid`. Aliases and replacement Jettys share a row for the same pair.
+
+* `completed_bytes`, `completed_wrs`, `read_bytes` and `write_bytes` count
+  successful business completions during the window. Probes are excluded.
+  `bandwidth_GBps` is decimal GB/s, computed as completed bytes divided by
+  the actual `interval_ns`. A WR spanning two windows counts when it settles.
+* `inflight_bytes` and `inflight_wrs` are outstanding at the window end.
+  `isolated` records probe isolation and `eligible` indicates whether a
+  live binding is available for routing, independently of queue credits.
+* `error_count` counts immediate post failures (excluding `EAGAIN`) and
+  failed or unknown settlements once each. `retry_count` counts native
+  replays on the new rail after a proven rejection. Higher-level resubmissions
+  and credit waits are excluded.
+* On shutdown, `final=1` marks any remaining activity in the last partial
+  window. Shutdown disables routing, so use `final=0` for path health.
+
 ## Build
 
 For a source build outside Mooncake, copy `ub-reliability-core/` and `ub-reliability/`

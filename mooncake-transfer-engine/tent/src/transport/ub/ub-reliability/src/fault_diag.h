@@ -61,6 +61,37 @@ void log(const Options& options, const Rail& rail, const char* event,
     }
 }
 
+inline void pathStats(const Options& options, const PathTraffic& path,
+                      Clock::time_point end, std::chrono::nanoseconds elapsed,
+                      bool final) noexcept {
+    try {
+        const auto& w = path.window;
+        const auto bytes = w.read_bytes + w.write_bytes;
+        std::ostringstream line;
+        line << "ub_rm_path_stats end_ns="
+             << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    end.time_since_epoch())
+                    .count()
+             << " interval_ns=" << elapsed.count() << " final=" << final
+             << " rail=" << path.rail << " device_group=" << path.device_group
+             << " eid_index=" << path.eid_index
+             << " local_eid=" << Eid{path.local}
+             << " remote_eid=" << Eid{path.remote}
+             << " completed_bytes=" << bytes
+             << " completed_wrs=" << w.completed_wrs
+             << " read_bytes=" << w.read_bytes
+             << " write_bytes=" << w.write_bytes << " bandwidth_GBps="
+             << static_cast<double>(bytes) / elapsed.count()
+             << " inflight_bytes=" << w.inflight_bytes
+             << " inflight_wrs=" << w.inflight_wrs
+             << " retry_count=" << w.retries << " error_count=" << w.errors
+             << " isolated=" << w.isolated << " eligible=" << w.eligible;
+        options.path_stats_log(line.str().c_str());
+    } catch (...) {
+        // Diagnostics must not disrupt maintenance or shutdown.
+    }
+}
+
 inline void pool(const Options& options, const Lane& lane) {
     if (!options.fault_log) return;
     size_t isolated = 0, verifying = 0;

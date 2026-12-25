@@ -219,6 +219,7 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
         return fail();
     }
     impl->active = *initial;
+    if (impl->options.path_stats_log) impl->stats_since = Clock::now();
     if (impl->options.background_maintenance) {
         try {
             if (impl->options.pool_enabled) {
@@ -491,6 +492,7 @@ int Device::bindPath(urma_target_jetty_t*& handle, size_t index, Peer peer) {
         edge = std::make_shared<Edge>();
         edge->versioned = true;
         edge->peer = peer;
+        impl_->trackPath(lane, *edge);
         for (const auto& other : impl_->lanes) {
             auto path = other.paths.find(key);
             if (path == other.paths.end() ||
@@ -594,6 +596,7 @@ urma_target_jetty_t* Device::importJetty(std::vector<Peer> peers,
         for (size_t i = 0; i < peers.size(); ++i) {
             auto index = target.lanes[i];
             addEdge(target, impl_->lanes[index], peers[i]);
+            impl_->trackPath(impl_->lanes[index], *target.edges.back());
             impl_->confirmLane(index);
         }
         handle->id = peers.front().jetty.jetty_id;

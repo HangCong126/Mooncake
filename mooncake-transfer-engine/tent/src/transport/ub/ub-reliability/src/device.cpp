@@ -493,8 +493,18 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
         auto result =
             engine.submit({lane.rail.id, lane.generation}, req, *this, *this);
         if (result.code != SubmitCode::kSubmitted) return EAGAIN;
+        // Attribute immediate replays to the rail that received the new post.
+        if (routed && i && p->token) {
+            if (auto& stats = target->edges[route]->traffic)
+                ++stats->window.retries;
+        }
         if (auto settlement = engine.progress(result.token, true)) {
             if (pending.erase(result.token)) queue.pop_back();
+            // A synchronously rejected WR never reaches settle().
+            if (routed && p->token && p->result != EAGAIN) {
+                if (auto& stats = target->edges[route]->traffic)
+                    ++stats->window.errors;
+            }
             const bool link_error = p->result == EIO || p->result == ENETDOWN ||
                                     p->result == ENODEV ||
                                     p->result == URMA_FAIL;
@@ -687,6 +697,18 @@ void Device::Impl::settle(AttemptToken token) {
             }
         }
     }
+    if (p.routed) {
+        if (auto& stats = p.target->edges[p.route]->traffic) {
+            auto& w = stats->window;
+            if (!p.unknown && settlement->execution == Execution::kSucceeded) {
+                ++w.completed_wrs;
+                (p.tx.opcode == URMA_OPC_READ ? w.read_bytes : w.write_bytes) +=
+                    p.bytes;
+            } else {
+                ++w.errors;
+            }
+        }
+    }
     if (p.routed && settlement->execution == Execution::kSucceeded) {
         const auto settled = Clock::now();
         if (timings.size() < timing_limit) {
@@ -730,6 +752,76 @@ void Device::Impl::repair(Lane& lane) {
     lane.service_edges = !lane.edges.empty();
 }
 
+void Device::Impl::trackPath(const Lane& lane, Edge& edge) {
+    if (!options.path_stats_log || edge.traffic) return;
+    // Allocate only at bind time, never on WR submission or completion.
+    try {
+        const auto id = key(lane.rail.id, edge);
+        auto found = traffic.find(id);
+        if (found == traffic.end()) {
+            auto path = std::make_shared<PathTraffic>();
+            path->rail = lane.rail.id;
+            path->device_group = lane.rail.device_group;
+            path->eid_index = lane.rail.context->eid_index;
+            path->local = lane.rail.context->eid;
+            path->remote = edge.peer.jetty.jetty_id.eid;
+            found = traffic.emplace(id, std::move(path)).first;
+        }
+        edge.traffic = found->second;
+    } catch (const std::bad_alloc&) {
+        // Diagnostics must not prevent binding a usable path.
+    }
+}
+
+void Device::Impl::reportPaths(std::unique_lock<std::mutex>& guard,
+                               bool final) {
+    const auto now = Clock::now();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - stats_since);
+    if (elapsed.count() <= 0 || (!final && elapsed < std::chrono::seconds(1)))
+        return;
+    std::vector<PathTraffic> rows;
+    try {
+        rows.reserve(traffic.size());
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+    stats_since = now;
+    for (const auto& lane : lanes) {
+        for (const auto& edge : lane.edges) {
+            if (!edge->traffic) continue;
+            auto& w = edge->traffic->window;
+            // A retired binding can still own outstanding operations.
+            w.inflight_wrs += edge->wrs;
+            w.inflight_bytes += edge->bytes;
+            if (edge->retired || edge.use_count() == 1) continue;
+            w.bound = true;
+            w.isolated |= edge->isolated;
+            w.eligible |= lane.eligible && !lane.draining &&
+                          !lane.awaiting_peer && !blocked(lane.rail.id, *edge);
+        }
+    }
+    for (auto it = traffic.begin(); it != traffic.end();) {
+        auto& path = *it->second;
+        auto& w = path.window;
+        if ((!final && w.bound) || w.inflight_wrs || w.completed_wrs ||
+            w.errors || w.retries)
+            rows.push_back(path);
+        w = {};
+        if (it->second.use_count() == 1)
+            it = traffic.erase(it);
+        else
+            ++it;
+    }
+    if (rows.empty()) return;
+    // The snapshot owns all fields. Formatting and log IO must not block
+    // submissions or polling on the device mutex.
+    guard.unlock();
+    for (const auto& row : rows)
+        diag::pathStats(options, row, now, elapsed, final);
+    guard.lock();
+}
+
 void Device::Impl::maintain() {
     std::unique_lock guard(lock);
     auto tick = std::max(
@@ -750,6 +842,7 @@ void Device::Impl::maintain() {
             progress();
         for (auto& lane : lanes)
             if (lane.draining) repair(lane);
+        if (options.path_stats_log) reportPaths(guard, false);
     }
 }
 
@@ -1053,6 +1146,8 @@ int Device::close() {
                 channel->poll(Clock::now(), impl_->options, true);
         if (lane.probing()) return EBUSY;
     }
+    if (impl_->options.path_stats_log && !impl_->closed)
+        impl_->reportPaths(guard, true);
     return impl_->release();
 }
 

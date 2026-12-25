@@ -6,8 +6,10 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include <condition_variable>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <thread>
 
 #include "tent/runtime/segment_manager.h"
@@ -665,6 +667,85 @@ TEST(PhysicalRouting, AllPairsFailedLeavesNoBinding) {
         EXPECT_TRUE(a.bound);
         EXPECT_EQ(fake::state.import_attempts, 4u);
     }
+    EXPECT_EQ(fake::state.live, 0);
+}
+
+TEST(PhysicalRouting, PerSecondStatsCountCompletionsAcrossWindows) {
+    static std::mutex lock;
+    static std::condition_variable ready;
+    static std::vector<std::string> rows;
+    rows.clear();
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    ub_reliability::Options options;
+    options.background_maintenance = true;
+    options.path_stats_log = [](const char* line) noexcept {
+        std::lock_guard guard(lock);
+        rows.emplace_back(line);
+        ready.notify_one();
+    };
+    {
+        PeerSide a, b;
+        ASSERT_NO_FATAL_FAILURE(a.open({1, 2}, true, false, options));
+        ASSERT_NO_FATAL_FAILURE(b.open({1, 2}, true, false));
+        auto& api = *a.adapter;
+        a.bound = api.bindJetty(a.jetty, b.info).ok();
+        ASSERT_TRUE(a.bound);
+        ASSERT_TRUE(
+            api.importRemoteSegment(a.ctx, b.local->descriptor(), {}, a.remote)
+                .ok());
+        WorkRequest wr;
+        wr.operation = Operation::WRITE;
+        wr.local_address = wr.remote_address = 4096;
+        wr.length = 32;
+        wr.local_segment = a.local;
+        wr.remote_segment = a.remote;
+        wr.token = 1;
+        size_t posted{};
+        ASSERT_TRUE(api.post(a.jetty, {wr}, posted).ok());
+        wr.operation = Operation::READ;
+        wr.token = 2;
+        wr.length = 16;
+        ASSERT_TRUE(api.post(a.jetty, {wr}, posted).ok());
+        ASSERT_EQ(fake::state.calls.size(), 2u);
+        ASSERT_NE(fake::state.calls[0].rail, fake::state.calls[1].rail);
+        fake::state.finish(0, 32);
+        std::vector<Completion> out;
+        ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+        ASSERT_EQ(out.size(), 1u);
+        {
+            std::unique_lock guard(lock);
+            ASSERT_TRUE(ready.wait_for(guard, std::chrono::seconds(5),
+                                       [] { return rows.size() >= 4; }));
+            auto write = fake::state.calls[0].rail - 1;
+            auto read = fake::state.calls[1].rail - 1;
+            EXPECT_NE(rows[write].find("ub_rm_path_stats "), std::string::npos);
+            auto field = [](const std::string& line, const std::string& name) {
+                return std::stod(line.substr(line.find(name) + name.size()));
+            };
+            const auto ns = field(rows[write], "interval_ns=");
+            EXPECT_GE(ns, 1e9);
+            EXPECT_NEAR(field(rows[write], "bandwidth_GBps=") * ns, 32, 0.001);
+            EXPECT_EQ(field(rows[write], "end_ns="),
+                      field(rows[read], "end_ns="));
+            EXPECT_NE(rows[write].find("read_bytes=0 write_bytes=32 "),
+                      std::string::npos);
+            EXPECT_NE(
+                rows[write + 2].find("completed_bytes=0 completed_wrs=0 "),
+                std::string::npos);
+            for (auto i : {read, read + 2}) {
+                EXPECT_NE(rows[i].find("completed_bytes=0 "),
+                          std::string::npos);
+                EXPECT_NE(rows[i].find("inflight_bytes=16 inflight_wrs=1 "),
+                          std::string::npos);
+            }
+        }
+        fake::state.finish(1, 16);
+        ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
+    }
+    EXPECT_NE(rows.back().find("final=1 "), std::string::npos);
+    EXPECT_NE(rows.back().find("read_bytes=16 write_bytes=0 "),
+              std::string::npos);
     EXPECT_EQ(fake::state.live, 0);
 }
 

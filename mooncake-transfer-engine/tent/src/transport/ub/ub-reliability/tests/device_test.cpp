@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <string>
 #include <thread>
 
 using namespace mooncake::ub_reliability;
@@ -53,7 +54,8 @@ struct Fixture {
 
     Fixture(int timeout_ms = 0, int slots = 1,
             std::vector<Rail> paths = rails(), bool native = false,
-            bool pool = true, bool maintain = false, uint32_t reserve = 0) {
+            bool pool = true, bool maintain = false, uint32_t reserve = 0,
+            decltype(Options::path_stats_log) stats_log = nullptr) {
         CHECK(!state.live);
         state = {};
         Options options;
@@ -64,6 +66,7 @@ struct Fixture {
         options.native_probe = native;
         options.pool_enabled = pool;
         options.background_maintenance = maintain;
+        options.path_stats_log = stats_log;
         options.refill_extra = options.replacement_reserve = reserve;
         options.refill_interval = std::chrono::milliseconds(0);
         if (!native)
@@ -325,6 +328,39 @@ void testFailoverRanking() {
     CHECK(state.calls.front().rail == 3);
     state.finish(0, 48);
     CHECK(f.poll() == 1 && !f.out[0].status);
+}
+
+void testPathStatsReplay() {
+    static std::vector<std::string> rows;
+    rows.clear();
+    {
+        Fixture f(0, 2, rails(), false, true, false, 0,
+                  [](const char* row) noexcept { rows.emplace_back(row); });
+        f.write();
+        // A rejected WR on rail 1 succeeds on rail 2. The rejection and
+        // the probe that isolates rail 1 contribute no completed bytes.
+        state.reject = EIO;
+        f.status = URMA_CR_LOC_ACCESS_ERR;
+        CHECK(!f.post() && state.calls.size() == 2);
+        state.finish(1, 48);
+        CHECK(f.poll() == 1 && !f.out[0].status);
+        state.reject = EAGAIN;
+        CHECK(f.post() == EAGAIN);
+        CHECK(!f.post());
+        state.finish(3, 0, URMA_CR_ACK_TIMEOUT_ERR);
+        CHECK(f.poll() == 1 && f.out[0].status);
+        CHECK(rows.empty());
+    }
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].find("rail=1 ") != std::string::npos);
+    CHECK(rows[0].find("completed_bytes=0 completed_wrs=0 ") !=
+          std::string::npos);
+    CHECK(rows[0].find("retry_count=0 error_count=1 isolated=1") !=
+          std::string::npos);
+    CHECK(rows[1].find("rail=2 ") != std::string::npos);
+    CHECK(rows[1].find("completed_bytes=48 completed_wrs=1 ") !=
+          std::string::npos);
+    CHECK(rows[1].find("retry_count=1 error_count=1 ") != std::string::npos);
 }
 
 void testOneSided() {
@@ -868,6 +904,7 @@ int main() {
     testYltFifo();
     testCapsuleAndReceive();
     testFailoverRanking();
+    testPathStatsReplay();
     testOneSided();
     testLifoReturns();
     testNewMemberFollowsReturnedMember();

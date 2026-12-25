@@ -64,9 +64,24 @@ struct ImportedTarget {
 };
 using ImportRef = std::shared_ptr<ImportedTarget>;
 
+// Shared by all bindings/generations of one local rail and remote EID.
+// Only the device lock protects the counters, including the window rollover.
+struct PathTraffic {
+    PathId rail{};
+    uint32_t device_group{}, eid_index{};
+    urma_eid_t local{}, remote{};
+    struct {
+        uint64_t read_bytes{}, write_bytes{}, completed_wrs{};
+        uint64_t retries{}, errors{};
+        uint64_t inflight_bytes{}, inflight_wrs{};
+        bool bound{}, isolated{}, eligible{};
+    } window;
+};
+
 struct Edge {
     std::weak_ptr<ImportedTarget> imported;
     std::shared_ptr<TargetLoad> load;
+    std::shared_ptr<PathTraffic> traffic;
     Peer peer;
     bool verify{}, isolated{};
     bool versioned{}, retired{};
@@ -252,6 +267,10 @@ struct Device::Impl final : PooledHost, PooledLanePool {
     Options options;
     std::vector<PathTiming> timings;
     size_t timing_limit{};
+    std::map<DeclaredEdge, std::shared_ptr<PathTraffic>> traffic;
+    Clock::time_point stats_since{};
+    void trackPath(const Lane& lane, Edge& edge);
+    void reportPaths(std::unique_lock<std::mutex>& guard, bool final);
     std::unique_ptr<ParamErrorEdgeTracker<DeclaredEdge>> param_errors;
     static DeclaredEdge key(PathId local, const Edge& edge) {
         DeclaredEdge result{local, {}};
