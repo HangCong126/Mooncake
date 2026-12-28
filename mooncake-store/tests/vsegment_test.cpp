@@ -10,6 +10,7 @@
 #include "vsegment/vsegment_oplog_mode.h"
 #include "vsegment/partition_quota_planner.h"
 #include "master_service.h"
+#include "master_service/master_service_test_peer.h"
 #include "rpc_types.h"
 
 #include "crc32c.h"
@@ -2837,11 +2838,14 @@ TEST(VSegmentIntegrationTest, SizeChangingUpsertReleasesOldAndNewRanges) {
     quota.profile_specs = {Profile()};
     quota.quotas = {
         {partition_id, "default", "DRAM",
-         {{"segment-a", 0, 512}, {"segment-b", 0, 512}}}};
+         {{"segment-a", 0, 256}, {"segment-b", 0, 256}}}};
     auto vsegments = std::make_shared<VSegmentService>(quota);
     ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
               ErrorCode::OK);
-    MasterService master;
+    MasterServiceConfig service_config;
+    service_config.put_start_discard_timeout_sec = 0;
+    service_config.put_start_release_timeout_sec = 1;
+    MasterService master(service_config);
     master.SetVSegmentService(vsegments);
     ReplicateConfig config;
     UUID client = generate_uuid();
@@ -2863,8 +2867,10 @@ TEST(VSegmentIntegrationTest, SizeChangingUpsertReleasesOldAndNewRanges) {
     ASSERT_TRUE(upsert.has_value());
     ASSERT_TRUE(master.PutRevoke(client, key, tenant, ReplicaType::MEMORY));
 
+    test::MasterServiceTestPeer::ReleaseExpiredDiscardedReplicas(
+        master, std::chrono::system_clock::now() + std::chrono::minutes(2));
     auto full = vsegments->StartPutOwned(partition_id, "full-after-upsert",
-                                         Profile().member_extent_size * 2);
+                                        Profile().member_extent_size * 2);
     ASSERT_TRUE(full) << full.detail;
     EXPECT_EQ(full.replica.vsegment_id, original);
 }
@@ -3457,7 +3463,7 @@ TEST(BuildDiscoveredQuotaPlanTest,
 TEST(BuildDiscoveredQuotaPlanTest, RejectsExclusiveWithNonZeroUsedBytes) {
     // exclusive=true 但 used_bytes>0 → 声明与实际不符，拒绝。
     VSegmentUserPolicy policy;
-    policy.member_count = 1;
+    policy.member_count = 2;
     policy.stripe_size = 64;
     policy.member_extent_size = 256;
     policy.required_medium = "DRAM";
@@ -3490,7 +3496,7 @@ TEST(BuildDiscoveredQuotaPlanTest, RejectsExclusiveWithNonZeroUsedBytes) {
 TEST(BuildDiscoveredQuotaPlanTest, SkipsSegmentsWithInsufficientFreeSpace) {
     // available < member_extent_size → 跳过该 segment。
     VSegmentUserPolicy policy;
-    policy.member_count = 1;
+    policy.member_count = 2;
     policy.stripe_size = 64;
     policy.member_extent_size = 512;  // 需要至少 512 字节可用
     policy.required_medium = "DRAM";
@@ -3583,7 +3589,7 @@ TEST(BuildDiscoveredQuotaPlanTest, AutoMediumModeBuildsProfilePerMedium) {
 
     cvm::SegmentDescriptor dram_a;
     dram_a.segment_id = "dram-a";
-    dram_a.capacity = 4096;
+    dram_a.capacity = cvm::kPartitionCount * policy.member_extent_size;
     dram_a.te_endpoint = "host-a:1234";
     dram_a.host_id = "host-a";
     dram_a.medium = "DRAM";

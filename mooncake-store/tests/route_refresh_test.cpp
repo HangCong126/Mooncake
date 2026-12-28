@@ -56,6 +56,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -70,6 +71,7 @@
 #include <json/json.h>
 #endif
 
+#include "client_service.h"
 #include "cvm/cvm_keys.h"
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
@@ -78,6 +80,7 @@
 #include "etcd_helper.h"
 #include "master_client.h"
 #include "tenant_id.h"
+#include "test_server_helpers.h"
 #include "types.h"
 
 DEFINE_string(etcd_endpoints, "127.0.0.1:12379",
@@ -712,6 +715,84 @@ TEST_F(RouteRefreshTest,
     EXPECT_EQ(legacy.legacy_hash_partition_count, cvm::LegacyPartitionCount());
     ASSERT_EQ(legacy.entries.size(), kLegacyGroups);
     EXPECT_EQ(legacy.entries.front().owner_address, "127.0.0.1:12005");
+}
+
+TEST_F(RouteRefreshTest, StoreRemountsOnNewRouteAndUnregistersItsLease) {
+    using namespace std::chrono_literals;
+    mooncake::testing::InProcMaster first;
+    mooncake::testing::InProcMaster second;
+    ASSERT_TRUE(first.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_TRUE(second.Start(InProcMasterConfigBuilder().build()));
+    const auto a = first.master_address();
+    const auto b = second.master_address();
+    ASSERT_NE(a, b);
+    const auto routes = FixedTable(a);
+    // Route-only discovery works even before a member registration arrives.
+    ASSERT_GT(PutRouteTable(routes), 0);
+    const auto ports = getFreeTcpPorts(1);
+    ASSERT_EQ(ports.size(), 1u);
+
+    constexpr size_t alignment = 2 * 1024 * 1024;
+    constexpr size_t bytes = 4 * 1024 * 1024;
+    std::unique_ptr<void, decltype(&std::free)> buffer(
+        std::aligned_alloc(alignment, bytes), &std::free);
+    ASSERT_NE(buffer, nullptr);
+    auto client = Client::Create("127.0.0.1:" + std::to_string(ports[0]),
+                                 "P2PHANDSHAKE", "tcp", std::nullopt,
+                                 "etcd://" + FLAGS_etcd_endpoints);
+    ASSERT_TRUE(client.has_value());
+    EXPECT_EQ((*client)->GetSubmasterAddresses(), std::vector<std::string>{a});
+    const auto mounted = (*client)->MountSegmentAndGetId(buffer.get(), bytes);
+    ASSERT_TRUE(mounted.has_value());
+    const auto lease_key = cvm::StoreRegistrationKey(ns_, (*client)->GetSegmentEndpoint());
+    const auto lease_state = [&] {
+        std::string value;
+        EtcdRevisionId revision = 0;
+        return EtcdHelper::Get(lease_key.data(), lease_key.size(), value, revision);
+    };
+    EXPECT_EQ(lease_state(), ErrorCode::OK);
+
+    MasterClient inspection(generate_uuid());
+    ASSERT_EQ(inspection.Connect(a), ErrorCode::OK);
+    ASSERT_TRUE(inspection.QuerySegmentStatusByIdTo(a, *mounted).has_value());
+    const auto before = inspection.QuerySegmentStatusByIdTo(b, *mounted);
+    ASSERT_FALSE(before.has_value());
+    EXPECT_EQ(before.error(), ErrorCode::SEGMENT_NOT_FOUND);
+
+    const auto wait_for = [](const auto& observed) {
+        const auto deadline = std::chrono::steady_clock::now() + 15s;
+        do {
+            if (observed()) return true;
+            std::this_thread::sleep_for(25ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    auto split = routes;
+    split.entries[0] = Entry(0, b);
+    split.entries[0].epoch = 2;
+    ASSERT_GT(PutRouteTable(split), 0);
+    ASSERT_TRUE(wait_for([&] {
+        return inspection.QuerySegmentStatusByIdTo(b, *mounted).has_value();
+    })) << "the watch must mount the Store segment on the new owner";
+    EXPECT_TRUE(inspection.QuerySegmentStatusByIdTo(a, *mounted).has_value());
+
+    // The watch must recover from an invalid update and still remove the
+    // former owner if all partitions subsequently move to the second master.
+    ASSERT_NO_FATAL_FAILURE(Put(cvm::RouteTableKey(ns_), "{invalid"));
+    EXPECT_TRUE(inspection.QuerySegmentStatusByIdTo(a, *mounted).has_value());
+    auto after = FixedTable(b);
+    for (auto& entry : after.entries) entry.epoch = 3;
+    ASSERT_GT(PutRouteTable(after), 0);
+    ASSERT_TRUE(wait_for([&] {
+        const auto status = inspection.QuerySegmentStatusByIdTo(a, *mounted);
+        return !status && status.error() == ErrorCode::SEGMENT_NOT_FOUND;
+    })) << "the watch must unmount the departed owner";
+    EXPECT_EQ((*client)->GetSubmasterAddresses(), std::vector<std::string>{b});
+    EXPECT_TRUE(inspection.QuerySegmentStatusByIdTo(b, *mounted).has_value());
+
+    EXPECT_TRUE((*client)->UnmountSegment(buffer.get(), bytes).has_value());
+    EXPECT_EQ(lease_state(), ErrorCode::ETCD_KEY_NOT_EXIST);
+    client.reset();
 }
 
 }  // namespace

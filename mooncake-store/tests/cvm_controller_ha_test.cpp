@@ -39,7 +39,10 @@
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
 #include "etcd_helper.h"
+#include "ha_metric_manager.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_types.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 
 DEFINE_string(etcd_endpoints, "127.0.0.1:12379",
              "Etcd endpoints for CvmController HA tests");
@@ -1077,6 +1080,565 @@ TEST(CvmControllerHaTest, SnapshotJobScheduledForMigratedPartition) {
         kDefaultTimeoutMs, "snapshot job for partition 0 executed by standby C"));
 
     harness->StopAll();
+}
+
+
+namespace {
+
+class ScopedControllerNamespace {
+   public:
+    explicit ScopedControllerNamespace(const char* name) : ns(MakeNamespace(name)) {}
+
+    ~ScopedControllerNamespace() {
+        for (const auto& root : {cvm::CvmNamespaceRoot(ns), "/oplog/" + ns + "/"}) {
+            const auto end = cvm::PrefixEnd(root);
+            EXPECT_EQ(EtcdHelper::DeleteRange(root.data(), root.size(),
+                                             end.data(), end.size()),
+                      ErrorCode::OK);
+        }
+    }
+
+    void Put(const std::string& key, const std::string& value) const {
+        ASSERT_EQ(EtcdHelper::Put(key.data(), key.size(), value.data(), value.size()),
+                  ErrorCode::OK) << key;
+    }
+
+    ErrorCode Get(const std::string& key, std::string& raw) const {
+        EtcdRevisionId revision = 0;
+        return EtcdHelper::Get(key.data(), key.size(), raw, revision);
+    }
+
+    void SeedLayout() const {
+        std::string raw;
+        ASSERT_EQ(EtcdViewStore::SerializePartitionLayout({}, raw), ErrorCode::OK);
+        ASSERT_NO_FATAL_FAILURE(Put(cvm::ClusterMetaKey(ns), raw));
+    }
+
+    void PutAssignment(const PartitionAssign& assignment) const {
+        std::string raw;
+        ASSERT_EQ(EtcdViewStore::SerializePartitionAssign(assignment, raw),
+                  ErrorCode::OK);
+        ASSERT_NO_FATAL_FAILURE(Put(cvm::AssignmentKey(ns, assignment.partition_id), raw));
+    }
+
+    void PutMember(const std::string& id, const std::string& address) const {
+        cvm::MasterRegistration member;
+        member.master_id = id;
+        member.address = address;
+        member.host_id = address.substr(0, address.find(':'));
+        std::string raw;
+        ASSERT_EQ(EtcdViewStore::SerializeMasterRegistration(member, raw), ErrorCode::OK);
+        ASSERT_NO_FATAL_FAILURE(Put(cvm::MasterRegistrationKey(ns, id), raw));
+    }
+
+    CvmController::Config Config(const std::string& id) const {
+        CvmController::Config config;
+        config.cluster_namespace = ns;
+        config.master_id = id;
+        config.address = "127.0.0.1:5080";
+        config.registration_lease_ttl_sec = 10;
+        config.sync_interval = std::chrono::milliseconds(75);
+        return config;
+    }
+
+    std::string ns;
+};
+
+PartitionAssign MakeControllerAssignment(uint32_t partition, const std::string& owner,
+                                         uint64_t epoch, PartitionState state) {
+    PartitionAssign assignment;
+    assignment.partition_id = partition;
+    assignment.primary_id = owner;
+    assignment.epoch = epoch;
+    assignment.state = static_cast<int32_t>(state);
+    return assignment;
+}
+
+}  // namespace
+
+TEST(CvmControllerHaTest, AdoptedReadyBatchIsAllOrNothingAndRegistrationScoped) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    ScopedControllerNamespace cluster("adopted_ready_batch");
+    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
+    // This earlier member is the leader candidate. Keeping it external to
+    // this fixture leaves the seeded adoption records available for checks.
+    ASSERT_NO_FATAL_FAILURE(cluster.PutMember("old-leader", "127.0.0.2:5081"));
+    constexpr auto self = "adopter";
+    auto first = MakeControllerAssignment(3, self, 5, PartitionState::kMigrating);
+    auto second = MakeControllerAssignment(4, self, 6, PartitionState::kMigrating);
+    auto third = MakeControllerAssignment(5, self, 7, PartitionState::kMigrating);
+    ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(first));
+    ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(second));
+    ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(third));
+    CvmController controller(cluster.Config(self));
+    ASSERT_EQ(controller.Start(), ErrorCode::OK);
+    ASSERT_TRUE(controller.CanServe());
+    ASSERT_TRUE(controller.GetCachedPartitionAssign(3, first));
+    ASSERT_TRUE(controller.GetCachedPartitionAssign(4, second));
+    ASSERT_TRUE(controller.GetCachedPartitionAssign(5, third));
+
+    const auto first_ready = cvm::PartitionReadyKey(cluster.ns, 3, true);
+    const auto second_ready = cvm::PartitionReadyKey(cluster.ns, 4, true);
+    const auto third_ready = cvm::PartitionReadyKey(cluster.ns, 5, true);
+    std::string value;
+    for (int variant = 0; variant < 4; ++variant) {
+        SCOPED_TRACE(variant);
+        auto invalid = second;
+        switch (variant) {
+            case 0: invalid.primary_id = "wrong-owner"; break;
+            case 1: invalid.mod_revision = 0; break;
+            case 2: invalid.state = static_cast<int32_t>(PartitionState::kStable); break;
+            case 3: invalid.migrating_to_id = "someone-else"; break;
+        }
+        const std::vector<PartitionAssign> batch{first, invalid};
+        EXPECT_EQ(controller.ReportAdoptedPartitionsReady(batch),
+                  ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(cluster.Get(first_ready, value), ErrorCode::ETCD_KEY_NOT_EXIST);
+    }
+
+    auto stale = second;
+    ASSERT_GT(stale.mod_revision, 1);
+    --stale.mod_revision;
+    const std::vector<PartitionAssign> stale_batch{first, stale};
+    EXPECT_EQ(controller.ReportAdoptedPartitionsReady(stale_batch),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+    EXPECT_EQ(cluster.Get(first_ready, value), ErrorCode::ETCD_KEY_NOT_EXIST);
+    EXPECT_EQ(cluster.Get(second_ready, value), ErrorCode::ETCD_KEY_NOT_EXIST);
+
+    const std::vector<PartitionAssign> good{first, second};
+    ASSERT_EQ(controller.ReportAdoptedPartitionsReady(good), ErrorCode::OK);
+    const auto registration = controller.RegistrationRevision();
+    ASSERT_GT(registration, 0);
+    ASSERT_EQ(cluster.Get(first_ready, value), ErrorCode::OK);
+    EXPECT_EQ(value, cvm::PartitionReadyValue(self, first.mod_revision,
+                                              registration, false));
+    ASSERT_EQ(cluster.Get(second_ready, value), ErrorCode::OK);
+    EXPECT_EQ(value, cvm::PartitionReadyValue(self, second.mod_revision,
+                                              registration, false));
+
+    EtcdRevisionId initial_mod = 0;
+    EtcdRevisionId revision = 0;
+    ASSERT_EQ(EtcdHelper::GetRevisioned(first_ready, false, value, initial_mod,
+                                      revision), ErrorCode::OK);
+    ASSERT_EQ(controller.ReportAdoptedPartitionsReady(good), ErrorCode::OK);
+    EtcdRevisionId repeated_mod = 0;
+    ASSERT_EQ(EtcdHelper::GetRevisioned(first_ready, false, value, repeated_mod,
+                                      revision), ErrorCode::OK);
+    EXPECT_EQ(initial_mod, repeated_mod);
+
+    const std::vector<PartitionAssign> partially_published{second, third};
+    ASSERT_EQ(controller.ReportAdoptedPartitionsReady(partially_published),
+              ErrorCode::OK);
+    ASSERT_EQ(cluster.Get(third_ready, value), ErrorCode::OK);
+    EXPECT_EQ(value, cvm::PartitionReadyValue(self, third.mod_revision,
+                                              registration, false));
+    ASSERT_EQ(controller.ReportPartitionReady(5, third.epoch, true), ErrorCode::OK);
+    ASSERT_EQ(cluster.Get(third_ready, value), ErrorCode::OK);
+    EXPECT_EQ(value, cvm::PartitionReadyValue(self, third.mod_revision,
+                                              registration, true));
+    EXPECT_EQ(controller.ReportPartitionReady(5, third.epoch - 1, false),
+              ErrorCode::STALE_ROUTE);
+}
+
+TEST(CvmControllerHaTest, TakeoverWaitsForLaggingStandbyAndSkipsStalledOne) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    ScopedControllerNamespace cluster("recovery_standby_replay");
+    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
+    constexpr auto leader_id = "leader";
+    constexpr auto standby_id = "standby";
+    constexpr auto old_owner = "lost-owner";
+    constexpr uint64_t epoch = 7;
+    for (uint32_t id : {0, 1, 2}) {
+        auto assignment = MakeControllerAssignment(id, old_owner, epoch,
+                                                    PartitionState::kStable);
+        assignment.standby_ids = {standby_id};
+        ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(assignment));
+        ASSERT_NO_FATAL_FAILURE(cluster.Put(
+            BuildDurablePrefixKey(cluster.ns, PartitionOpLogSourceId(id)),
+            EncodeDurablePrefix({10, 12})));
+    }
+    auto config = cluster.Config(leader_id);
+    config.enable_partition_oplog = true;
+    config.standby_max_lag_batches = 1;
+    CvmController controller(config);
+    ASSERT_EQ(controller.Start(), ErrorCode::OK);
+    ASSERT_NO_FATAL_FAILURE(cluster.PutMember(standby_id, "127.0.0.2:5082"));
+    for (const auto& [id, replayed] : {std::pair{0u, "10"}, {1u, "2"}, {2u, "2"}}) {
+        ASSERT_NO_FATAL_FAILURE(cluster.Put(
+            cvm::PartitionStandbyProgressKey(cluster.ns, id, standby_id), replayed));
+    }
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(
+        cvm::PartitionStandbyStalledKey(cluster.ns, 2, standby_id),
+        std::to_string(epoch)));
+
+    auto load = [&](uint32_t id, PartitionAssign& assignment) {
+        ViewVersionId revision = 0;
+        return EtcdViewStore::LoadPartitionAssign(cluster.ns, id, assignment,
+                                                 revision) == ErrorCode::OK;
+    };
+    PartitionAssign warm;
+    PartitionAssign fallback;
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            return load(0, warm) && warm.primary_id == standby_id &&
+                   load(2, fallback) && fallback.primary_id == leader_id;
+        }, 30000, "caught-up standby adopts while stalled replay is reassigned"));
+    EXPECT_EQ(warm.epoch, epoch + 1);
+    EXPECT_EQ(warm.recovery_source_id, old_owner);
+    EXPECT_EQ(warm.state, static_cast<int32_t>(PartitionState::kMigrating));
+    EXPECT_EQ(fallback.epoch, epoch + 1);
+    EXPECT_EQ(fallback.recovery_source_id, old_owner);
+
+    PartitionAssign lagging;
+    ASSERT_TRUE(load(1, lagging));
+    EXPECT_EQ(lagging.primary_id, old_owner);
+    EXPECT_EQ(lagging.epoch, epoch);
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(
+        cvm::PartitionStandbyProgressKey(cluster.ns, 1, standby_id), "9"));
+    ASSERT_TRUE(WaitFor(
+        [&] { return load(1, lagging) && lagging.primary_id == standby_id; },
+        15000, "lagging standby reaches the configured durable margin"));
+    EXPECT_EQ(lagging.epoch, epoch + 1);
+}
+
+TEST(CvmControllerHaTest, RecoveryUsesHealthyAlternateAndValidatesColdResetFloor) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    ScopedControllerNamespace cluster("history_loss_recovery");
+    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
+    constexpr auto owner = "recovering";
+    constexpr auto standby = "alternate";
+    constexpr uint64_t epoch = 11;
+    for (uint32_t id : {0, 1, 2}) {
+        auto assignment = MakeControllerAssignment(id, owner, epoch,
+                                                    PartitionState::kMigrating);
+        assignment.standby_ids = {standby};
+        assignment.recovery_source_id = "previous-owner";
+        ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(assignment));
+    }
+    const auto blocked_before = [] {
+        uint64_t value = 0;
+        HAMetricManager::instance().update_submaster_runtime(
+            [&](const auto& metrics) { value = metrics.cold_start_blocked; });
+        return value;
+    };
+    const auto initial_blocked = blocked_before();
+
+    auto config = cluster.Config(owner);
+    config.enable_partition_oplog = true;
+    CvmController controller(config);
+    ASSERT_EQ(controller.Start(), ErrorCode::OK);
+    ASSERT_NO_FATAL_FAILURE(cluster.PutMember(standby, "127.0.0.2:5082"));
+    const auto durable_key = [&](uint32_t id) {
+        return BuildDurablePrefixKey(cluster.ns, PartitionOpLogSourceId(id));
+    };
+    const auto floor = ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+        cluster.ns, PartitionOpLogSourceId(1));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(durable_key(0), EncodeDurablePrefix({4, 8})));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(durable_key(1), EncodeDurablePrefix({4, 8})));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(durable_key(2), "invalid-prefix"));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(floor, "5"));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(
+        cvm::PartitionStandbyProgressKey(cluster.ns, 0, standby), "4"));
+    for (uint32_t id : {1, 2}) {
+        ASSERT_NO_FATAL_FAILURE(cluster.Put(
+            cvm::PartitionSnapshotGapKey(cluster.ns, id, standby),
+            std::to_string(epoch)));
+    }
+
+    // Wait for bootstrap writes and fence initialization to settle before
+    // sending readiness reports bound to the assignment revisions.
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            const auto view = controller.BuildPartitionAssignmentsView();
+            std::string fence;
+            return view.assigns().size() == cvm::kPartitionCount &&
+                   cluster.Get(cvm::PartitionOpLogFenceKey(cluster.ns, 2), fence) ==
+                       ErrorCode::OK;
+        }, 30000, "all assignments and recovery fences are present"));
+    for (uint32_t id : {0, 1, 2}) {
+        ASSERT_TRUE(WaitFor(
+            [&] { return controller.ReportPartitionReady(id, epoch, true) == ErrorCode::OK; },
+            10000, "primary reports missing recovery history"));
+    }
+    auto load = [&](uint32_t id, PartitionAssign& assignment) {
+        ViewVersionId revision = 0;
+        return EtcdViewStore::LoadPartitionAssign(cluster.ns, id, assignment,
+                                                 revision) == ErrorCode::OK;
+    };
+    PartitionAssign using_alternate;
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            return load(0, using_alternate) && using_alternate.primary_id == standby &&
+                   blocked_before() >= initial_blocked + 2;
+        }, 15000, "alternate takes over and both invalid cold inputs are observed"));
+    EXPECT_EQ(using_alternate.epoch, epoch + 1);
+    EXPECT_EQ(using_alternate.cold_epoch, 0u);
+    EXPECT_EQ(using_alternate.recovery_source_id, "previous-owner");
+
+    PartitionAssign blocked;
+    ASSERT_TRUE(load(1, blocked));
+    EXPECT_EQ(blocked.epoch, epoch);
+    EXPECT_EQ(blocked.cold_epoch, 0u);
+    ASSERT_TRUE(load(2, blocked));
+    EXPECT_EQ(blocked.epoch, epoch);
+    EXPECT_EQ(blocked.cold_epoch, 0u);
+
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(floor, "4"));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(durable_key(2), EncodeDurablePrefix({4, 8})));
+    PartitionAssign reset_floor;
+    PartitionAssign reset_prefix;
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            return load(1, reset_floor) && reset_floor.cold_epoch == epoch + 1 &&
+                   load(2, reset_prefix) && reset_prefix.cold_epoch == epoch + 1;
+        }, 15000, "cold recovery advances after fixing the floor and durable prefix"));
+    EXPECT_EQ(reset_floor.primary_id, owner);
+    EXPECT_EQ(reset_prefix.primary_id, owner);
+    EXPECT_EQ(reset_floor.epoch, epoch + 1);
+    EXPECT_EQ(reset_prefix.epoch, epoch + 1);
+}
+
+TEST(CvmControllerHaTest, InterruptedMigrationRollsBackBeforeCutoverAndRecoversAfter) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    ScopedControllerNamespace cluster("interrupted_migration");
+    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
+    constexpr auto owner = "remaining";
+    constexpr auto departed = "departed";
+    constexpr uint64_t epoch = 12;
+    using namespace std::chrono;
+    const auto now = duration_cast<milliseconds>(
+        system_clock::now().time_since_epoch()).count();
+    const auto expired = now - duration_cast<milliseconds>(hours(2)).count();
+    auto before = MakeControllerAssignment(0, owner, epoch,
+                                           PartitionState::kMigrating);
+    before.migrating_to_id = departed;
+    before.migration_failures_ms = {expired, now - 4000, now - 3000, now - 2000};
+    auto after = MakeControllerAssignment(1, owner, epoch,
+                                          PartitionState::kMigrating);
+    after.migrating_to_id = owner;
+    ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(before));
+    ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(after));
+    auto config = cluster.Config(owner);
+    config.enable_partition_oplog = true;
+    CvmController controller(config);
+    ASSERT_EQ(controller.Start(), ErrorCode::OK);
+
+    auto load = [&](uint32_t id, PartitionAssign& assignment) {
+        ViewVersionId revision = 0;
+        return EtcdViewStore::LoadPartitionAssign(cluster.ns, id, assignment,
+                                                 revision) == ErrorCode::OK;
+    };
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            std::string fence;
+            return controller.IsLeader() &&
+                   controller.BuildPartitionAssignmentsView().assigns().size() ==
+                       cvm::kPartitionCount &&
+                   cluster.Get(cvm::PartitionOpLogFenceKey(cluster.ns, 1), fence) ==
+                       ErrorCode::OK;
+        }, 30000, "both prepared migration assignments are fenced"));
+    ASSERT_TRUE(load(0, before));
+    ASSERT_TRUE(load(1, after));
+    const cvm::CvmWriteFence fence{.master_id = owner,
+                                   .term = controller.RegistrationRevision()};
+    ASSERT_EQ(EtcdViewStore::CreateReshardIntent(cluster.ns, {0, owner, departed},
+                                                fence, before.mod_revision),
+              ErrorCode::OK);
+    ASSERT_EQ(EtcdViewStore::CreateReshardIntent(cluster.ns, {1, departed, owner},
+                                                fence, after.mod_revision),
+              ErrorCode::OK);
+    controller.NotifyRebalanceControlChanged();
+
+    PartitionAssign reverted;
+    PartitionAssign recovering;
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            return load(0, reverted) && reverted.migrating_to_id.empty() &&
+                   load(1, recovering) && recovering.migrating_to_id.empty();
+        }, 15000, "lost receiver rolls back and lost donor requires replay"));
+    EXPECT_EQ(reverted.primary_id, owner);
+    EXPECT_EQ(reverted.epoch, epoch);
+    EXPECT_EQ(reverted.state, static_cast<int32_t>(PartitionState::kStable));
+    ASSERT_EQ(reverted.migration_failures_ms.size(), 3u);
+    EXPECT_EQ(reverted.migration_failures_ms[0], now - 3000);
+    EXPECT_EQ(reverted.migration_failures_ms[1], now - 2000);
+    EXPECT_GE(reverted.migration_failures_ms[2], now);
+    EXPECT_EQ(recovering.primary_id, owner);
+    EXPECT_EQ(recovering.epoch, epoch);
+    EXPECT_EQ(recovering.state, static_cast<int32_t>(PartitionState::kMigrating));
+    EXPECT_EQ(recovering.recovery_source_id, departed);
+    std::string raw;
+    EXPECT_EQ(cluster.Get(cvm::ReshardIntentKey(cluster.ns, 0), raw),
+              ErrorCode::ETCD_KEY_NOT_EXIST);
+    EXPECT_EQ(cluster.Get(cvm::ReshardIntentKey(cluster.ns, 1), raw),
+              ErrorCode::ETCD_KEY_NOT_EXIST);
+
+    ASSERT_TRUE(WaitFor(
+        [&] { return controller.ReportPartitionReady(1, epoch) == ErrorCode::OK; },
+        10000, "installed recovery reaches the remaining owner"));
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            return load(1, recovering) &&
+                   recovering.state == static_cast<int32_t>(PartitionState::kStable);
+        }, 15000, "replayed owner is promoted to stable"));
+    EXPECT_TRUE(recovering.recovery_source_id.empty());
+    EXPECT_EQ(recovering.epoch, epoch);
+}
+
+TEST(CvmControllerHaTest, PruningDeletesBoundedBatchesAndKeepsMalformedFloors) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    ScopedControllerNamespace cluster("bounded_prune");
+    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
+    constexpr auto owner = "pruner";
+    for (uint32_t id : {0, 1, 2, 3, 4}) {
+        ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(
+            MakeControllerAssignment(id, owner, 4, PartitionState::kStable)));
+    }
+
+    const auto batch_key = [&](uint32_t partition, uint64_t batch) {
+        return BuildBatchRecordKey(cluster.ns, batch,
+                                   PartitionOpLogSourceId(partition));
+    };
+    const auto floor_key = [&](uint32_t partition) {
+        return ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+            cluster.ns, PartitionOpLogSourceId(partition));
+    };
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(floor_key(0), "21"));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(floor_key(1), "trailing1"));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(floor_key(2), "0"));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(floor_key(3), "6"));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(floor_key(4), "6"));
+    const auto put_batch = [&](uint32_t partition, uint64_t batch) {
+        OpLogBatchRecord record;
+        record.batch_id = batch;
+        record.first_seq = batch;
+        record.last_seq = batch;
+        OpLogEntry entry;
+        entry.op_type = OpType::REMOVE;
+        entry.sequence_id = batch;
+        entry.object_key = "prune-fixture";
+        entry.checksum = ComputeOpLogChecksum(entry.payload);
+        record.entries.push_back(std::move(entry));
+        ASSERT_NO_FATAL_FAILURE(cluster.Put(batch_key(partition, batch),
+                                            EncodeOpLogBatchRecord(record)));
+    };
+    for (uint64_t batch = 1; batch <= 22; ++batch) {
+        ASSERT_NO_FATAL_FAILURE(put_batch(0, batch));
+    }
+    for (uint32_t partition : {1, 2}) {
+        ASSERT_NO_FATAL_FAILURE(put_batch(partition, 1));
+    }
+    ASSERT_NO_FATAL_FAILURE(put_batch(3, 6));
+    ASSERT_NO_FATAL_FAILURE(put_batch(4, 7));
+    auto config = cluster.Config(owner);
+    config.enable_partition_oplog = true;
+    config.enable_snapshots = true;
+    config.snapshot_interval_seconds = 300;
+    CvmController controller(config);
+    ASSERT_EQ(controller.Start(), ErrorCode::OK);
+
+    std::string raw;
+    ASSERT_TRUE(WaitFor(
+        [&] { return cluster.Get(batch_key(4, 7), raw) == ErrorCode::OK &&
+                     cluster.Get(batch_key(3, 6), raw) == ErrorCode::ETCD_KEY_NOT_EXIST &&
+                     cluster.Get(batch_key(0, 10), raw) == ErrorCode::ETCD_KEY_NOT_EXIST; },
+        15000, "pruner applies the first bounded chunk and a single-record floor"));
+    for (uint64_t batch = 1; batch <= 10; ++batch) {
+        EXPECT_EQ(cluster.Get(batch_key(0, batch), raw), ErrorCode::ETCD_KEY_NOT_EXIST);
+    }
+    uint64_t backlog = 0;
+    HAMetricManager::instance().update_submaster_runtime(
+        [&](const auto& metrics) { backlog = metrics.prune_backlog_batches; });
+    EXPECT_EQ(backlog, 11u);
+    for (const auto& [partition, batch] :
+         {std::pair{0u, 11u}, {0u, 21u}, {0u, 22u}, {1u, 1u}, {2u, 1u}, {4u, 7u}}) {
+        EXPECT_EQ(cluster.Get(batch_key(partition, batch), raw), ErrorCode::OK);
+    }
+    EXPECT_EQ(cluster.Get(floor_key(0), raw), ErrorCode::OK);
+    EXPECT_EQ(raw, "21");
+}
+
+TEST(CvmControllerHaTest, SnapshotSchedulerRetiresOnlyCompletedInvalidAndFailedJobs) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    ScopedControllerNamespace cluster("snapshot_retirement");
+    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
+    constexpr auto leader_id = "scheduler";
+    constexpr auto standby_id = "standby";
+    constexpr uint64_t epoch = 3;
+    for (uint32_t partition : {0, 1, 2, 3, 4, 5, 6}) {
+        auto assignment = MakeControllerAssignment(
+            partition, leader_id, epoch, PartitionState::kStable);
+        assignment.standby_ids = {standby_id};
+        ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(assignment));
+    }
+    auto config = cluster.Config(leader_id);
+    config.enable_snapshots = true;
+    config.snapshot_interval_seconds = 300;
+    config.snapshot_max_inflight = 4;
+    // Set the trigger threshold locally without changing the etcd server.
+    config.etcd_backend_quota_bytes = 1;
+    CvmController controller(config);
+    ASSERT_EQ(controller.Start(), ErrorCode::OK);
+    ASSERT_TRUE(WaitFor([&] { return controller.IsLeader(); }, 10000,
+                        "snapshot scheduler holds leader term"));
+    ASSERT_NO_FATAL_FAILURE(cluster.PutMember(standby_id, "127.0.0.2:5082"));
+
+    const auto term = controller.RegistrationRevision();
+    ASSERT_GT(term, 0);
+    const cvm::CvmWriteFence fence{.master_id = leader_id, .term = term};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    using namespace std::chrono_literals;
+    const auto expired = now - std::chrono::duration_cast<std::chrono::milliseconds>(11min).count();
+    const std::vector<PartitionSnapshotJob> jobs{
+        {0, epoch, standby_id, now, leader_id, term},
+        {1, epoch, standby_id, now, leader_id, term},
+        {2, epoch, standby_id, expired, leader_id, term},
+        {3, epoch, standby_id, now, leader_id, term, true},
+        {4, epoch - 1, standby_id, now, leader_id, term},
+        {5, epoch, standby_id, now, leader_id, term - 1},
+    };
+
+    // Job 1 already has a matching publication. The scheduler validates
+    // the descriptor pointer and does not need to download its manifest.
+    ha::BatchOpLogSnapshotDescriptor completed;
+    completed.snapshot_id = "1-21";
+    completed.last_included_batch_id = 1;
+    completed.last_included_seq = 1;
+    completed.producer_view_version = epoch;
+    completed.manifest_key = "snapshot-test/manifest";
+    completed.manifest_size = 42;
+    completed.created_at_ms = now;
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster.ns, PartitionOpLogSourceId(1)),
+        ha::EncodeBatchOpLogSnapshotDescriptor(completed)));
+    for (const auto& job : jobs) {
+        ASSERT_EQ(EtcdViewStore::UpdatePartitionSnapshotJob(cluster.ns, job, fence),
+                  ErrorCode::OK);
+    }
+
+    // A gap on the standby should rule it out without blocking the healthy
+    // owner from accepting an urgent snapshot for another partition.
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(
+        cvm::PartitionSnapshotGapKey(cluster.ns, 6, standby_id), std::to_string(epoch)));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(
+        BuildDurablePrefixKey(cluster.ns, PartitionOpLogSourceId(6)),
+        EncodeDurablePrefix({4, 11})));
+    ASSERT_NO_FATAL_FAILURE(cluster.Put(
+        cvm::PartitionSnapshotByteTriggerKey(cluster.ns, 6), "4"));
+
+    std::vector<std::pair<PartitionSnapshotJob, std::string>> remaining;
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            return EtcdViewStore::LoadPartitionSnapshotJobs(cluster.ns, remaining) ==
+                       ErrorCode::OK &&
+                   remaining.size() == 2 && remaining[0].first.partition_id == 0 &&
+                   remaining[1].first.partition_id == 6;
+        }, 15000, "retire terminal jobs and schedule one urgent snapshot"));
+    EXPECT_EQ(remaining[0].first.executor_id, standby_id);
+    EXPECT_EQ(remaining[1].first.executor_id, leader_id);
+    EXPECT_EQ(remaining[1].first.owner_epoch, epoch);
+    EXPECT_EQ(remaining[1].first.leader_term, term);
 }
 
 TEST(CvmControllerHaTest, HttpEndpointsServeRingViewAndControl) {

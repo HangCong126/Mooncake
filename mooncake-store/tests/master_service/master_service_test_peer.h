@@ -254,6 +254,11 @@ class MasterServiceTestPeer {
         return service.need_mem_eviction_;
     }
 
+    static void ReleaseExpiredDiscardedReplicas(
+        MasterService& service, std::chrono::system_clock::time_point now) {
+        (void)service.ReleaseExpiredDiscardedReplicas(now);
+    }
+
     // --- CVM slot ownership ------------------------------------------------
     // These mirror the ownership driver the PartitionOwnerHeartbeat uses, so a
     // test can sequence expected/ready transitions without real etcd.
@@ -588,6 +593,77 @@ class MasterServiceTestPeer {
     PromotionQueueResult TryPushPromotionQueue(const ObjectIdentity& object_id,
                                                bool record_candidate = true) {
         return service_.TryPushPromotionQueue(object_id, record_candidate);
+    }
+
+    // Incremental-coverage drivers for the CVM partition-ownership surface.
+    // These are synchronous, etcd-free helpers over the newly added layout /
+    // ownership / lifecycle functions in master_service.cpp.
+    ErrorCode PreparePartitionOpLogEntry(OpLogEntry& entry) {
+        return service_.PreparePartitionOpLogEntry(entry);
+    }
+
+    ErrorCode WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
+                                      HaKvBackend& backend) {
+        return service_.WritePartitionOpLogBatch(batch, backend);
+    }
+
+    tl::expected<std::vector<RejectedOpLogEntry>, ErrorCode>
+    FindRejectedOpLogEntries(const OpLogBatchRecord& batch) {
+        return service_.FindRejectedOpLogEntries(batch);
+    }
+
+    bool UsesFixedPartitionLayoutForTesting() const {
+        return service_.UsesFixedPartitionLayout();
+    }
+    uint16_t RoutingPartitionCountForTesting() const {
+        return service_.RoutingPartitionCount();
+    }
+    uint32_t AssignmentIdForTesting(uint16_t unit) const {
+        return service_.AssignmentIdFor(unit);
+    }
+    uint16_t KeyRoutingPartitionForTesting(const TenantId& tenant,
+                                           const std::string& key) const {
+        return service_.KeyRoutingPartition(tenant, key);
+    }
+    std::vector<uint16_t> PartitionsForAssignmentForTesting(
+        uint32_t assignment_id) const {
+        return service_.PartitionsForAssignment(assignment_id);
+    }
+    void KickPartitionHeartbeatForTesting() {
+        service_.KickPartitionHeartbeat();
+    }
+    std::chrono::milliseconds ColdAllocationGraceForTesting() const {
+        return service_.ColdAllocationGrace();
+    }
+    void ReclaimColdAllocationsForTesting() {
+        service_.ReclaimColdAllocations();
+    }
+    bool OwnsPartitionForTesting(uint16_t routing_partition) const {
+        return service_.OwnsPartition(routing_partition);
+    }
+    std::vector<uint16_t> ResolveOwnedPartitionsForCvmForTesting() {
+        return service_.ResolveOwnedPartitionsForCvm();
+    }
+    ErrorCode ExportPartitionMetadataForTesting(uint16_t partition) {
+        return service_.ExportPartitionMetadata(partition);
+    }
+    bool IsStoreEndpointIsolatedForTesting(const std::string& endpoint) const {
+        std::shared_lock<std::shared_mutex> lock(service_.invalid_endpoints_mutex_);
+        return service_.store_isolated_endpoints_.contains(endpoint);
+    }
+    ErrorCode InstallPartitionExportForTesting(
+        const PartitionMetadataExport& payload,
+        const partition::PartitionRoute& route) {
+        return service_.InstallPartitionMetadataExport(payload, route, nullptr);
+    }
+#ifdef STORE_USE_ETCD
+    ErrorCode AcquirePartitionRangeForTesting(uint16_t first, uint16_t last,
+                                              std::vector<ErrorCode>& results) {
+        return service_.OnPartitionRangeAcquired(first, last, results);
+    }
+#endif
+    ErrorCode DropPartitionMetadataLocalForTesting(uint16_t partition) {
+        return service_.DropPartitionMetadataLocal(partition);
     }
 
    private:
