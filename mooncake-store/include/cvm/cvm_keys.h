@@ -114,6 +114,21 @@ inline std::string StoreRegistrationKey(
     return StoreRegistrationPrefix(cluster_namespace) + te_endpoint;
 }
 
+// "/cvm/<namespace>/store_ub_health/" — one UB port health report per Store
+// endpoint, rewritten every Store heartbeat under the same registration lease
+// (so a dead process leaves no evidence behind). Deliberately a sibling of
+// stores/ and not a child: LoadActiveStoreRegistrations parses every key below
+// stores/ as a registration. See store-ub-health-isolation-design.md §1.4/§3.2.
+inline std::string StoreUbHealthPrefix(const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "store_ub_health/";
+}
+
+// "/cvm/<namespace>/store_ub_health/<te_endpoint>"
+inline std::string StoreUbHealthKey(const std::string& cluster_namespace,
+                                    const std::string& te_endpoint) {
+    return StoreUbHealthPrefix(cluster_namespace) + te_endpoint;
+}
+
 // "/cvm/<namespace>/snapshot/<master_id>/segments/"
 inline std::string SnapshotSegmentsPrefix(
     const std::string& cluster_namespace, const std::string& master_id) {

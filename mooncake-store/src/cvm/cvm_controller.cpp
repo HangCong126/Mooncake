@@ -3287,6 +3287,17 @@ void CvmController::ReconcileStoreLeases() {
     std::map<std::string, std::string> active;
     err = EtcdViewStore::LoadActiveStoreRegistrations(ns, active);
     if (err != ErrorCode::OK) return;
+    // One extra range read per round: every store's UB port report.
+    std::map<std::string, StoreUbHealthEntry> health;
+    const bool health_loaded =
+        EtcdViewStore::LoadStoreUbHealth(ns, health) == ErrorCode::OK;
+    if (!health_loaded) {
+        // Observation failure, not a fault (INV-2): keep every isolation flag
+        // as it is this round and retry on the next tick. The lease evidence
+        // below is independent and still applies.
+        LOG(WARNING) << "Store UB health view unavailable; keeping current "
+                        "isolation flags for this round";
+    }
     const auto fence = WriteFence();
     for (const auto& descriptor : descriptors) {
         if (!running_.load() || IsSelfFenced()) return;
@@ -3294,13 +3305,46 @@ void CvmController::ReconcileStoreLeases() {
         const auto it = active.find(descriptor.te_endpoint);
         const bool live = it != active.end() &&
                           it->second == descriptor.store_instance_id;
-        if (descriptor.isolated == !live) continue;
+
+        // UB evidence: a missing key, another incarnation or an unparsable
+        // report all degrade to the pure lease path (§4.2).
+        auto ub = UbHealthState::kNoReport;
+        const StoreUbHealthEntry* evidence = nullptr;
+        if (!health_loaded) {
+            ub = UbHealthState::kAmbiguous;
+        } else {
+            const auto hit = health.find(descriptor.te_endpoint);
+            if (hit != health.end() && hit->second.report.store_instance_id ==
+                                           descriptor.store_instance_id) {
+                ub = EvaluateStoreUbHealth(hit->second.report);
+                evidence = &hit->second;
+            }
+        }
+
+        const bool want_isolated =
+            WantStoreSegmentIsolated(live, descriptor.isolated, ub);
+        if (descriptor.isolated == want_isolated) continue;
+        // A live store can only be isolated on UB evidence, and a recovery
+        // fences on the report this round judged recoverable; both use the
+        // health key revision read above (§4.3).
+        const bool on_ub_evidence = live && ub == UbHealthState::kAllDown;
+        const StoreUbHealthEntry* txn_evidence =
+            want_isolated ? (on_ub_evidence ? evidence : nullptr) : evidence;
         const auto result = EtcdViewStore::SetSegmentIsolation(
-            ns, descriptor.segment_id, !live, fence);
+            ns, descriptor.segment_id, want_isolated, fence, txn_evidence);
         if (result == ErrorCode::OK) {
+            const char* reason = nullptr;
+            if (want_isolated) {
+                reason = live ? "ub_all_ports_down" : "lease_expired";
+            } else {
+                // Recovery implies a live lease; the UB evidence, when there
+                // is one, is no longer all-down.
+                reason = ub == UbHealthState::kNoReport ? "lease_restored"
+                                                        : "ub_healthy";
+            }
             LOG(WARNING) << "Store segment " << descriptor.segment_id
-                         << (live ? " recovered" : " isolated")
-                         << " after lease reconciliation";
+                         << (want_isolated ? " isolated" : " recovered")
+                         << " after lease reconciliation reason=" << reason;
         } else if (result != ErrorCode::ETCD_TRANSACTION_FAIL) {
             LOG(WARNING) << "Store isolation update deferred: segment="
                          << descriptor.segment_id << " error=" << result;

@@ -52,6 +52,7 @@
 #include "cvm/etcd_view_store.h"
 #include "etcd_helper.h"
 #include "types.h"
+#include "ub/ub_health_reporter.h"
 #include "client_buffer.h"
 #include "common/network.h"
 #include "config/client_host_identity_config.h"
@@ -1554,11 +1555,49 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         }
         store_registered_endpoints_.insert(endpoint);
         store_registration_cleanup_pending_.erase(endpoint);
+        // Ask the lease loop for a prompt UB health report instead of writing
+        // it here: mount must never wait on health reporting, and the etcd
+        // writes belong to the lease thread (§3.1, INV-3).
+        store_lease_report_requested_.store(true, std::memory_order_release);
         if (!store_lease_running_.exchange(true)) {
             store_lease_thread_ =
                 std::thread([this] { StoreLeaseThreadMain(); });
         }
         return ErrorCode::OK;
+    }
+
+    void Client::SetUbHealthReporter(
+        std::shared_ptr<UbHealthReporter> reporter) {
+        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+        ub_health_reporter_ = std::move(reporter);
+    }
+
+    void Client::ReportUbHealth() {
+        std::shared_ptr<UbHealthReporter> reporter;
+        std::string ns;
+        std::vector<std::string> endpoints;
+        std::string instance;
+        EtcdLeaseId lease = 0;
+        {
+            // Only the inputs are copied under the lock: the etcd writes below
+            // must not hold store_lease_mutex_, which the mount / unmount paths
+            // need. Holding it across a slow Put would stall them for the Put
+            // timeout (5s) per endpoint.
+            std::lock_guard<std::mutex> lock(store_lease_mutex_);
+            if (!ub_health_reporter_ || store_lease_id_ == 0 ||
+                store_registered_endpoints_.empty()) {
+                return;
+            }
+            reporter = ub_health_reporter_;
+            ns = store_lease_namespace_;
+            endpoints.assign(store_registered_endpoints_.begin(),
+                             store_registered_endpoints_.end());
+            instance = UuidToString(client_id_);
+            lease = store_lease_id_;
+        }
+        // One snapshot, one key per endpoint; the reporter only logs on
+        // failure and never throws.
+        (void)reporter->ReportOnce(ns, endpoints, instance, lease);
     }
 
     void Client::ReleaseStoreRegistrationIfUnused(
@@ -1581,16 +1620,24 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
 
     void Client::StoreLeaseThreadMain() {
         while (store_lease_running_.load()) {
+            const auto cycle_started = std::chrono::steady_clock::now();
+            // A report requested by a registration is served by this cycle.
+            store_lease_report_requested_.store(false,
+                                                std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lock(store_lease_mutex_);
                 for (auto it = store_registration_cleanup_pending_.begin();
                      it != store_registration_cleanup_pending_.end();) {
                     const auto key = cvm::StoreRegistrationKey(
                         store_lease_namespace_, *it);
+                    // Drop the endpoint's health key with its registration so
+                    // a released endpoint leaves no evidence behind.
                     const auto err = EtcdHelper::TxnCompareAndPut(
                         {{key, EtcdHelper::TxnCompareKind::kValueEquals,
                           UuidToString(client_id_)}},
-                        {}, {key});
+                        {},
+                        {key,
+                         cvm::StoreUbHealthKey(store_lease_namespace_, *it)});
                     if (err == ErrorCode::OK ||
                         err == ErrorCode::ETCD_TRANSACTION_FAIL) {
                         it = store_registration_cleanup_pending_.erase(it);
@@ -1624,8 +1671,24 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                     }
                 }
             }
-            for (int i = 0; i < 30 && store_lease_running_.load(); ++i)
+            // Piggyback the UB port report on the heartbeat (§3.1): same
+            // thread, so a reporter that stalls also stops the keepalive and
+            // both pieces of evidence expire together. The writes run outside
+            // store_lease_mutex_, so mount / unmount never wait for them; a
+            // rebuilt lease is picked up here in the same cycle.
+            ReportUbHealth();
+            // Keep the ~3s cadence measured from the start of the cycle: a slow
+            // report must not push the next keepalive further out than the
+            // report itself already did (the lease TTL is 10s). A new
+            // registration cuts the wait short so its health key appears
+            // promptly.
+            const auto deadline = cycle_started + std::chrono::seconds(3);
+            while (store_lease_running_.load() &&
+                   !store_lease_report_requested_.load(
+                       std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
         }
     }
 

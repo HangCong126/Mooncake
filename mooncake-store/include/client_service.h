@@ -81,6 +81,8 @@ class QueryResult {
     }
 };
 
+class UbHealthReporter;
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
@@ -129,6 +131,12 @@ class Client {
     void SetReadReplicaValidator(ReadReplicaValidator validator) {
         read_replica_validator_ = std::move(validator);
     }
+
+    // Installs the UB port health reporter (src/ub/ub_health_reporter.h). The
+    // owner of the UB port watcher calls this once; from then on the store
+    // lease loop publishes one health key per registered endpoint. Passing
+    // nullptr stops reporting (see store-ub-health-isolation-design.md §3).
+    void SetUbHealthReporter(std::shared_ptr<UbHealthReporter> reporter);
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
@@ -1499,6 +1507,12 @@ class Client {
     std::set<std::string> store_registration_cleanup_pending_;
     std::thread store_lease_thread_;
     std::atomic<bool> store_lease_running_{false};
+    // Set by a new registration to ask the lease loop for a prompt UB health
+    // report; the loop cuts its ~3s wait short when it is set.
+    std::atomic<bool> store_lease_report_requested_{false};
+    // UB port health reporter; null when no watcher was installed or after
+    // teardown. Only touched under store_lease_mutex_.
+    std::shared_ptr<UbHealthReporter> ub_health_reporter_;
     std::thread task_poll_thread_;
     std::atomic<bool> task_poll_running_{false};
     std::atomic<bool> last_ping_success_{false};
@@ -1519,6 +1533,10 @@ class Client {
     ErrorCode EnsureStoreRegistration(const std::string& endpoint);
     void ReleaseStoreRegistrationIfUnused(const std::string& endpoint);
     void StoreLeaseThreadMain();
+    // Publishes one UB health key per registered endpoint. Copies its inputs
+    // under store_lease_mutex_ and does the etcd writes outside it, so mount /
+    // unmount are never blocked by health reporting. Lease thread only.
+    void ReportUbHealth();
     // CVM 多 submaster：向所有 primary submaster 定向 Ping（不切换当前连接），
     // 各 submaster 收到 ping 后会保活该 client；返回 NEED_REMOUNT 的 submaster
     // 会被重新 mount（重新注册 segment）。单 submaster 失败不影响其他。

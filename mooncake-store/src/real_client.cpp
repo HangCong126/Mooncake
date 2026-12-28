@@ -37,6 +37,9 @@
 #include "ub_allocator.h"
 #endif
 #include "embedded_master.h"
+#include "ub/ub_port_watcher.h"
+#include "ub/ub_health_reporter.h"
+#include "etcd_helper.h"
 #include "environ.h"
 #include "environment_variables.h"
 #include "common/client_buffer_allocation.h"
@@ -2005,6 +2008,43 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
 
+    // UB port watcher (observation only; design S3,
+    // docs/analyze/store-ub-link-watch-design.md): start after the client is
+    // fully set up. Any failure here degrades to logging and must never fail
+    // setup -- storage-node availability does not depend on the observer.
+    try {
+        ub_port_watcher_ = std::make_shared<UbPortWatcher>(
+            UbPortWatcherConfig::FromEnvironment());
+        ub_port_watcher_->Start();
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "event=ub_port_watch_start_failed error=" << e.what();
+        ub_port_watcher_.reset();
+    }
+
+    // Hand the port table to the client: its store lease loop then publishes
+    // one UB health key per registered endpoint
+    // (docs/analyze/store-ub-health-isolation-design.md §3). The reporter
+    // shares ownership of the watcher, so a snapshot taken by the lease thread
+    // stays valid while teardown stops the watcher here.
+    if (ub_port_watcher_ && client_) {
+        try {
+            client_->SetUbHealthReporter(std::make_shared<UbHealthReporter>(
+                UbHealthReporterConfig::FromEnvironment(),
+                [watcher = ub_port_watcher_]() {
+                    return watcher->SnapshotRecords();
+                },
+                [](const std::string &key, const std::string &value,
+                   int64_t lease_id) {
+                    return EtcdHelper::PutWithLease(key.data(), key.size(),
+                                                    value.data(), value.size(),
+                                                    lease_id) == ErrorCode::OK;
+                }));
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "event=ub_health_report_start_failed error="
+                       << e.what();
+        }
+    }
+
     return {};
 }
 
@@ -2277,6 +2317,21 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         return {};
     }
 
+    // Stop UB health reporting, then the watcher itself: observation ceases
+    // before resource teardown, and neither failure may block client cleanup
+    // (design S3).
+    if (client_) {
+        client_->SetUbHealthReporter(nullptr);
+    }
+    if (ub_port_watcher_) {
+        try {
+            ub_port_watcher_->Stop();
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "event=ub_port_watch_stop_failed error=" << e.what();
+        }
+        ub_port_watcher_.reset();
+    }
+
     // Drain the prefetch pool before any resource release below. Pool jobs
     // capture shared_ptrs locked at submission, so a job blocked on its
     // metadata RPC keeps Client alive past client_.reset(); segment memory
@@ -2526,6 +2581,10 @@ ErrorCode RealClient::RetryQuarantinedShmsLocked() {
 }
 
 int RealClient::tearDownAll() { return to_py_ret(tearDownAll_internal()); }
+
+bool RealClient::UbPortWatcherRunningForTesting() const {
+    return ub_port_watcher_ && ub_port_watcher_->IsRunning();
+}
 
 int RealClient::mountSegment(const std::string &path, size_t offset,
                              size_t size, const std::string &protocol,

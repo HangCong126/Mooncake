@@ -420,9 +420,44 @@ ErrorCode EtcdViewStore::LoadActiveStoreRegistrations(
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdViewStore::LoadStoreUbHealth(
+    const std::string& cluster_namespace,
+    std::map<std::string, StoreUbHealthEntry>& out) {
+    const auto prefix = StoreUbHealthPrefix(cluster_namespace);
+    const auto end = PrefixEnd(prefix);
+    std::string json;
+    EtcdRevisionId revision = 0;
+    auto err =
+        EtcdHelper::GetRangeAsJson(prefix.data(), prefix.size(), end.data(),
+                                   end.size(), 0, json, revision);
+    if (err != ErrorCode::OK) return err;
+    std::vector<RangeKvWithRevision> kvs;
+    err = ParseRangeJson(json, kvs);
+    if (err != ErrorCode::OK) return err;
+    std::map<std::string, StoreUbHealthEntry> health;
+    for (const auto& kv : kvs) {
+        if (kv.key.rfind(prefix, 0) != 0 || kv.key.size() == prefix.size()) {
+            continue;
+        }
+        StoreUbHealthEntry entry;
+        if (!ParseStoreUbHealthReport(kv.value, entry.report)) {
+            // Unparsable report: skip it so the endpoint falls back to the
+            // pure lease path instead of being judged on partial data.
+            LOG(WARNING) << "Ignoring malformed store UB health report: key="
+                         << kv.key;
+            continue;
+        }
+        entry.mod_revision = kv.mod_revision;
+        health.emplace(kv.key.substr(prefix.size()), std::move(entry));
+    }
+    out = std::move(health);
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdViewStore::SetSegmentIsolation(
     const std::string& cluster_namespace, const std::string& segment_id,
-    bool isolated, const CvmWriteFence& fence) {
+    bool isolated, const CvmWriteFence& fence,
+    const StoreUbHealthEntry* ub_evidence) {
     if (segment_id.empty() || fence.master_id.empty() || fence.term <= 0)
         return ErrorCode::INVALID_PARAMS;
     const auto key = SegmentNeutralEntityKey(cluster_namespace, segment_id);
@@ -449,11 +484,39 @@ ErrorCode EtcdViewStore::SetSegmentIsolation(
         err = EtcdHelper::GetRevisioned(store_key, false, store_id,
                                         store_revision, store_read_revision);
         if (err == ErrorCode::OK) {
-            if (store_id == descriptor.store_instance_id)
-                return ErrorCode::ETCD_TRANSACTION_FAIL;
-            compares.push_back({store_key,
-                                EtcdHelper::TxnCompareKind::kModRevisionEquals,
-                                {}, store_revision});
+            if (store_id == descriptor.store_instance_id) {
+                // The Store is still registered under the same incarnation,
+                // which the lease path treats as "healthy, do not isolate".
+                // UB evidence is the only justification (§4.3): fence on the
+                // health key revision the caller judged, so a heartbeat that
+                // landed in the meantime (ports already back up, or a new
+                // incarnation) fails the transaction and the next reconcile
+                // round re-judges.
+                if (ub_evidence == nullptr)
+                    return ErrorCode::ETCD_TRANSACTION_FAIL;
+                if (ub_evidence->mod_revision <= 0 ||
+                    ub_evidence->report.store_instance_id !=
+                        descriptor.store_instance_id) {
+                    return ErrorCode::INVALID_PARAMS;
+                }
+                compares.push_back(
+                    {store_key,
+                     EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                     {},
+                     store_revision});
+                compares.push_back(
+                    {StoreUbHealthKey(cluster_namespace,
+                                      descriptor.te_endpoint),
+                     EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                     {},
+                     ub_evidence->mod_revision});
+            } else {
+                compares.push_back(
+                    {store_key,
+                     EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                     {},
+                     store_revision});
+            }
         } else if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
             compares.push_back({store_key,
                                 EtcdHelper::TxnCompareKind::kKeyNotExists});
@@ -471,6 +534,26 @@ ErrorCode EtcdViewStore::SetSegmentIsolation(
         compares.push_back({store_key,
                             EtcdHelper::TxnCompareKind::kModRevisionEquals,
                             {}, store_revision});
+        // Recovery fences on the health report the caller judged as not
+        // all-down, so a heartbeat that reported every port down in the
+        // meantime fails the transaction instead of handing a broken store
+        // back to the submasters for one reconcile round.
+        if (ub_evidence != nullptr) {
+            if (ub_evidence->mod_revision <= 0 ||
+                ub_evidence->report.store_instance_id !=
+                    descriptor.store_instance_id) {
+                return ErrorCode::INVALID_PARAMS;
+            }
+            if (EvaluateStoreUbHealth(ub_evidence->report) ==
+                UbHealthState::kAllDown) {
+                return ErrorCode::INVALID_PARAMS;
+            }
+            compares.push_back(
+                {StoreUbHealthKey(cluster_namespace, descriptor.te_endpoint),
+                 EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                 {},
+                 ub_evidence->mod_revision});
+        }
     }
     descriptor.isolated = isolated;
     std::string updated_raw;
