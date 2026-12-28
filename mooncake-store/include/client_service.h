@@ -83,6 +83,28 @@ class QueryResult {
 
 class UbHealthReporter;
 
+// Store lease loop period: one cycle is a lease keepalive plus a UB health
+// report. Default 3s (unchanged production behavior), clamped to [1, 5]:
+//   - below 1s buys no latency (the watcher's down event already takes ~0.5s)
+//     while etcd write pressure grows linearly;
+//   - above 5s leaves fewer than two keepalive chances inside the 10s TTL.
+// Read once per process from MC_STORE_LEASE_INTERVAL_SEC. Exposed for tests.
+inline constexpr int kDefaultStoreLeaseIntervalSec = 3;
+inline constexpr int kMinStoreLeaseIntervalSec = 1;
+inline constexpr int kMaxStoreLeaseIntervalSec = 5;
+
+// Resolves the period from the environment: an unset variable keeps the
+// default, an integer outside [1, 5] is clamped, and anything that is not an
+// integer (including an empty value) falls back to the default. Every
+// adjustment logs a WARNING and never fails startup.
+int ResolveStoreLeaseIntervalSec();
+
+// gflag -> environment bridge for standalone processes: writes `value` into
+// `env_name` only when `flag_name` was set explicitly on the command line, so
+// an operator's environment variable is never overridden by a flag default.
+void ApplyFlagEnvIfExplicitlySet(const char* flag_name, const char* env_name,
+                                 const std::string& value);
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
@@ -1508,8 +1530,11 @@ class Client {
     std::thread store_lease_thread_;
     std::atomic<bool> store_lease_running_{false};
     // Set by a new registration to ask the lease loop for a prompt UB health
-    // report; the loop cuts its ~3s wait short when it is set.
+    // report; the loop cuts its wait short when it is set.
     std::atomic<bool> store_lease_report_requested_{false};
+    // Store lease loop period in seconds, resolved once at construction from
+    // MC_STORE_LEASE_INTERVAL_SEC (default 3, clamped to [1, 5]).
+    int store_lease_interval_sec_{kDefaultStoreLeaseIntervalSec};
     // UB port health reporter; null when no watcher was installed or after
     // teardown. Only touched under store_lease_mutex_.
     std::shared_ptr<UbHealthReporter> ub_health_reporter_;

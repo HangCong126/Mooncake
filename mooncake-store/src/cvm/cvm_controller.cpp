@@ -3294,9 +3294,11 @@ void CvmController::ReconcileStoreLeases() {
     if (!health_loaded) {
         // Observation failure, not a fault (INV-2): keep every isolation flag
         // as it is this round and retry on the next tick. The lease evidence
-        // below is independent and still applies.
-        LOG(WARNING) << "Store UB health view unavailable; keeping current "
-                        "isolation flags for this round";
+        // below is independent and still applies. Throttled to roughly one
+        // line per minute so a long etcd outage does not flood the log.
+        LOG_EVERY_N(WARNING, 12)
+            << "Store UB health view unavailable; keeping current "
+               "isolation flags for this round";
     }
     const auto fence = WriteFence();
     for (const auto& descriptor : descriptors) {
@@ -3314,10 +3316,23 @@ void CvmController::ReconcileStoreLeases() {
             ub = UbHealthState::kAmbiguous;
         } else {
             const auto hit = health.find(descriptor.te_endpoint);
-            if (hit != health.end() && hit->second.report.store_instance_id ==
-                                           descriptor.store_instance_id) {
-                ub = EvaluateStoreUbHealth(hit->second.report);
-                evidence = &hit->second;
+            if (hit != health.end()) {
+                if (hit->second.report.store_instance_id ==
+                    descriptor.store_instance_id) {
+                    ub = EvaluateStoreUbHealth(hit->second.report);
+                    evidence = &hit->second;
+                } else {
+                    // A report left behind by another incarnation: keep the
+                    // pure lease path. Throttled, because a restart window can
+                    // hit this for several rounds in a row.
+                    LOG_EVERY_N(WARNING, 50)
+                        << "event=store_ub_health_instance_mismatch endpoint="
+                        << descriptor.te_endpoint << " report_instance="
+                        << hit->second.report.store_instance_id
+                        << " descriptor_instance="
+                        << descriptor.store_instance_id
+                        << " action=lease_path_only";
+                }
             }
         }
 
@@ -3330,22 +3345,32 @@ void CvmController::ReconcileStoreLeases() {
         const bool on_ub_evidence = live && ub == UbHealthState::kAllDown;
         const StoreUbHealthEntry* txn_evidence =
             want_isolated ? (on_ub_evidence ? evidence : nullptr) : evidence;
+        const char* reason = nullptr;
+        if (want_isolated) {
+            reason = live ? "ub_all_ports_down" : "lease_expired";
+        } else {
+            // Recovery implies a live lease; the UB evidence, when there is
+            // one, is no longer all-down.
+            reason = ub == UbHealthState::kNoReport ? "lease_restored"
+                                                    : "ub_healthy";
+        }
         const auto result = EtcdViewStore::SetSegmentIsolation(
             ns, descriptor.segment_id, want_isolated, fence, txn_evidence);
         if (result == ErrorCode::OK) {
-            const char* reason = nullptr;
-            if (want_isolated) {
-                reason = live ? "ub_all_ports_down" : "lease_expired";
-            } else {
-                // Recovery implies a live lease; the UB evidence, when there
-                // is one, is no longer all-down.
-                reason = ub == UbHealthState::kNoReport ? "lease_restored"
-                                                        : "ub_healthy";
-            }
             LOG(WARNING) << "Store segment " << descriptor.segment_id
                          << (want_isolated ? " isolated" : " recovered")
                          << " after lease reconciliation reason=" << reason;
-        } else if (result != ErrorCode::ETCD_TRANSACTION_FAIL) {
+        } else if (result == ErrorCode::ETCD_TRANSACTION_FAIL) {
+            // A concurrent heartbeat or descriptor write fenced this round:
+            // nothing changed and the next round re-judges. Not throttled --
+            // it only appears when a flip was attempted, which is rare, and it
+            // is the answer to "why did this round not isolate".
+            LOG(INFO) << "event=store_isolation_txn_fenced segment="
+                      << descriptor.segment_id
+                      << " endpoint=" << descriptor.te_endpoint
+                      << " want=" << (want_isolated ? "isolated" : "recovered")
+                      << " reason=" << reason << " action=rejudge_next_round";
+        } else {
             LOG(WARNING) << "Store isolation update deferred: segment="
                          << descriptor.segment_id << " error=" << result;
         }

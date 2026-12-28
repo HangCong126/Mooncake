@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -46,12 +47,15 @@ class FakeSink {
                     int64_t lease_id) {
         calls.push_back({key, value, lease_id});
         if (throw_on_put) throw std::runtime_error("etcd exploded");
+        if (fail_keys.count(key) > 0) return false;
         return succeed;
     }
 
     std::vector<PutCall> calls;
     bool succeed = true;
     bool throw_on_put = false;
+    // Keys whose write fails while the others succeed.
+    std::set<std::string> fail_keys;
 };
 
 class UbHealthReporterTest : public ::testing::Test {
@@ -303,6 +307,88 @@ TEST_F(UbHealthReporterTest, DisabledOrIncompleteContextWritesNothing) {
     EXPECT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 0), 0u);
     EXPECT_TRUE(sink.calls.empty());
     EXPECT_EQ(snapshot_calls, 0);
+}
+
+// ---- conclusion edge (fault-chain logs) ------------------------------------
+//
+// The logs themselves are not asserted here: the edge decision is a pure
+// function and the reporter exposes the state that drives it.
+
+TEST(UbHealthReportEdgeTest, ClassifiesTheConclusionTransitions) {
+    using Edge = UbHealthReportEdge;
+    // First conclusive report: a healthy start, or already all down.
+    EXPECT_EQ(UbHealthReportEdgeOf(-1, 8, 8), Edge::kStarted);
+    EXPECT_EQ(UbHealthReportEdgeOf(-1, 0, 16), Edge::kAllDown);
+    // Steady state says nothing, including "still all down".
+    EXPECT_EQ(UbHealthReportEdgeOf(8, 8, 8), Edge::kNone);
+    EXPECT_EQ(UbHealthReportEdgeOf(0, 0, 16), Edge::kNone);
+    // The two flips.
+    EXPECT_EQ(UbHealthReportEdgeOf(8, 0, 16), Edge::kAllDown);
+    EXPECT_EQ(UbHealthReportEdgeOf(0, 8, 8), Edge::kRecovered);
+    // No conclusion (all unknown, or no ports) is never an edge.
+    EXPECT_EQ(UbHealthReportEdgeOf(-1, 0, 0), Edge::kNone);
+    EXPECT_EQ(UbHealthReportEdgeOf(8, 0, 0), Edge::kNone);
+    EXPECT_EQ(UbHealthReportEdgeOf(0, 0, 0), Edge::kNone);
+}
+
+TEST_F(UbHealthReporterTest, EdgeStateOnlyMovesWhenAReportIsWritten) {
+    ports = {Record("00001", 1, UbPortState::kUp, 1)};
+    auto reporter = MakeReporter();
+    EXPECT_EQ(reporter.last_written_up(), -1);
+
+    // Every write fails: nothing reached etcd, so no conclusion is recorded
+    // and the edge stays pending.
+    sink.succeed = false;
+    EXPECT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 0u);
+    EXPECT_EQ(reporter.last_written_up(), -1);
+
+    // The cycle that lands moves it.
+    sink.succeed = true;
+    EXPECT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 1u);
+    EXPECT_EQ(reporter.last_written_up(), 1);
+}
+
+TEST_F(UbHealthReporterTest, PartialSuccessStillMovesTheEdge) {
+    ports = {Record("00001", 1, UbPortState::kUp, 1)};
+    auto reporter = MakeReporter();
+    sink.fail_keys.insert("/cvm/ns/store_ub_health/a:1");
+
+    EXPECT_EQ(reporter.ReportOnce("ns", {"a:1", "b:2"}, "store-uuid", 1), 1u);
+    EXPECT_EQ(reporter.last_written_up(), 1);
+}
+
+TEST_F(UbHealthReporterTest, AllDownAndRecoveryMoveTheEdge) {
+    ports = {Record("00001", 1, UbPortState::kUp, 1)};
+    auto reporter = MakeReporter();
+    ASSERT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 1u);
+    EXPECT_EQ(reporter.last_written_up(), 1);
+
+    // degraded counts as down: up == 0 with a down port is all-down.
+    ports = {Record("00001", 1, UbPortState::kDegraded, 2)};
+    ASSERT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 1u);
+    EXPECT_EQ(reporter.last_written_up(), 0);
+
+    ports = {Record("00001", 1, UbPortState::kUp, 3)};
+    ASSERT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 1u);
+    EXPECT_EQ(reporter.last_written_up(), 1);
+}
+
+TEST_F(UbHealthReporterTest, AReportWithoutAConclusionKeepsThePreviousEdge) {
+    ports = {Record("00001", 1, UbPortState::kUp, 1)};
+    auto reporter = MakeReporter();
+    ASSERT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 1u);
+    ASSERT_EQ(reporter.last_written_up(), 1);
+
+    // All unknown: no conclusion, so the previous one must survive -- otherwise
+    // the next healthy report would look like a recovery.
+    ports = {Record("00001", 1, UbPortState::kUnknown, 2)};
+    ASSERT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 1u);
+    EXPECT_EQ(reporter.last_written_up(), 1);
+
+    // Ports gone entirely: same rule, and no flip log either.
+    ports.clear();
+    ASSERT_EQ(reporter.ReportOnce("ns", kEndpoints, "store-uuid", 1), 1u);
+    EXPECT_EQ(reporter.last_written_up(), 1);
 }
 
 // ---- configuration --------------------------------------------------------

@@ -286,6 +286,13 @@ export MC_UB_PORT_WATCH=true
 - `MC_UB_PORT_WATCH*` 哨兵（本分支 S1–S3）：启动快照 + xalarm 1016 订阅（需
   sysSentry/libxalarm，缺失自动降级纯 sysfs）+ 每 3s 打印 `event=ub_port_state*`。
   纯观测，不驱动故障链。
+- `MC_STORE_LEASE_INTERVAL_SEC`（可选，默认 3，钳制到 1~5）：store 租约循环
+  周期，一轮 = lease 续命 + UB 健康上报。设 1s 可把"故障→隔离"典型延迟从
+  4~9s 降到 2~7s，TTL 10s 内的续命机会从 3 次升到最多 10 次；代价是健康 Put
+  写压线性上涨（100 store：33 → 100 QPS，revision 增长 ×3）——**设 1s 前必须确认
+  etcd 自动压缩已开**。非整数回退默认 3s、越界整数钳制到边界，均打 WARNING 且
+  不 fail 启动；独立进程可用 `--store_lease_interval_sec` 显式覆盖（flag 未显式
+  设置时不覆盖 env）。
 
 ## 7. 端到端验证
 
@@ -358,6 +365,27 @@ HEALTHY`。注意三条纪律：
 - 链路恢复 → 当前代次 probe 成功 + 门禁 → RECOVERING → HEALTHY，停止该路径周期任务；
 - 若同时部署了 sysSentry 全链路，`MC_UB_PORT_WATCH` 哨兵日志会给出
   `event=ub_port_down`（xalarm 事件或 ≤3s sysfs 对账）。
+
+### 7.6 store UB 全口 down → 隔离 / 恢复时间线（逐跳 grep）
+
+全口 down（对端 shutdown / 物理 down）后，四个 grep 应能串出完整时间线；
+这些日志都是**边沿触发**，稳态不新增：
+
+```bash
+# store：哨兵感知（~0.5s）
+grep 'event=ub_port_down' client.log
+# store：上报离手（≤1 班心跳）
+grep -E 'event=ub_health_report_(started|all_down|recovered)' client.log
+# submaster：主 CVM 判决（≤5s 查岗，带 reason）
+grep -E 'reason=(ub_all_ports_down|ub_healthy|lease_expired|lease_restored)' master.log
+# submaster：执行生效（watch ~1s）
+grep 'event=store_isolation_view_changed' master.log
+```
+
+恢复对称：`event=ub_port_up_confirmed` → `event=ub_health_report_recovered`
+→ `reason=ub_healthy` → `store_isolation_view_changed removed=...`。
+排障补充：`event=store_isolation_txn_fenced`（翻转被并发心跳撞掉，下轮重判）、
+`event=store_ub_health_instance_mismatch`（报告属于旧 incarnation，退回纯 lease 路径）。
 
 ## 8. 常见故障速查
 

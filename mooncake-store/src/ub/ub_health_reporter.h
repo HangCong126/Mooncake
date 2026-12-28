@@ -47,6 +47,21 @@ using UbHealthPutFn = std::function<bool(
 // The watcher's current port table (UbPortWatcher::SnapshotRecords).
 using UbPortSnapshotFn = std::function<std::vector<UbPortRecord>()>;
 
+// Conclusion edge of one report, for the fault-chain logs. Pure so the
+// decision is testable without a log sink.
+enum class UbHealthReportEdge {
+    kNone,       // no conclusion change: steady state, or nothing conclusive
+    kStarted,    // first conclusive report, at least one port up
+    kAllDown,    // up == 0 with at least one down port (degraded counts down)
+    kRecovered,  // up > 0 again after an all-down report
+};
+
+// prev_up: up-port count of the previous conclusively written report (-1 when
+// there is none yet); up / down: this report's counts. A report without any
+// conclusion (all unknown, or no ports at all) is never an edge, and it does
+// not reset the previous conclusion either.
+UbHealthReportEdge UbHealthReportEdgeOf(int prev_up, int up, int down);
+
 // Calls are serialized internally, so a caller may report from any thread.
 // The store client still reports only from its lease thread (a reporter that
 // stalls must stop the keepalive as well, INV-3); the lock is the safety net
@@ -72,6 +87,10 @@ class UbHealthReporter {
     // Total port state changes observed so far (reported as ports_generation).
     uint64_t ports_generation() const;
 
+    // Up-port count of the last conclusively written report, -1 before the
+    // first one. Exposed for tests: the edge logs are driven by this state.
+    int last_written_up() const;
+
    private:
     // Advances generation_ from the per-port state_seq deltas plus hotplug
     // additions/removals. Never seq_max: a change on a low-seq port would not
@@ -87,6 +106,8 @@ class UbHealthReporter {
     bool seen_ports_{false};
     bool logged_no_ports_{false};
     bool logged_ports_gone_{false};
+    int last_written_up_{-1};
+    bool started_logged_{false};
 };
 
 }  // namespace mooncake

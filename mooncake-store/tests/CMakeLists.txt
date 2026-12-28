@@ -874,6 +874,12 @@ add_test(NAME store_lease_etcd_test
          COMMAND store_lease_etcd_test --etcd_endpoints=127.0.0.1:2379)
 set_tests_properties(store_lease_etcd_test PROPERTIES TIMEOUT 300)
 
+# Store lease loop period: environment resolution + gflag bridge. Pure, but it
+# exercises client_service.cpp, so it links the store library and gflags.
+add_store_test(store_lease_interval_config_test
+               store_lease_interval_config_test.cpp)
+target_link_libraries(store_lease_interval_config_test PRIVATE gflags::gflags)
+
 foreach(
   target
   hot_standby_service_test oplog_applier_test oplog_batch_codec_test

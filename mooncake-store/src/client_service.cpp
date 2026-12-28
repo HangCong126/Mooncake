@@ -2,6 +2,7 @@
 #include "client_service.h"
 
 #include <boost/algorithm/string.hpp>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include "ascii_string.h"
@@ -478,6 +479,47 @@ FinalizeDecision DetermineFinalizeDecision(
     return slice_size;
 }
 
+int ResolveStoreLeaseIntervalSec() {
+    const char* raw = std::getenv("MC_STORE_LEASE_INTERVAL_SEC");
+    if (raw == nullptr) return kDefaultStoreLeaseIntervalSec;
+    if (raw[0] == '\0') {
+        LOG(WARNING) << "event=store_lease_interval_invalid"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=<empty>"
+                     << " fallback=" << kDefaultStoreLeaseIntervalSec;
+        return kDefaultStoreLeaseIntervalSec;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0') {
+        LOG(WARNING) << "event=store_lease_interval_invalid"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=" << raw
+                     << " reason=not_an_integer"
+                     << " fallback=" << kDefaultStoreLeaseIntervalSec;
+        return kDefaultStoreLeaseIntervalSec;
+    }
+    if (parsed < kMinStoreLeaseIntervalSec) {
+        LOG(WARNING) << "event=store_lease_interval_clamped"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=" << raw
+                     << " clamped_to=" << kMinStoreLeaseIntervalSec;
+        return kMinStoreLeaseIntervalSec;
+    }
+    if (parsed > kMaxStoreLeaseIntervalSec) {
+        LOG(WARNING) << "event=store_lease_interval_clamped"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=" << raw
+                     << " clamped_to=" << kMaxStoreLeaseIntervalSec;
+        return kMaxStoreLeaseIntervalSec;
+    }
+    return static_cast<int>(parsed);
+}
+
+void ApplyFlagEnvIfExplicitlySet(const char* flag_name, const char* env_name,
+                                 const std::string& value) {
+    gflags::CommandLineFlagInfo info;
+    if (gflags::GetCommandLineFlagInfo(flag_name, &info) && !info.is_default) {
+        ::setenv(env_name, value.c_str(), 1);
+    }
+}
+
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
                const std::string& protocol,
@@ -520,6 +562,10 @@ Client::Client(const std::string& local_hostname,
         LOG(INFO) << "Client metrics disabled (set MC_STORE_CLIENT_METRIC=1 to "
                      "enable)";
     }
+
+    store_lease_interval_sec_ = ResolveStoreLeaseIntervalSec();
+    LOG(INFO) << "Store lease loop interval: " << store_lease_interval_sec_
+              << "s";
 }
 
 Client::~Client() {
@@ -1677,12 +1723,13 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             // store_lease_mutex_, so mount / unmount never wait for them; a
             // rebuilt lease is picked up here in the same cycle.
             ReportUbHealth();
-            // Keep the ~3s cadence measured from the start of the cycle: a slow
+            // Keep the cadence measured from the start of the cycle: a slow
             // report must not push the next keepalive further out than the
             // report itself already did (the lease TTL is 10s). A new
             // registration cuts the wait short so its health key appears
             // promptly.
-            const auto deadline = cycle_started + std::chrono::seconds(3);
+            const auto deadline =
+                cycle_started + std::chrono::seconds(store_lease_interval_sec_);
             while (store_lease_running_.load() &&
                    !store_lease_report_requested_.load(
                        std::memory_order_acquire) &&

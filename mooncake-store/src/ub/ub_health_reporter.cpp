@@ -48,6 +48,19 @@ int64_t WallClockMs() {
 
 }  // namespace
 
+UbHealthReportEdge UbHealthReportEdgeOf(int prev_up, int up, int down) {
+    // No conclusion at all (all unknown, or no ports): never an edge.
+    if (up == 0 && down == 0) return UbHealthReportEdge::kNone;
+    if (prev_up < 0) {
+        // First conclusive report: a healthy start, or already all down.
+        return up > 0 ? UbHealthReportEdge::kStarted
+                      : UbHealthReportEdge::kAllDown;
+    }
+    if (up == 0 && down > 0 && prev_up > 0) return UbHealthReportEdge::kAllDown;
+    if (up > 0 && prev_up == 0) return UbHealthReportEdge::kRecovered;
+    return UbHealthReportEdge::kNone;
+}
+
 UbHealthReporterConfig UbHealthReporterConfig::FromEnvironment() {
     UbHealthReporterConfig cfg;
     cfg.enabled = ParseBoolEnv("MC_UB_HEALTH_REPORT", true);
@@ -61,6 +74,11 @@ UbHealthReporter::UbHealthReporter(UbHealthReporterConfig config,
 uint64_t UbHealthReporter::ports_generation() const {
     std::lock_guard<std::mutex> lock(mu_);
     return generation_;
+}
+
+int UbHealthReporter::last_written_up() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return last_written_up_;
 }
 
 void UbHealthReporter::AdvanceGeneration(
@@ -145,11 +163,28 @@ size_t UbHealthReporter::ReportOnce(const std::string& cluster_namespace,
     AdvanceGeneration(records);
     report.ports_generation = generation_;
     report.ports.reserve(records.size());
+    // Same counting as the leader's truth table: degraded counts as down,
+    // unknown as neither. Done on the snapshot that is being written.
+    int up_count = 0;
+    int down_count = 0;
+    int unknown_count = 0;
     for (const auto& record : records) {
         cvm::UbPortReportEntry entry;
         entry.entity = record.entity;
         entry.port = static_cast<uint32_t>(record.port_id);
         entry.state = UbPortStateName(record.state);
+        switch (record.state) {
+            case UbPortState::kUp:
+                ++up_count;
+                break;
+            case UbPortState::kDown:
+            case UbPortState::kDegraded:
+                ++down_count;
+                break;
+            case UbPortState::kUnknown:
+                ++unknown_count;
+                break;
+        }
         report.ports.push_back(std::move(entry));
     }
 
@@ -179,6 +214,43 @@ size_t UbHealthReporter::ReportOnce(const std::string& cluster_namespace,
             LOG(WARNING) << "event=ub_health_report_failed key=" << key
                          << " retry=next_cycle";
         }
+    }
+
+    if (written > 0) {
+        // Conclusion edge logs. Only a report that actually reached etcd moves
+        // the edge state, so the log never claims more than the evidence in
+        // etcd shows; a cycle whose writes all failed stays silent and the
+        // edge fires on the round that does land.
+        const auto edge =
+            UbHealthReportEdgeOf(last_written_up_, up_count, down_count);
+        if (!started_logged_) {
+            LOG(INFO) << "event=ub_health_report_started endpoints="
+                      << endpoints.size() << " ports=" << report.ports_total
+                      << " up=" << up_count << " generation=" << generation_;
+            started_logged_ = true;
+        }
+        switch (edge) {
+            case UbHealthReportEdge::kAllDown:
+                LOG(WARNING) << "event=ub_health_report_all_down ports="
+                             << report.ports_total << " down=" << down_count
+                             << " unknown=" << unknown_count
+                             << " generation=" << generation_
+                             << " endpoints=" << endpoints.size();
+                break;
+            case UbHealthReportEdge::kRecovered:
+                LOG(INFO) << "event=ub_health_report_recovered up=" << up_count
+                          << " ports=" << report.ports_total
+                          << " generation=" << generation_
+                          << " endpoints=" << endpoints.size();
+                break;
+            case UbHealthReportEdge::kStarted:
+            case UbHealthReportEdge::kNone:
+                break;
+        }
+        // Keep the previous conclusion across a report without one (all
+        // unknown, or no ports), so an ambiguous stretch cannot fake a
+        // recovery edge.
+        if (up_count > 0 || down_count > 0) last_written_up_ = up_count;
     }
     return written;
 }
