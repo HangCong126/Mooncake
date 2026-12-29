@@ -512,6 +512,10 @@ class Replica {
     // the descriptor; none for kinds whose descriptor names no endpoint.
     [[nodiscard]] std::optional<std::string> transport_endpoint() const;
 
+    // The id of the segment this replica's buffer was carved from; empty for
+    // replica kinds that carry no buffer.
+    [[nodiscard]] std::optional<std::string> segment_id() const;
+
     // True while the replica's storage can serve a read: a buffer still
     // allocated on a live segment whose client is serving, or a local-disk
     // owner that is still serving. Other kinds carry no such state.
@@ -1165,6 +1169,22 @@ inline std::vector<std::optional<std::string>> Replica::get_segment_names()
         return segment_names;
     }
     return std::vector<std::optional<std::string>>();
+}
+
+inline std::optional<std::string> Replica::segment_id() const {
+    if (const auto* data = std::get_if<MemoryReplicaData>(&data_)) {
+        if (data->buffer) {
+            return data->buffer->getSegmentId();
+        }
+        return std::nullopt;
+    }
+    if (const auto* data = std::get_if<NoFReplicaData>(&data_)) {
+        if (data->buffer) {
+            return data->buffer->getSegmentId();
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 inline std::ostream& operator<<(std::ostream& os, const Replica& replica) {

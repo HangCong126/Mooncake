@@ -271,6 +271,10 @@ class CvmController {
     bool leader_control_absent_{true};
     bool route_table_checked_{false};
     std::chrono::steady_clock::time_point next_store_lease_scan_{};
+    // C50: bounded, resumable store reconcile pass over segments/.
+    std::string store_reconcile_cursor_;          // next segments/ key to read
+    bool store_reconcile_cursor_active_{false};   // a pass is in progress
+    uint64_t store_reconcile_flips_total_{0};     // cumulative successful flips
     void ReconcileStoreLeases();
     bool leader_ring_refresh_pending_{false};
     std::chrono::steady_clock::time_point next_snapshot_scan_{};

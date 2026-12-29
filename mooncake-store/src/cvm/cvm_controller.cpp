@@ -29,6 +29,7 @@
 #include "cvm/ha_policy.h"
 #include "cvm/inter_master_rpc.h"
 #include "cvm/legacy_partition_layout.h"
+#include "cvm/store_appendix_c_flags.h"
 #include "etcd_helper.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_test_failpoint.h"
@@ -56,6 +57,14 @@ constexpr auto kElectionAuditInterval = std::chrono::minutes(1);
 constexpr auto kRebalanceInflightTimeout = std::chrono::minutes(10);
 constexpr auto kRebalanceFailureWindow = std::chrono::hours(1);
 constexpr size_t kRebalanceMaxFailures = 3;
+
+// C50: one bounded store reconcile round. The batch caps the descriptors read
+// per round, the budget caps the wall clock and the flip cap bounds the
+// isolation transactions (3 RPCs each), so a mass lease loss cannot hold the
+// leader loop for many health sampling periods.
+constexpr size_t kStoreReconcileBatch = 64;
+constexpr auto kStoreReconcileBudget = std::chrono::milliseconds(500);
+constexpr size_t kStoreReconcileMaxFlips = 16;
 
 using CvmCompare = EtcdHelper::TxnCompareKind;
 
@@ -3279,10 +3288,24 @@ void CvmController::PruneLoop() {
 
 void CvmController::ReconcileStoreLeases() {
     const auto& ns = config_.cluster_namespace;
+    const auto round_started = std::chrono::steady_clock::now();
+    // C50: a batched round reads one page of segments/ and parks the cursor
+    // where it stopped; the gate-off path keeps the full serial scan.
+    const bool batched = StoreReconcileBatchedEnabled();
+    const std::string cursor_at_round_start = store_reconcile_cursor_;
     std::vector<SegmentDescriptor> descriptors;
     ViewVersionId revision = 0;
-    auto err = EtcdViewStore::LoadAllSegmentDescriptors(ns, descriptors,
-                                                         revision);
+    std::string next_key;
+    bool exhausted = true;
+    ErrorCode err = ErrorCode::OK;
+    if (batched) {
+        err = EtcdViewStore::LoadSegmentDescriptorsPage(
+            ns, store_reconcile_cursor_, kStoreReconcileBatch, descriptors,
+            next_key, exhausted, revision);
+    } else {
+        err = EtcdViewStore::LoadAllSegmentDescriptors(ns, descriptors,
+                                                       revision);
+    }
     if (err != ErrorCode::OK) return;
     std::map<std::string, std::string> active;
     err = EtcdViewStore::LoadActiveStoreRegistrations(ns, active);
@@ -3301,8 +3324,29 @@ void CvmController::ReconcileStoreLeases() {
                "isolation flags for this round";
     }
     const auto fence = WriteFence();
-    for (const auto& descriptor : descriptors) {
+    size_t flips_attempted = 0;
+    bool page_complete = true;
+    for (size_t index = 0; index < descriptors.size(); ++index) {
+        const auto& descriptor = descriptors[index];
         if (!running_.load() || IsSelfFenced()) return;
+        // Bounded round (C50): stop in front of this descriptor once the flip
+        // cap or the wall-clock budget is spent and resume here next round.
+        // The cursor is only a paging device -- a descriptor left behind is
+        // re-judged when the pass comes back around, never skipped for good.
+        // The first descriptor of a page is always judged: the range reads
+        // above already consumed part of this round's budget, and a slow etcd
+        // would otherwise park the pass without ever judging a segment.
+        if (batched && index > 0 &&
+            (flips_attempted >= kStoreReconcileMaxFlips ||
+             std::chrono::steady_clock::now() - round_started >=
+                 kStoreReconcileBudget)) {
+            store_reconcile_cursor_ =
+                SegmentNeutralEntityKey(ns, descriptors[index - 1].segment_id) +
+                '\0';
+            store_reconcile_cursor_active_ = true;
+            page_complete = false;
+            break;
+        }
         if (!descriptor.store_lease_managed) continue;
         const auto it = active.find(descriptor.te_endpoint);
         const bool live = it != active.end() &&
@@ -3356,7 +3400,9 @@ void CvmController::ReconcileStoreLeases() {
         }
         const auto result = EtcdViewStore::SetSegmentIsolation(
             ns, descriptor.segment_id, want_isolated, fence, txn_evidence);
+        ++flips_attempted;
         if (result == ErrorCode::OK) {
+            ++store_reconcile_flips_total_;
             LOG(WARNING) << "Store segment " << descriptor.segment_id
                          << (want_isolated ? " isolated" : " recovered")
                          << " after lease reconciliation reason=" << reason;
@@ -3375,6 +3421,38 @@ void CvmController::ReconcileStoreLeases() {
                          << descriptor.segment_id << " error=" << result;
         }
     }
+    if (!batched) return;
+    if (page_complete) {
+        if (exhausted) {
+            // The pass swept the whole segments/ range.
+            store_reconcile_cursor_.clear();
+            store_reconcile_cursor_active_ = false;
+        } else {
+            store_reconcile_cursor_ = next_key;
+            store_reconcile_cursor_active_ = true;
+        }
+    }
+    // Progress only when this round did real work: a genuinely blocked etcd
+    // must still look stalled to the watchdog.
+    if (flips_attempted > 0 ||
+        store_reconcile_cursor_ != cursor_at_round_start) {
+        watchdog::HealthSocket::ReportCvmProgress();
+    }
+    // The resume keys end in '\0' (the direct successor of the last key read);
+    // drop it so the line stays greppable text.
+    std::string cursor_view = store_reconcile_cursor_;
+    if (!cursor_view.empty() && cursor_view.back() == '\0') cursor_view.pop_back();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - round_started)
+            .count();
+    VLOG(1) << "event=store_reconcile_round descriptors=" << descriptors.size()
+            << " flips_attempted=" << flips_attempted
+            << " cursor_active=" << store_reconcile_cursor_active_
+            << " cursor=" << cursor_view
+            << " page_complete=" << page_complete
+            << " exhausted=" << exhausted << " elapsed_ms=" << elapsed_ms
+            << " flips_total=" << store_reconcile_flips_total_;
 }
 
 void CvmController::LeaderTick(
@@ -3395,8 +3473,13 @@ void CvmController::LeaderTick(
     }
     if (std::chrono::steady_clock::now() >= next_store_lease_scan_) {
         ReconcileStoreLeases();
-        next_store_lease_scan_ = std::chrono::steady_clock::now() +
-                                 std::chrono::seconds(5);
+        // A pass that is still sweeping pages keeps the leader loop at the
+        // probe cadence so the remaining segments are judged promptly; an
+        // idle reconcile keeps the 5s cadence.
+        next_store_lease_scan_ =
+            std::chrono::steady_clock::now() +
+            (store_reconcile_cursor_active_ ? kLeaderProbeInterval
+                                            : std::chrono::seconds(5));
     }
     if (ReconcileAssignments(members)) {
         leader_inputs_generation_.fetch_add(1);

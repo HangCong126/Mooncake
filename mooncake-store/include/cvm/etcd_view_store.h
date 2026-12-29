@@ -41,16 +41,69 @@ class EtcdViewStore {
                                                 std::string& out);
     static ErrorCode DeserializeSegmentDescriptor(const std::string& in,
                                                   SegmentDescriptor& out);
+    // Persists the neutral descriptor. `expected_store_mod` > 0 additionally
+    // fences the write on stores/<te_endpoint> still being at that ModRevision
+    // (C03): a registration that was replaced in place after the caller read it
+    // rejects the descriptor transaction instead of binding the segment to a
+    // Store incarnation that no longer owns the endpoint.
     static ErrorCode SaveSegmentDescriptor(const std::string& cluster_namespace,
-                                           const SegmentDescriptor& desc);
+                                           const SegmentDescriptor& desc,
+                                           EtcdRevisionId expected_store_mod = 0);
     static ErrorCode DeleteSegmentDescriptor(
         const std::string& cluster_namespace, const std::string& segment_id);
     static ErrorCode LoadAllSegmentDescriptors(
         const std::string& cluster_namespace,
         std::vector<SegmentDescriptor>& out, ViewVersionId& version);
+    // Paged variant of LoadAllSegmentDescriptors for the leader's bounded
+    // reconcile loop (C50). Reads at most `limit` descriptors whose key sorts
+    // at or after `start_key` (empty starts at the beginning of the range) and
+    // reports where to resume: `next_key` is the direct successor of the last
+    // key returned and `exhausted` is true once the range has no more entries.
+    static ErrorCode LoadSegmentDescriptorsPage(
+        const std::string& cluster_namespace, const std::string& start_key,
+        size_t limit, std::vector<SegmentDescriptor>& out,
+        std::string& next_key, bool& exhausted, ViewVersionId& version);
     static ErrorCode RegisterStoreWithLease(
         const std::string& cluster_namespace, const std::string& te_endpoint,
         const std::string& store_id, EtcdLeaseId lease_id);
+
+    // ---- Conditional Store endpoint registration (C02) ----
+    // The unconditional RegisterStoreWithLease above lets a late registration
+    // from a previous incarnation overwrite the current holder of an endpoint.
+    // These three primitives make every registration write conditional.
+    //
+    // Create-only: binds stores/<endpoint> = store_id to lease_id and fails
+    // with ETCD_TRANSACTION_FAIL when the key already exists, so a holder is
+    // never overwritten. `mod_revision` receives the revision the key was
+    // created at, which seeds the local CAS generation.
+    static ErrorCode CreateStoreRegistration(
+        const std::string& cluster_namespace, const std::string& te_endpoint,
+        const std::string& store_id, EtcdLeaseId lease_id,
+        EtcdRevisionId* mod_revision = nullptr);
+    // Same-incarnation lease swap: rebinds the key to new_lease_id only while
+    // it still holds store_id at expected_mod. A lease replacement that raced
+    // another writer of the same incarnation fails with
+    // ETCD_TRANSACTION_FAIL instead of double-writing.
+    static ErrorCode CasStoreRegistrationLease(
+        const std::string& cluster_namespace, const std::string& te_endpoint,
+        const std::string& store_id, EtcdRevisionId expected_mod,
+        EtcdLeaseId new_lease_id, EtcdRevisionId* new_mod_revision = nullptr);
+    // Reads back the registration value and the ModRevision it was read at.
+    // ETCD_KEY_NOT_EXIST when the endpoint holds no registration.
+    static ErrorCode GetStoreRegistration(const std::string& cluster_namespace,
+                                          const std::string& te_endpoint,
+                                          std::string& store_id_out,
+                                          EtcdRevisionId& mod_revision_out);
+
+    // ---- Exact-key deletion (C33) ----
+    // Deletes exactly `key`. Never a prefix range: segment ids are variable
+    // length decimal strings, so deleting `.../1-2` as a prefix would also
+    // remove `.../1-20` and `.../1-21`.
+    static ErrorCode DeleteExactKey(const std::string& key);
+    // Deletes exactly `key` only while it is still at expected_mod, so a
+    // concurrent recreate of the same key survives a late delete.
+    static ErrorCode DeleteExactKeyIfMod(const std::string& key,
+                                         EtcdRevisionId expected_mod);
     static ErrorCode LoadActiveStoreRegistrations(
         const std::string& cluster_namespace,
         std::map<std::string, std::string>& out);

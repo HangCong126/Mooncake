@@ -51,6 +51,7 @@
 #include "random.h"
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
+#include "cvm/store_appendix_c_flags.h"
 #include "etcd_helper.h"
 #include "types.h"
 #include "ub/ub_health_reporter.h"
@@ -1571,6 +1572,24 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         }
     }
 
+    namespace {
+
+    // The lease TTL granted for a Store registration.
+    constexpr int kStoreLeaseTtlSec = 10;
+    // C08: a cycle that starts at T must have renewed by T + (TTL - margin),
+    // so cleanup and lease replacement can never push the keepalive past the
+    // point where the registration expires.
+    constexpr auto kStoreLeaseSafetyMargin = std::chrono::seconds(3);
+    // A cleanup round stops after this budget or this many endpoints so the
+    // rest waits for the next cycle instead of delaying the keepalive.
+    constexpr auto kStoreCleanupBudget = std::chrono::milliseconds(1000);
+    constexpr size_t kStoreCleanupMaxEndpoints = 8;
+    // C02 §3: re-read every claimed registration every N rounds (~30s at the
+    // default 3s period) to catch a key that was deleted or taken over.
+    constexpr uint32_t kStoreRegistrationVerifyRounds = 10;
+
+    }  // namespace
+
     ErrorCode Client::EnsureStoreRegistration(const std::string& endpoint) {
         const auto ns = master_client_.RoutingNamespace();
         if (endpoint.empty()) return ErrorCode::INVALID_PARAMS;
@@ -1581,26 +1600,122 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                        ? ErrorCode::OK
                        : ErrorCode::INVALID_PARAMS;
         }
-        std::lock_guard<std::mutex> lock(store_lease_mutex_);
-        bool new_lease = false;
-        if (store_lease_id_ == 0) {
-            auto err = EtcdHelper::GrantLease(10, store_lease_id_);
-            if (err != ErrorCode::OK) return err;
-            store_lease_namespace_ = ns;
-            new_lease = true;
-        }
-        const auto err = cvm::EtcdViewStore::RegisterStoreWithLease(
-            store_lease_namespace_, endpoint, UuidToString(client_id_),
-            store_lease_id_);
-        if (err != ErrorCode::OK) {
-            if (new_lease) {
-                (void)EtcdHelper::RevokeLease(store_lease_id_);
-                store_lease_id_ = 0;
+        const std::string instance = UuidToString(client_id_);
+
+        if (!cvm::StoreRegCasEnabled()) {
+            // Rollback path: the previous unconditional write, which lets a
+            // late registration from an older incarnation overwrite the
+            // current holder of the endpoint.
+            std::lock_guard<std::mutex> lock(store_lease_mutex_);
+            bool new_lease = false;
+            if (store_lease_id_ == 0) {
+                auto err = EtcdHelper::GrantLease(kStoreLeaseTtlSec,
+                                                  store_lease_id_);
+                if (err != ErrorCode::OK) return err;
+                store_lease_namespace_ = ns;
+                new_lease = true;
             }
+            const auto err = cvm::EtcdViewStore::RegisterStoreWithLease(
+                store_lease_namespace_, endpoint, instance, store_lease_id_);
+            if (err != ErrorCode::OK) {
+                if (new_lease) {
+                    (void)EtcdHelper::RevokeLease(store_lease_id_);
+                    store_lease_id_ = 0;
+                }
+                return err;
+            }
+            store_registered_endpoints_.insert(endpoint);
+            store_registration_cleanup_pending_.erase(endpoint);
+            store_lease_report_requested_.store(true,
+                                                std::memory_order_release);
+            if (!store_lease_running_.exchange(true)) {
+                store_lease_thread_ =
+                    std::thread([this] { StoreLeaseThreadMain(); });
+            }
+            return ErrorCode::OK;
+        }
+
+        // C02: claim the endpoint with a create-only write, and never hold
+        // store_lease_mutex_ across an etcd call (C08).
+        //
+        // A conflict is reported, never blacklisted: the holder of a stale key
+        // is usually a previous incarnation whose lease has not expired yet, so
+        // a later mount attempt must be able to claim the endpoint once that
+        // key is gone. The create-only write is what keeps that safe.
+        EtcdLeaseId lease = 0;
+        std::string lease_ns;
+        bool need_grant = false;
+        {
+            std::lock_guard<std::mutex> lock(store_lease_mutex_);
+            if (store_registered_endpoints_.count(endpoint) != 0) {
+                store_lease_report_requested_.store(true,
+                                                    std::memory_order_release);
+                return ErrorCode::OK;
+            }
+            need_grant = store_lease_id_ == 0;
+            lease = store_lease_id_;
+            lease_ns = store_lease_namespace_;
+        }
+        if (need_grant) {
+            lease = 0;
+            if (EtcdHelper::GrantLease(kStoreLeaseTtlSec, lease) !=
+                ErrorCode::OK) {
+                return ErrorCode::ETCD_OPERATION_ERROR;
+            }
+            lease_ns = ns;
+        }
+
+        EtcdRevisionId mod = 0;
+        auto err = cvm::EtcdViewStore::CreateStoreRegistration(
+            lease_ns, endpoint, instance, lease, &mod);
+        if (err == ErrorCode::ETCD_TRANSACTION_FAIL) {
+            // The key already exists. Read back who holds it before deciding.
+            std::string holder;
+            EtcdRevisionId holder_mod = 0;
+            const auto read = cvm::EtcdViewStore::GetStoreRegistration(
+                lease_ns, endpoint, holder, holder_mod);
+            if (read == ErrorCode::OK && holder == instance) {
+                // Our own write whose response was lost: idempotent success.
+                // Adopt the version we observed and do not rewrite the key.
+                mod = holder_mod;
+                err = ErrorCode::OK;
+            } else if (read == ErrorCode::OK) {
+                if (need_grant) (void)EtcdHelper::RevokeLease(lease);
+                // Another incarnation holds the endpoint. Report it and leave
+                // the key alone; a later mount attempt re-tries the create-only
+                // write, which succeeds once the holder's key is gone.
+                LOG(ERROR) << "event=store_registration_conflict endpoint="
+                           << endpoint << " holder=" << holder
+                           << " action=reject_mount";
+                return ErrorCode::INVALID_VERSION;
+            } else {
+                // Could not read the holder back. Do not guess: leave the
+                // endpoint unclaimed and let the caller retry.
+                if (need_grant) (void)EtcdHelper::RevokeLease(lease);
+                return read;
+            }
+        }
+        if (err != ErrorCode::OK) {
+            if (need_grant) (void)EtcdHelper::RevokeLease(lease);
             return err;
         }
-        store_registered_endpoints_.insert(endpoint);
-        store_registration_cleanup_pending_.erase(endpoint);
+
+        {
+            std::lock_guard<std::mutex> lock(store_lease_mutex_);
+            if (need_grant && store_lease_id_ == 0) {
+                store_lease_id_ = lease;
+                store_lease_namespace_ = lease_ns;
+                ++store_lease_generation_;
+            }
+            // If the lease thread replaced the lease while this write was in
+            // flight, the key may be bound to a lease nobody renews. The
+            // low-frequency verify in the lease loop re-creates it once it
+            // expires, so no compensation is needed here.
+            store_registered_endpoints_.insert(endpoint);
+            store_registration_mods_[endpoint] = mod;
+            store_registration_cleanup_pending_.erase(endpoint);
+            store_registration_cleanup_mods_.erase(endpoint);
+        }
         // Ask the lease loop for a prompt UB health report instead of writing
         // it here: mount must never wait on health reporting, and the etcd
         // writes belong to the lease thread (§3.1, INV-3).
@@ -1654,14 +1769,240 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                         })) return;
         std::lock_guard<std::mutex> lock(store_lease_mutex_);
         if (store_registered_endpoints_.erase(endpoint) == 0) return;
+        // C08: remember which version was judged unused so the cleanup
+        // transaction only removes that exact version.
+        const auto mod_it = store_registration_mods_.find(endpoint);
+        if (mod_it != store_registration_mods_.end()) {
+            store_registration_cleanup_mods_[endpoint] = mod_it->second;
+        }
+        store_registration_mods_.erase(endpoint);
+        ++store_lease_generation_;
         if (store_registered_endpoints_.empty()) {
             if (store_lease_id_ != 0)
                 (void)EtcdHelper::RevokeLease(store_lease_id_);
             store_lease_id_ = 0;
             store_registration_cleanup_pending_.clear();
+            store_registration_cleanup_mods_.clear();
         } else {
             store_registration_cleanup_pending_.insert(endpoint);
         }
+    }
+
+    Client::StoreLeaseSnapshot Client::SnapshotStoreLeaseState() {
+        StoreLeaseSnapshot snapshot;
+        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+        snapshot.generation = store_lease_generation_;
+        snapshot.lease = store_lease_id_;
+        snapshot.ns = store_lease_namespace_;
+        snapshot.instance = UuidToString(client_id_);
+        snapshot.endpoints.assign(store_registered_endpoints_.begin(),
+                                  store_registered_endpoints_.end());
+        for (const auto& endpoint : store_registration_cleanup_pending_) {
+            const auto mod_it = store_registration_cleanup_mods_.find(endpoint);
+            snapshot.cleanup.emplace_back(
+                endpoint,
+                mod_it == store_registration_cleanup_mods_.end()
+                    ? 0
+                    : mod_it->second);
+        }
+        if (store_lease_verify_countdown_ == 0) {
+            snapshot.verify_ownership = true;
+            store_lease_verify_countdown_ = kStoreRegistrationVerifyRounds;
+        } else {
+            --store_lease_verify_countdown_;
+        }
+        return snapshot;
+    }
+
+    void Client::VerifyStoreRegistrations(
+        const StoreLeaseSnapshot& snapshot) {
+        for (const auto& endpoint : snapshot.endpoints) {
+            std::string holder;
+            EtcdRevisionId mod = 0;
+            const auto read = cvm::EtcdViewStore::GetStoreRegistration(
+                snapshot.ns, endpoint, holder, mod);
+            if (read == ErrorCode::ETCD_KEY_NOT_EXIST) {
+                // The key is gone (a delete we did not issue, or an expired
+                // lease). Re-claim it create-only: if another incarnation
+                // took it in the meantime the write is rejected.
+                EtcdRevisionId created_mod = 0;
+                const auto created =
+                    cvm::EtcdViewStore::CreateStoreRegistration(
+                        snapshot.ns, endpoint, snapshot.instance,
+                        snapshot.lease, &created_mod);
+                if (created != ErrorCode::OK) {
+                    LOG(WARNING)
+                        << "event=store_registration_recreate_failed endpoint="
+                        << endpoint << " error=" << created;
+                    continue;
+                }
+                std::lock_guard<std::mutex> lock(store_lease_mutex_);
+                store_registration_mods_[endpoint] = created_mod;
+                LOG(WARNING) << "event=store_registration_recreated endpoint="
+                             << endpoint;
+                continue;
+            }
+            if (read != ErrorCode::OK) {
+                // Observation failure, not a takeover: keep the claim and
+                // re-check on the next verify round.
+                continue;
+            }
+            if (holder != snapshot.instance) {
+                // Another incarnation owns the endpoint now. Drop the claim so
+                // this process never fights over the key; a later mount
+                // re-tries the create-only write.
+                std::lock_guard<std::mutex> lock(store_lease_mutex_);
+                store_registered_endpoints_.erase(endpoint);
+                store_registration_mods_.erase(endpoint);
+                ++store_lease_generation_;
+                LOG(ERROR) << "event=store_registration_taken_over endpoint="
+                           << endpoint << " holder=" << holder
+                           << " action=stop_claiming";
+                continue;
+            }
+            // Still ours. Refresh the CAS token if the key moved on (for
+            // example a lease swap this process made in an earlier round).
+            std::lock_guard<std::mutex> lock(store_lease_mutex_);
+            store_registration_mods_[endpoint] = mod;
+        }
+    }
+
+    void Client::RunStoreLeaseCycle(
+        std::chrono::steady_clock::time_point cycle_started) {
+        const auto snapshot = SnapshotStoreLeaseState();
+        if (snapshot.endpoints.empty() && snapshot.cleanup.empty()) return;
+
+        // 1. Keepalive first: nothing below may delay it past the deadline.
+        const auto keepalive_deadline =
+            cycle_started + std::chrono::seconds(kStoreLeaseTtlSec) -
+            kStoreLeaseSafetyMargin;
+        bool lease_lost = false;
+        if (snapshot.lease != 0 &&
+            EtcdHelper::KeepAliveOnce(snapshot.lease, 1000) != ErrorCode::OK) {
+            lease_lost = true;
+        }
+
+        // 2. Bounded cleanup, guarded by the ModRevision the endpoint was
+        // queued at, so a late cleanup cannot delete a key this incarnation
+        // has since rewritten.
+        std::vector<std::string> cleaned;
+        if (!snapshot.cleanup.empty() &&
+            std::chrono::steady_clock::now() < keepalive_deadline) {
+            const auto cleanup_started = std::chrono::steady_clock::now();
+            for (const auto& [endpoint, expected_mod] : snapshot.cleanup) {
+                if (cleaned.size() >= kStoreCleanupMaxEndpoints) break;
+                if (std::chrono::steady_clock::now() - cleanup_started >=
+                    kStoreCleanupBudget) {
+                    break;
+                }
+                const auto key =
+                    cvm::StoreRegistrationKey(snapshot.ns, endpoint);
+                std::vector<EtcdHelper::TxnCompare> compares{
+                    {key, EtcdHelper::TxnCompareKind::kValueEquals,
+                     snapshot.instance}};
+                if (expected_mod > 0) {
+                    compares.push_back(
+                        {key, EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                         {}, expected_mod});
+                }
+                // Drop the endpoint's health key with its registration so a
+                // released endpoint leaves no evidence behind.
+                const auto err = EtcdHelper::TxnCompareAndPut(
+                    compares, {},
+                    {key, cvm::StoreUbHealthKey(snapshot.ns, endpoint)});
+                if (err == ErrorCode::OK ||
+                    err == ErrorCode::ETCD_TRANSACTION_FAIL) {
+                    cleaned.push_back(endpoint);
+                } else {
+                    // Transient: keep it queued for the next cycle.
+                    break;
+                }
+            }
+        }
+
+        // 3. Lease replacement. Each key is migrated with its own CAS, so a
+        // conflict on one endpoint does not undo the ones already migrated and
+        // the replacement lease is only revoked when nothing was migrated.
+        EtcdLeaseId replacement = 0;
+        std::vector<std::pair<std::string, EtcdRevisionId>> migrated;
+        std::vector<std::string> unmigrated;
+        if (lease_lost && !snapshot.endpoints.empty() &&
+            std::chrono::steady_clock::now() < keepalive_deadline) {
+            if (EtcdHelper::GrantLease(kStoreLeaseTtlSec, replacement) ==
+                ErrorCode::OK) {
+                for (const auto& endpoint : snapshot.endpoints) {
+                    EtcdRevisionId expected_mod = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+                        const auto it = store_registration_mods_.find(endpoint);
+                        if (it != store_registration_mods_.end()) {
+                            expected_mod = it->second;
+                        }
+                    }
+                    if (expected_mod <= 0) {
+                        // No CAS token: read the current version instead of
+                        // writing blind.
+                        std::string holder;
+                        if (cvm::EtcdViewStore::GetStoreRegistration(
+                                snapshot.ns, endpoint, holder,
+                                expected_mod) != ErrorCode::OK ||
+                            holder != snapshot.instance) {
+                            unmigrated.push_back(endpoint);
+                            continue;
+                        }
+                    }
+                    EtcdRevisionId new_mod = 0;
+                    const auto err =
+                        cvm::EtcdViewStore::CasStoreRegistrationLease(
+                            snapshot.ns, endpoint, snapshot.instance,
+                            expected_mod, replacement, &new_mod);
+                    if (err == ErrorCode::OK) {
+                        migrated.emplace_back(endpoint, new_mod);
+                    } else {
+                        LOG(WARNING)
+                            << "event=store_lease_swap_fenced endpoint="
+                            << endpoint << " error=" << err;
+                        unmigrated.push_back(endpoint);
+                    }
+                }
+                if (migrated.empty()) {
+                    (void)EtcdHelper::RevokeLease(replacement);
+                    replacement = 0;
+                }
+            } else {
+                replacement = 0;
+            }
+        }
+
+        // 4. Apply. A result produced under a superseded generation is
+        // discarded rather than applied on top of newer state.
+        {
+            std::lock_guard<std::mutex> lock(store_lease_mutex_);
+            if (store_lease_generation_ == snapshot.generation) {
+                for (const auto& endpoint : cleaned) {
+                    store_registration_cleanup_pending_.erase(endpoint);
+                    store_registration_cleanup_mods_.erase(endpoint);
+                }
+                if (lease_lost) {
+                    if (replacement != 0) {
+                        store_lease_id_ = replacement;
+                        for (const auto& [endpoint, mod] : migrated) {
+                            store_registration_mods_[endpoint] = mod;
+                        }
+                        ++store_lease_generation_;
+                    } else if (store_lease_id_ == snapshot.lease) {
+                        store_lease_id_ = 0;
+                        ++store_lease_generation_;
+                    }
+                }
+            } else {
+                LOG(INFO) << "event=store_lease_cycle_discarded reason="
+                             "generation_changed";
+            }
+        }
+        // An endpoint that could not be migrated keeps its claim; the
+        // low-frequency verify re-creates or drops it.
+        if (snapshot.verify_ownership) VerifyStoreRegistrations(snapshot);
     }
 
     void Client::StoreLeaseThreadMain() {
@@ -1670,14 +2011,16 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             // A report requested by a registration is served by this cycle.
             store_lease_report_requested_.store(false,
                                                 std::memory_order_release);
-            {
+            if (cvm::StoreLeaseLockFreeEnabled()) {
+                RunStoreLeaseCycle(cycle_started);
+            } else {
+                // Rollback path: the previous serial body, entirely inside
+                // store_lease_mutex_.
                 std::lock_guard<std::mutex> lock(store_lease_mutex_);
                 for (auto it = store_registration_cleanup_pending_.begin();
                      it != store_registration_cleanup_pending_.end();) {
                     const auto key = cvm::StoreRegistrationKey(
                         store_lease_namespace_, *it);
-                    // Drop the endpoint's health key with its registration so
-                    // a released endpoint leaves no evidence behind.
                     const auto err = EtcdHelper::TxnCompareAndPut(
                         {{key, EtcdHelper::TxnCompareKind::kValueEquals,
                           UuidToString(client_id_)}},
@@ -1699,9 +2042,11 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                 if (store_lease_id_ == 0 &&
                     !store_registered_endpoints_.empty()) {
                     EtcdLeaseId replacement = 0;
-                    if (EtcdHelper::GrantLease(10, replacement) == ErrorCode::OK) {
+                    if (EtcdHelper::GrantLease(kStoreLeaseTtlSec,
+                                               replacement) == ErrorCode::OK) {
                         bool registered = true;
-                        for (const auto& endpoint : store_registered_endpoints_) {
+                        for (const auto& endpoint :
+                             store_registered_endpoints_) {
                             if (cvm::EtcdViewStore::RegisterStoreWithLease(
                                     store_lease_namespace_, endpoint,
                                     UuidToString(client_id_), replacement) !=
@@ -6511,6 +6856,31 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             return UnmountSegmentImpl(segment);
         }
 
+        namespace {
+
+        // C47: whether a failed mount leaves the outcome known. Only a remote
+        // answer that means "this segment is not mounted here" proves that no
+        // remote reference to the buffer exists; a transport failure, a
+        // client-side deadline or an internal error may have mounted it
+        // before the response was lost.
+        bool IsDefiniteMountRefusal(ErrorCode err) {
+            switch (err) {
+                case ErrorCode::INVALID_PARAMS:
+                case ErrorCode::INVALID_KEY:
+                case ErrorCode::ILLEGAL_CLIENT:
+                case ErrorCode::CLIENT_NOT_FOUND:
+                case ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS:
+                case ErrorCode::UNAVAILABLE_IN_CURRENT_MODE:
+                case ErrorCode::INVALID_VERSION:
+                case ErrorCode::VSEGMENT_SERVICE_NOT_READY:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        }  // namespace
+
         tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             const void* buffer, size_t size, const std::string& protocol,
             const std::string& location) {
@@ -6608,6 +6978,27 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     }
                 }
 
+                // C47: the transfer-engine registration above belongs to this
+                // call. Every exit path must either hand it to a confirmed
+                // remote reference or unregister it again; the guard makes the
+                // second case impossible to forget.
+                struct LocalRegistrationGuard {
+                    Client* client;
+                    const void* buffer;
+                    bool release{false};
+                    ~LocalRegistrationGuard() {
+                        if (!release) return;
+                        const int rc =
+                            client->transfer_engine_->unregisterLocalMemory(
+                                const_cast<void*>(buffer));
+                        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
+                            LOG(ERROR) << "unregister_local_memory_failed "
+                                          "base="
+                                       << buffer << ", error=" << rc;
+                        }
+                    }
+                } registration_guard{this, buffer};
+
                 // 全量 mount：CVM 多 submaster 模式下，同一 segment 挂到所有
                 // primary submaster（任一成功即可），使任何 slot owner
                 // 都能本地分配副本； 单 master/直连模式下
@@ -6618,41 +7009,126 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         cvm_submaster_addresses_mutex_);
                     mount_targets = cvm_submaster_addresses_;
                 }
+                const bool paired_cleanup =
+                    cvm::StoreMountPairedCleanupEnabled();
+                bool any_mounted = false;
+                bool any_unknown = false;
+                ErrorCode last_error = ErrorCode::RPC_FAIL;
+                std::vector<std::string> unknown_targets;
                 if (!mount_targets.empty()) {
-                    bool any_mounted = false;
                     for (const auto& addr : mount_targets) {
                         auto r = master_client_.MountSegmentTo(addr, segment);
                         if (r) {
                             any_mounted = true;
-                        } else {
-                            LOG(WARNING)
-                                << "mount_segment_to_submaster_failed addr="
-                                << addr << " id=" << segment.id
-                                << " error=" << r.error();
+                            continue;
                         }
-                    }
-                    if (!any_mounted) {
-                        if (gather_service_)
-                            gather_service_->removeSource(
-                                const_cast<void*>(buffer));
-                        LOG(ERROR)
-                            << "mount_segment_to_all_submasters_failed base="
-                            << buffer << " size=" << size;
-                        ReleaseStoreRegistrationIfUnused(segment.te_endpoint);
-                        return tl::unexpected(ErrorCode::RPC_FAIL);
+                        last_error = r.error();
+                        if (paired_cleanup &&
+                            !IsDefiniteMountRefusal(last_error)) {
+                            any_unknown = true;
+                            unknown_targets.push_back(addr);
+                        }
+                        LOG(WARNING)
+                            << "mount_segment_to_submaster_failed addr=" << addr
+                            << " id=" << segment.id << " error=" << last_error;
                     }
                 } else {
                     auto mount_result = master_client_.MountSegment(segment);
-                    if (!mount_result) {
-                        ErrorCode err = mount_result.error();
-                        if (gather_service_)
-                            gather_service_->removeSource(
-                                const_cast<void*>(buffer));
+                    if (mount_result) {
+                        any_mounted = true;
+                    } else {
+                        last_error = mount_result.error();
+                        if (paired_cleanup &&
+                            !IsDefiniteMountRefusal(last_error)) {
+                            any_unknown = true;
+                        }
+                        LOG(ERROR) << "mount_segment_to_master_failed base="
+                                   << buffer << " size=" << size
+                                   << ", error=" << last_error;
+                    }
+                }
+
+                if (!any_mounted) {
+                    // Nobody is known to reference the buffer. An unknown
+                    // outcome is verified before anything is released: a
+                    // response that was lost after the remote mounted the
+                    // segment must not have its memory pulled from under it.
+                    bool confirmed_unreferenced = true;
+                    if (any_unknown && paired_cleanup) {
+                        for (const auto& addr : unknown_targets) {
+                            auto status =
+                                master_client_.QuerySegmentStatusByIdTo(
+                                    addr, segment.id);
+                            if (status.has_value()) {
+                                // The remote has it: keep the registration and
+                                // let the compensation path retire it.
+                                confirmed_unreferenced = false;
+                                break;
+                            }
+                            if (status.error() !=
+                                ErrorCode::SEGMENT_NOT_FOUND) {
+                                // Still unknown (query failed for a reason
+                                // other than "not mounted").
+                                confirmed_unreferenced = false;
+                                break;
+                            }
+                        }
+                        if (mount_targets.empty() && any_unknown) {
+                            auto status =
+                                master_client_.QuerySegmentStatusById(
+                                    segment.id);
+                            if (status.has_value() ||
+                                status.error() !=
+                                    ErrorCode::SEGMENT_NOT_FOUND) {
+                                confirmed_unreferenced = false;
+                            }
+                        }
+                    }
+                    if (!confirmed_unreferenced) {
+                        // Keep the transfer-engine registration: something
+                        // remote may still read from it. Queue the target for
+                        // a later compensation instead of releasing memory
+                        // that is still referenced.
+                        std::lock_guard<std::mutex> pending_lock(
+                            pending_mount_compensation_mutex_);
+                        if (unknown_targets.empty()) {
+                            pending_mount_compensations_.push_back(
+                                {std::string(), segment, true, 0});
+                        } else {
+                            for (const auto& addr : unknown_targets) {
+                                pending_mount_compensations_.push_back(
+                                    {addr, segment, true, 0});
+                            }
+                        }
                         LOG(ERROR)
-                            << "mount_segment_to_master_failed base=" << buffer
-                            << " size=" << size << ", error=" << err;
-                        ReleaseStoreRegistrationIfUnused(segment.te_endpoint);
-                        return tl::unexpected(err);
+                            << "mount_outcome_unknown base=" << buffer
+                            << " size=" << size
+                            << " action=keep_registration_and_compensate";
+                        // The endpoint registration stays too: a remote that
+                        // mounted this segment still needs the Store to be
+                        // reachable for its reads.
+                        return tl::unexpected(last_error);
+                    }
+                    if (gather_service_)
+                        gather_service_->removeSource(
+                            const_cast<void*>(buffer));
+                    LOG(ERROR) << "mount_segment_to_all_submasters_failed base="
+                               << buffer << " size=" << size;
+                    ReleaseStoreRegistrationIfUnused(segment.te_endpoint);
+                    if (paired_cleanup) registration_guard.release = true;
+                    return tl::unexpected(last_error);
+                }
+
+                if (paired_cleanup && !unknown_targets.empty()) {
+                    // Partial success: the segment is usable, but some targets
+                    // may hold a reference this process never confirmed. The
+                    // local registration stays; the compensation only checks
+                    // those targets and never unmounts a healthy mount.
+                    std::lock_guard<std::mutex> pending_lock(
+                        pending_mount_compensation_mutex_);
+                    for (const auto& addr : unknown_targets) {
+                        pending_mount_compensations_.push_back(
+                            {addr, segment, false, 0});
                     }
                 }
 
@@ -8901,7 +9377,116 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                     }
                 }
 
+                void Client::CompensatePendingMounts() {
+                    std::vector<PendingMountCompensation> pending;
+                    {
+                        std::lock_guard<std::mutex> lock(
+                            pending_mount_compensation_mutex_);
+                        if (pending_mount_compensations_.empty()) return;
+                        pending.swap(pending_mount_compensations_);
+                    }
+                    constexpr uint32_t kMaxCompensationAttempts = 30;
+                    std::vector<PendingMountCompensation> retry;
+                    // Segment ids whose entries are all resolved this round,
+                    // so a transfer-engine registration is only dropped once
+                    // nothing can reference it any more.
+                    std::set<UUID> fully_resolved;
+                    std::set<UUID> still_referenced;
+                    for (auto& entry : pending) {
+                        auto status =
+                            entry.address.empty()
+                                ? master_client_.QuerySegmentStatusById(
+                                      entry.segment.id)
+                                : master_client_.QuerySegmentStatusByIdTo(
+                                      entry.address, entry.segment.id);
+                        if (!status.has_value() &&
+                            status.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+                            // Confirmed: this target never mounted it, or has
+                            // already dropped it.
+                            fully_resolved.insert(entry.segment.id);
+                            continue;
+                        }
+                        if (!entry.release_local_memory) {
+                            // Partial success: a live mount on this target is
+                            // the outcome we wanted, so leave it alone.
+                            fully_resolved.insert(entry.segment.id);
+                            continue;
+                        }
+                        // The mount was reported as failed to the caller, so a
+                        // reference here is a leak: retire it.
+                        auto unmounted =
+                            entry.address.empty()
+                                ? master_client_.UnmountSegment(entry.segment.id)
+                                : master_client_.UnmountSegmentTo(
+                                      entry.address, entry.segment.id);
+                        if (unmounted.has_value() ||
+                            unmounted.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+                            fully_resolved.insert(entry.segment.id);
+                            continue;
+                        }
+                        if (++entry.attempts >= kMaxCompensationAttempts) {
+                            LOG(ERROR)
+                                << "event=mount_compensation_gave_up id="
+                                << UuidToString(entry.segment.id)
+                                << " addr=" << entry.address
+                                << " error=" << unmounted.error()
+                                << " action=keep_registration";
+                            // Give up retiring the remote reference; keeping
+                            // the registration is the safe side of the trade.
+                            still_referenced.insert(entry.segment.id);
+                            continue;
+                        }
+                        still_referenced.insert(entry.segment.id);
+                        retry.push_back(std::move(entry));
+                    }
+
+                    for (const auto& id : fully_resolved) {
+                        if (still_referenced.count(id) != 0) continue;
+                        // Every target of this segment is clean: release the
+                        // transfer-engine registration this mount added.
+                        auto it = std::find_if(
+                            pending.begin(), pending.end(),
+                            [&](const PendingMountCompensation& entry) {
+                                return entry.segment.id == id &&
+                                       entry.release_local_memory;
+                            });
+                        if (it == pending.end()) continue;
+                        const int rc =
+                            transfer_engine_->unregisterLocalMemory(
+                                reinterpret_cast<void*>(it->segment.base));
+                        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
+                            LOG(ERROR)
+                                << "event=mount_compensation_unregister_failed"
+                                << " id=" << UuidToString(id) << " error=" << rc;
+                            continue;
+                        }
+                        LOG(WARNING)
+                            << "event=mount_compensation_released id="
+                            << UuidToString(id);
+                        // ReleaseStoreRegistrationIfUnused reads
+                        // mounted_segments_, so it runs under the same lock the
+                        // mount / unmount paths hold.
+                        std::lock_guard<std::mutex> mounted_lock(
+                            mounted_segments_mutex_);
+                        ReleaseStoreRegistrationIfUnused(
+                            it->segment.te_endpoint);
+                    }
+
+                    if (retry.empty()) return;
+                    std::lock_guard<std::mutex> lock(
+                        pending_mount_compensation_mutex_);
+                    for (auto& entry : retry) {
+                        pending_mount_compensations_.push_back(
+                            std::move(entry));
+                    }
+                }
+
                 void Client::HeartbeatAllSubmasters() {
+                    HeartbeatAllSubmasters(master_client_.GetCurrentAddress());
+                }
+
+                void Client::HeartbeatAllSubmasters(
+                    const std::string& covered_address_if_success) {
                     std::vector<std::string> targets;
                     {
                         std::lock_guard<std::mutex> lock(
@@ -8912,10 +9497,13 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         return;  // 单 master/直连模式，无多 submaster 心跳
                     }
 
-                    // 去重：当前 active master 由主循环 master_client_.Ping()
-                    // 单独 ping， 这里跳过，避免同一 submaster 被重复 ping。
+                    // 去重：只跳过本轮主 Ping 真正覆盖到的地址。主 Ping 失败
+                    // 时 covered 为空串，此时没有任何地址被视为已覆盖，A/B/C
+                    // 全部补发（C42）。
                     const std::string active_address =
-                        master_client_.GetCurrentAddress();
+                        cvm::StoreHeartbeatTargetAwareEnabled()
+                            ? covered_address_if_success
+                            : master_client_.GetCurrentAddress();
 
                     for (const auto& addr : targets) {
                         if (addr == active_address) {
@@ -9185,15 +9773,33 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                             remount_segment_future = std::future<void>();
                         }
 
+                        // C42: report the address this ping really covered so
+                        // the fan-out only skips that one. The control pool
+                        // and the foreground accessor can point at different
+                        // submasters, and skipping the wrong one leaves it
+                        // without any heartbeat at all.
+                        std::string ping_covered;
+                        auto do_ping = [this, &ping_covered]()
+                            -> tl::expected<PingResponse, ErrorCode> {
+                            auto outcome = master_client_.PingWithTarget();
+                            if (!outcome) {
+                                return tl::make_unexpected(outcome.error());
+                            }
+                            ping_covered = std::move(outcome->actual_target);
+                            return std::move(outcome->response);
+                        };
                         auto ping_result =
-                            metrics_
-                                ? metrics_->master_heartbeat_metric.ObservePing(
-                                      [this] { return master_client_.Ping(); })
-                                : master_client_.Ping();
+                            metrics_ ? metrics_->master_heartbeat_metric
+                                           .ObservePing(do_ping)
+                                     : do_ping();
                         // CVM 多 submaster 心跳：向所有 primary submaster 定向
                         // ping 保活， 避免各 submaster 因收不到本 client 的
-                        // ping 而误判过期并卸载 segment。
-                        HeartbeatAllSubmasters();
+                        // ping 而误判过期并卸载 segment。主 Ping 失败时不跳过
+                        // 任何地址。
+                        HeartbeatAllSubmasters(ping_result ? ping_covered
+                                                           : std::string());
+                        // C47: retire mounts whose outcome was unknown.
+                        CompensatePendingMounts();
 
                         if (ping_result) {
                             // Ephemeral gather discovery survives Master restart/failover
