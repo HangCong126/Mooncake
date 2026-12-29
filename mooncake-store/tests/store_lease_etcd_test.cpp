@@ -21,16 +21,21 @@
 //   SetSegmentIsolation     refuse a live Store, isolate a lost or foreign
 //                           incarnation, clear only on the own incarnation,
 //                           CAS against the descriptor and the leader term,
-//                           repeat a verdict without rewriting anything
+//                           repeat a verdict without rewriting anything,
+//                           isolate a live Store on UB health evidence fenced
+//                           on the health key revision
 //   SaveSegmentDescriptor   merge rules of a remount (isolation survives,
 //                           incarnation cannot change)
 //   RegisterStoreWithLease  the registration key lives and dies with its lease,
 //                           and the active view spans every Store
+//   LoadStoreUbHealth       parsed reports with their ModRevision, malformed
+//                           ones skipped, never visible as registrations
 //
 // Scenario ids E1-E10 are the E track of the SubMaster HA chapter 9 test
 // design. E11 and E12 come from the chapter 2 / 9 UT/ST design (§4.2),
-// which extends that track. Every case owns its namespace; the leader
-// registration the
+// which extends that track. E13-E18 cover the UB health evidence branch
+// (store-ub-health-isolation-design.md §4.3). Every case owns its namespace;
+// the leader registration the
 // isolation fence refers to is created by the fixture.
 //
 // The suite is skipped as a whole when etcd is not reachable (same pattern as
@@ -57,6 +62,7 @@
 #include "cvm/cvm_keys.h"
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
+#include "cvm/store_ub_health.h"
 #include "etcd_helper.h"
 #include "types.h"
 
@@ -147,6 +153,20 @@ SegmentDescriptor ManagedDescriptor(const std::string& segment_id,
     return desc;
 }
 
+// A UB health report as the store reporter publishes it: 16 ports in the real
+// steady state, here two ports that are enough to tell healthy from all-down.
+cvm::StoreUbHealthReport HealthReport(const std::string& instance,
+                                      bool all_down) {
+    cvm::StoreUbHealthReport report;
+    report.store_instance_id = instance;
+    report.report_ts_ms = 1766726400000;
+    report.ports_generation = 3;
+    report.ports = {{"00001", 1, all_down ? "down" : "up"},
+                    {"00001", 2, "down"}};
+    report.ports_total = static_cast<uint32_t>(report.ports.size());
+    return report;
+}
+
 class StoreLeaseEtcdTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -215,6 +235,25 @@ class StoreLeaseEtcdTest : public ::testing::Test {
         std::map<std::string, std::string> out;
         EXPECT_EQ(EtcdViewStore::LoadActiveStoreRegistrations(ns_, out),
                   ErrorCode::OK);
+        return out;
+    }
+
+    // One heartbeat of the store reporter: overwrite the endpoint's health key
+    // under its registration lease.
+    ErrorCode PutHealth(const cvm::StoreUbHealthReport& report,
+                        EtcdLeaseId lease) {
+        std::string raw;
+        if (!cvm::SerializeStoreUbHealthReport(report, raw)) {
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        const auto key = cvm::StoreUbHealthKey(ns_, kEndpoint);
+        return EtcdHelper::PutWithLease(key.data(), key.size(), raw.data(),
+                                        raw.size(), lease);
+    }
+
+    std::map<std::string, cvm::StoreUbHealthEntry> Health() {
+        std::map<std::string, cvm::StoreUbHealthEntry> out;
+        EXPECT_EQ(EtcdViewStore::LoadStoreUbHealth(ns_, out), ErrorCode::OK);
         return out;
     }
 
@@ -760,6 +799,217 @@ TEST_F(StoreLeaseEtcdTest, E12_ActiveRegistrationsViewAcrossStores) {
     // The value is the current one, not the one of the first registration.
     EXPECT_EQ(registrations[kEndpoint], kForeign);
     EXPECT_EQ(registrations[kEndpoint3], kThird);
+}
+
+// ---------------------------------------------------------------------------
+// E13: UB health evidence is the one way to isolate a Store that is still
+// registered under the descriptor's incarnation (design §4.3). The
+// transaction additionally fences on the health key revision, and recovery
+// keeps using the existing path (no evidence needed).
+
+TEST_F(StoreLeaseEtcdTest, E13_UbEvidenceIsolatesALiveStore) {
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                  ns_, ManagedDescriptor(kSegment, kInstance)),
+              ErrorCode::OK);
+    const auto lease = GrantLease(60);
+    ASSERT_EQ(Register(kInstance, lease), ErrorCode::OK);
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/true), lease),
+              ErrorCode::OK);
+
+    const auto health = Health();
+    ASSERT_EQ(health.count(kEndpoint), 1u);
+    const auto& evidence = health.at(kEndpoint);
+    EXPECT_GT(evidence.mod_revision, 0);
+    EXPECT_EQ(cvm::EvaluateStoreUbHealth(evidence.report),
+              cvm::UbHealthState::kAllDown);
+
+    // Without evidence a live Store is refused (E1); with it the leader may
+    // isolate.
+    EXPECT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+    ASSERT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_,
+                                                 &evidence),
+              ErrorCode::OK);
+    auto after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_TRUE(after->isolated);
+
+    // Recovery is the existing path: the Store is alive under its own
+    // incarnation, so no evidence is involved.
+    ASSERT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, false, fence_),
+              ErrorCode::OK);
+    after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->isolated);
+}
+
+// ---------------------------------------------------------------------------
+// E14: a heartbeat that lands between the read and the write moves the health
+// key revision, so the isolation transaction fails and the next reconcile
+// round re-judges on the fresh report (design §4.3, no dirty write).
+
+TEST_F(StoreLeaseEtcdTest, E14_UbIsolationFailsWhenTheHeartbeatMoved) {
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                  ns_, ManagedDescriptor(kSegment, kInstance)),
+              ErrorCode::OK);
+    const auto lease = GrantLease(60);
+    ASSERT_EQ(Register(kInstance, lease), ErrorCode::OK);
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/true), lease),
+              ErrorCode::OK);
+    const auto judged = Health().at(kEndpoint);
+
+    // The next heartbeat reports a port back up.
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/false), lease),
+              ErrorCode::OK);
+
+    EXPECT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_,
+                                                 &judged),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+    const auto after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->isolated);
+
+    // The fresh report is healthy, so the next round recovers instead.
+    const auto fresh = Health().at(kEndpoint);
+    EXPECT_GT(fresh.mod_revision, judged.mod_revision);
+    EXPECT_EQ(cvm::EvaluateStoreUbHealth(fresh.report),
+              cvm::UbHealthState::kHealthy);
+}
+
+// ---------------------------------------------------------------------------
+// E15: evidence that does not belong to the descriptor's incarnation, or that
+// was never read from etcd, must not isolate anything.
+
+TEST_F(StoreLeaseEtcdTest, E15_UbEvidenceMustMatchTheDescriptorIncarnation) {
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                  ns_, ManagedDescriptor(kSegment, kInstance)),
+              ErrorCode::OK);
+    const auto lease = GrantLease(60);
+    ASSERT_EQ(Register(kInstance, lease), ErrorCode::OK);
+    ASSERT_EQ(PutHealth(HealthReport(kForeign, /*all_down=*/true), lease),
+              ErrorCode::OK);
+
+    const auto foreign = Health().at(kEndpoint);
+    EXPECT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_,
+                                                 &foreign),
+              ErrorCode::INVALID_PARAMS);
+
+    auto unread = foreign;
+    unread.report.store_instance_id = kInstance;
+    unread.mod_revision = 0;
+    EXPECT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_,
+                                                 &unread),
+              ErrorCode::INVALID_PARAMS);
+
+    const auto after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->isolated);
+}
+
+// ---------------------------------------------------------------------------
+// E16: the leader's health view carries the parsed report and its revision,
+// skips reports it cannot parse, and never mixes health keys into the store
+// registration view (design §1.4).
+
+TEST_F(StoreLeaseEtcdTest, E16_HealthViewSkipsMalformedReports) {
+    constexpr char kOtherEndpoint[] = "127.0.0.1:19009";
+    const auto lease = GrantLease(60);
+    ASSERT_EQ(Register(kInstance, lease), ErrorCode::OK);
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/true), lease),
+              ErrorCode::OK);
+    const auto bad_key = cvm::StoreUbHealthKey(ns_, kOtherEndpoint);
+    const std::string garbage = "{not json";
+    ASSERT_EQ(EtcdHelper::PutWithLease(bad_key.data(), bad_key.size(),
+                                       garbage.data(), garbage.size(), lease),
+              ErrorCode::OK);
+
+    const auto health = Health();
+    EXPECT_EQ(health.size(), 1u);
+    ASSERT_EQ(health.count(kEndpoint), 1u);
+    EXPECT_EQ(health.at(kEndpoint).report.store_instance_id, kInstance);
+    EXPECT_EQ(health.at(kEndpoint).report.ports.size(), 2u);
+
+    // Health keys live beside stores/, never below it.
+    const auto registrations = Registrations();
+    EXPECT_EQ(registrations.size(), 1u);
+    EXPECT_EQ(registrations.count(kEndpoint), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// E17: recovery fences on the health key as well. A heartbeat that landed
+// after the leader read "healthy" fails the transaction, so a store whose
+// ports went down again is not handed back to the submasters; the next round
+// re-judges on the fresh report.
+
+TEST_F(StoreLeaseEtcdTest, E17_RecoveryFencesOnTheHealthKey) {
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                  ns_, ManagedDescriptor(kSegment, kInstance)),
+              ErrorCode::OK);
+    const auto lease = GrantLease(60);
+    ASSERT_EQ(Register(kInstance, lease), ErrorCode::OK);
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/true), lease),
+              ErrorCode::OK);
+    const auto all_down = Health().at(kEndpoint);
+    ASSERT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_,
+                                                 &all_down),
+              ErrorCode::OK);
+
+    // The leader reads a healthy report and decides to recover.
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/false), lease),
+              ErrorCode::OK);
+    const auto healthy = Health().at(kEndpoint);
+    ASSERT_EQ(cvm::EvaluateStoreUbHealth(healthy.report),
+              cvm::UbHealthState::kHealthy);
+
+    // A heartbeat reports every port down again before the write commits.
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/true), lease),
+              ErrorCode::OK);
+    EXPECT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, false, fence_,
+                                                 &healthy),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+    auto after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_TRUE(after->isolated);
+
+    // Re-judging on the fresh report still isolates; the store only comes
+    // back once a report that is not all-down is committed.
+    const auto fresh = Health().at(kEndpoint);
+    EXPECT_EQ(cvm::EvaluateStoreUbHealth(fresh.report),
+              cvm::UbHealthState::kAllDown);
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/false), lease),
+              ErrorCode::OK);
+    const auto recovered = Health().at(kEndpoint);
+    ASSERT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, false, fence_,
+                                                 &recovered),
+              ErrorCode::OK);
+    after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->isolated);
+}
+
+// ---------------------------------------------------------------------------
+// E18: an all-down report can never clear an isolation, whatever the caller
+// asks for.
+
+TEST_F(StoreLeaseEtcdTest, E18_RecoveryRefusesAllDownEvidence) {
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                  ns_, ManagedDescriptor(kSegment, kInstance)),
+              ErrorCode::OK);
+    const auto lease = GrantLease(60);
+    ASSERT_EQ(Register(kInstance, lease), ErrorCode::OK);
+    ASSERT_EQ(PutHealth(HealthReport(kInstance, /*all_down=*/true), lease),
+              ErrorCode::OK);
+    const auto all_down = Health().at(kEndpoint);
+    ASSERT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_,
+                                                 &all_down),
+              ErrorCode::OK);
+
+    EXPECT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, false, fence_,
+                                                 &all_down),
+              ErrorCode::INVALID_PARAMS);
+    const auto after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_TRUE(after->isolated);
 }
 
 }  // namespace

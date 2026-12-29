@@ -29,6 +29,9 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     # objects) reference these, so they are compiled once here.
     cvm/etcd_view_store.cpp
     cvm/cvm_controller.cpp
+    # Store UB health report codec + leader verdict: referenced by the client
+    # reporter and by the leader's lease reconciliation.
+    cvm/store_ub_health.cpp
     cvm/partition_owner_heartbeat.cpp
     cvm/partition_migrator.cpp
     cvm/cvm_http_server.cpp
@@ -148,6 +151,9 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha_metric_manager.cpp)
 
 set(MOONCAKE_STORE_CLIENT_SOURCES
+    ub/ub_port_watcher.cpp
+    ub/ub_xalarm_client.cpp
+    ub/ub_health_reporter.cpp
     common/client_buffer_allocation.cpp
     mmap_arena.cpp
     config/hugepage_config.cpp
@@ -862,6 +868,14 @@ endif()
 if(USE_TENT)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_TENT)
   target_link_libraries(mooncake_store_client_objects PRIVATE tent)
+endif()
+if(STORE_XALARM_FOUND)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE MC_STORE_HAVE_XALARM)
+  target_include_directories(mooncake_store_client_objects
+                             PRIVATE ${XALARM_INCLUDE_DIR})
+  target_link_libraries(mooncake_store_client_objects
+                        PRIVATE ${XALARM_LIBRARY})
 endif()
 
 # Reduced Store library linked by mooncake_master.

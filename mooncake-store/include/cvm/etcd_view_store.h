@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cvm/cvm_types.h"
+#include "cvm/store_ub_health.h"
 #include "etcd_helper.h"
 #include "partition/vsegment_types.h"
 #include "types.h"
@@ -53,9 +54,28 @@ class EtcdViewStore {
     static ErrorCode LoadActiveStoreRegistrations(
         const std::string& cluster_namespace,
         std::map<std::string, std::string>& out);
+    // One range read over store_ub_health/: endpoint -> parsed report plus the
+    // etcd ModRevision it was read at. Reports that fail to parse are skipped
+    // (the leader then treats that endpoint as unreported).
+    static ErrorCode LoadStoreUbHealth(
+        const std::string& cluster_namespace,
+        std::map<std::string, StoreUbHealthEntry>& out);
+    // Flips segments/<id>.isolated under the leader fence.
+    //
+    // Isolating normally requires the Store registration to be gone or to
+    // belong to another incarnation. Pass ub_evidence (the health entry the
+    // leader read) to act on a Store that is still registered:
+    //   * isolate: the entry must be the all-down report the leader judged, and
+    //     the transaction fences on that health key's ModRevision;
+    //   * recover: the entry must not be all-down, and the transaction fences
+    //     on it the same way.
+    // Either way a heartbeat that arrived in the meantime fails the write and
+    // the next reconcile round re-judges. See
+    // store-ub-health-isolation-design.md §4.3.
     static ErrorCode SetSegmentIsolation(
         const std::string& cluster_namespace, const std::string& segment_id,
-        bool isolated, const CvmWriteFence& fence);
+        bool isolated, const CvmWriteFence& fence,
+        const StoreUbHealthEntry* ub_evidence = nullptr);
 
     // ---- Per-master segment mount (snapshot/{id}/segments/{seg}) ----
     static ErrorCode SerializeMountEntry(const MountEntry& entry,

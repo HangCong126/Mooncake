@@ -3,6 +3,7 @@
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "config/replica_selection_config.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cctype>
@@ -15701,6 +15702,27 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     pt_nof_evict.End(0);
 }
 
+// One line per exclusion-set change: at most 8 entries per side, then a
+// "...(+N)" tail, so a large-scale fault cannot explode a single log line.
+// Sorted for a stable, greppable output (the set has no order). Only the
+// etcd-backed watch loop below uses it.
+#ifdef STORE_USE_ETCD
+static std::string FormatIsolationDiff(std::vector<std::string> entries) {
+    constexpr size_t kMaxListed = 8;
+    std::sort(entries.begin(), entries.end());
+    const size_t listed = std::min(entries.size(), kMaxListed);
+    std::string out;
+    for (size_t i = 0; i < listed; ++i) {
+        if (i > 0) out += ',';
+        out += entries[i];
+    }
+    if (entries.size() > listed) {
+        out += "...(+" + std::to_string(entries.size() - listed) + ")";
+    }
+    return out;
+}
+#endif
+
 void MasterService::StoreIsolationWatchLoop() {
 #ifdef STORE_USE_ETCD
     const auto prefix = cvm::SegmentNeutralEntityPrefix(cluster_id_);
@@ -15743,9 +15765,34 @@ void MasterService::StoreIsolationWatchLoop() {
                     isolated.insert(descriptor.segment_name);
             }
         }
+        std::vector<std::string> added;
+        std::vector<std::string> removed;
         {
             std::unique_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
+            // Diff against the previous set before the move so "the exclusion
+            // took effect" is observable; the log itself is emitted outside
+            // the lock.
+            for (const auto& entry : isolated) {
+                if (!store_isolated_endpoints_.count(entry)) {
+                    added.push_back(entry);
+                }
+            }
+            for (const auto& entry : store_isolated_endpoints_) {
+                if (!isolated.count(entry)) {
+                    removed.push_back(entry);
+                }
+            }
             store_isolated_endpoints_ = std::move(isolated);
+        }
+        if (!added.empty() || !removed.empty()) {
+            // Edge log: entries are segment ids / endpoints / segment names as
+            // the exclusion set holds them, printed as-is for troubleshooting.
+            LOG(WARNING) << "event=store_isolation_view_changed added="
+                         << added.size() << " removed=" << removed.size()
+                         << " added_list="
+                         << FormatIsolationDiff(std::move(added))
+                         << " removed_list="
+                         << FormatIsolationDiff(std::move(removed));
         }
 #ifdef USE_NOF
         std::vector<MountedNoFSegmentSnapshot> mounted_nof;
@@ -15758,7 +15805,11 @@ void MasterService::StoreIsolationWatchLoop() {
                     return entry.segment_id == id && entry.isolated;
                 });
             if (descriptor != descriptors.end())
-                TryUnmountNoFSegmentByHeartbeat(snapshot, "store_lease_expired");
+                // Neutral reason: this unmount is driven by the leader's
+                // isolation flag, which may come from a lost lease or from an
+                // all-down UB report. The precise cause is in the leader's
+                // "reason=" log line.
+                TryUnmountNoFSegmentByHeartbeat(snapshot, "store_isolated");
         }
 #endif
         if (!store_isolation_running_.load()) break;
