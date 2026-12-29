@@ -19,6 +19,14 @@ struct WorkProgress {
 };
 
 // One local listener per SubMaster process. Disabled when no socket is set.
+enum class CvmReadiness {
+    kStarting,
+    kEtcdUnavailable,
+    kLeaseUnsafe,
+    kReconciling,
+    kReady,
+};
+
 class HealthSocket {
    public:
     HealthSocket() = default;
@@ -31,6 +39,7 @@ class HealthSocket {
                                  std::shared_ptr<WorkProgress> progress = {});
     static void ReportCvm(bool leader, int64_t registration_revision);
     static void ReportCvmProgress();
+    static void ReportCvmReadiness(CvmReadiness readiness);
     static void ReportEtcd(bool reachable);
     static void ReportReplay();
 

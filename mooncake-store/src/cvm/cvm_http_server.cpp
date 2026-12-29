@@ -1,6 +1,7 @@
 #include "cvm/cvm_http_server.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -38,39 +39,23 @@ const char* PartitionStateName(int32_t state) {
     }
 }
 
-// 纯数字解析 string_view → uint32（拒负号/溢出/空），HTTP 查询参数安全。
-bool ParseUintParam(const std::string_view& sv, uint32_t& out) {
-    if (sv.empty() || sv.size() > 10) {
-        return false;
-    }
-    uint64_t value = 0;
-    for (const char c : sv) {
-        if (c < '0' || c > '9') {
-            return false;
-        }
-        value = value * 10 + static_cast<uint64_t>(c - '0');
-    }
-    if (value > UINT32_MAX) {
-        return false;
-    }
-    out = static_cast<uint32_t>(value);
+template <typename UInt>
+bool ParseUnsigned(std::string_view input, UInt& out) {
+    if (input.empty()) return false;
+    UInt parsed{};
+    const auto end = input.data() + input.size();
+    const auto result = std::from_chars(input.data(), end, parsed);
+    if (result.ec != std::errc{} || result.ptr != end) return false;
+    out = parsed;
     return true;
 }
 
-// 同上，uint64 变体（配额参数 stripe_size/member_extent_size 等用）。
-bool ParseUint64Param(const std::string_view& sv, uint64_t& out) {
-    if (sv.empty() || sv.size() > 20) {
-        return false;
-    }
-    uint64_t value = 0;
-    for (const char c : sv) {
-        if (c < '0' || c > '9') {
-            return false;
-        }
-        value = value * 10 + static_cast<uint64_t>(c - '0');
-    }
-    out = value;
-    return true;
+bool ParseUintParam(const std::string_view& value, uint32_t& out) {
+    return value.size() <= 10 && ParseUnsigned(value, out);
+}
+
+bool ParseUint64Param(const std::string_view& value, uint64_t& out) {
+    return value.size() <= 20 && ParseUnsigned(value, out);
 }
 
 // 小数十进制解析 string_view → double（[0,1) 比率参数用，拒多余字符）。
@@ -127,11 +112,55 @@ std::string JsonEscape(const std::string& in) {
 
 CvmHttpServer::CvmHttpServer(Config config)
     : config_(std::move(config)),
-      server_(std::make_unique<coro_http::coro_http_server>(4, config_.port)) {
+      server_(std::make_unique<coro_http::coro_http_server>(
+          4, config_.port, config_.host)) {
+    if (const char* token = std::getenv("MOONCAKE_CVM_ADMIN_TOKEN"); token) {
+        admin_token_ = token;
+    }
     InitRoutes();
 }
 
 CvmHttpServer::~CvmHttpServer() { Stop(); }
+
+bool CvmHttpServer::AuthorizeWrite(
+    coro_http::coro_http_request& request,
+    coro_http::coro_http_response& response, const char* operation) const {
+    // An unproxied loopback listener trusts local administrators. Remote
+    // listeners and proxied deployments should require an explicit token.
+    bool allowed = false;
+    if (admin_token_.empty()) {
+        allowed = (config_.host == "127.0.0.1" || config_.host == "::1") &&
+                  request.get_header_value("Forwarded").empty() &&
+                  request.get_header_value("X-Forwarded-For").empty() &&
+                  request.get_header_value("Origin").empty();
+    } else {
+        auto supplied = request.get_header_value("Authorization");
+        constexpr std::string_view scheme = "Bearer ";
+        if (supplied.starts_with(scheme)) {
+            supplied.remove_prefix(scheme.size());
+            if (supplied.size() == admin_token_.size()) {
+                unsigned char difference = 0;
+                for (size_t i = 0; i < supplied.size(); ++i) {
+                    difference |= static_cast<unsigned char>(supplied[i]) ^
+                                  static_cast<unsigned char>(admin_token_[i]);
+                }
+                allowed = difference == 0;
+            }
+        }
+    }
+    if (!allowed) {
+        LOG_EVERY_N(WARNING, 20)
+            << "event=cvm_http_write_denied namespace=" << config_.cluster_namespace
+            << " operation=" << operation;
+        response.set_status_and_content(coro_http::status_type::forbidden,
+                                        "CVM write authorization required");
+        return false;
+    }
+    LOG(INFO) << "event=cvm_http_write_authorized namespace="
+              << config_.cluster_namespace << " operation=" << operation
+              << " auth=" << (admin_token_.empty() ? "loopback" : "bearer");
+    return true;
+}
 
 void CvmHttpServer::InitRoutes() {
     using namespace coro_http;
@@ -154,6 +183,20 @@ void CvmHttpServer::InitRoutes() {
         "/health", [](coro_http_request& req, coro_http_response& resp) {
             (void)req;
             resp.set_status_and_content(status_type::ok, "OK");
+        });
+
+    server_->set_http_handler<GET>(
+        "/readiness", [this](coro_http_request&, coro_http_response& resp) {
+            const bool ready = config_.can_serve && config_.can_serve();
+            Json::Value result(Json::objectValue);
+            result["ready"] = ready;
+            result["leader"] = config_.is_leader && config_.is_leader();
+            Json::StreamWriterBuilder builder;
+            builder["indentation"] = "";
+            resp.add_header("Content-Type", "application/json");
+            resp.set_status_and_content(
+                ready ? status_type::ok : status_type::service_unavailable,
+                Json::writeString(builder, result));
         });
 
     const auto partition_assignments = [this](coro_http_request&,
@@ -179,6 +222,7 @@ void CvmHttpServer::InitRoutes() {
     server_->set_http_handler<POST>(
         "/reshard",
         [this](coro_http_request& req, coro_http_response& resp) {
+            if (!AuthorizeWrite(req, resp, "reshard")) return;
             uint32_t partition_id = 0;
             auto partition_id_arg = req.get_query_value("partition_id");
             if (!config_.fixed_partitions && partition_id_arg.empty()) {
@@ -241,6 +285,7 @@ void CvmHttpServer::InitRoutes() {
     server_->set_http_handler<POST>(
         "/reshard/batch",
         [this, write_status](coro_http_request& req, coro_http_response& resp) {
+            if (!AuthorizeWrite(req, resp, "reshard_batch")) return;
             const std::string_view body = req.get_body();
             Json::Value root;
             Json::CharReaderBuilder builder;
@@ -291,11 +336,21 @@ void CvmHttpServer::InitRoutes() {
                 builder["indentation"] = "";
                 resp.add_header("Content-Type", "application/json");
                 resp.add_header("X-Mooncake-Rebalance-Status", preview.status);
+                if (req.get_query_value("format") == "v2") {
+                    Json::Value versioned(Json::objectValue);
+                    versioned["status"] = preview.status;
+                    versioned["leader"] = config_.is_leader && config_.is_leader();
+                    versioned["moves"] = std::move(result);
+                    result = std::move(versioned);
+                }
                 resp.set_status_and_content(status_type::ok,
                                             Json::writeString(builder, result));
                 return;
             }
+            if (!AuthorizeWrite(req, resp, "rebalance")) return;
             write_status(resp, UpdateControl([](RebalanceControl& control) {
+                             if (control.request_seq == UINT64_MAX)
+                                 return ErrorCode::INVALID_PARAMS;
                              ++control.request_seq;
                              return ErrorCode::OK;
                          }));
@@ -303,8 +358,11 @@ void CvmHttpServer::InitRoutes() {
     for (const bool paused : {true, false}) {
         server_->set_http_handler<POST>(
             paused ? "/rebalance/pause" : "/rebalance/resume",
-            [this, write_status, paused](coro_http_request&,
+            [this, write_status, paused](coro_http_request& req,
                                          coro_http_response& resp) {
+                if (!AuthorizeWrite(req, resp,
+                                    paused ? "rebalance_pause" : "rebalance_resume"))
+                    return;
                 write_status(resp,
                              UpdateControl([&](RebalanceControl& control) {
                                  control.paused = paused;
@@ -315,6 +373,7 @@ void CvmHttpServer::InitRoutes() {
     server_->set_http_handler<POST>(
         "/partition/:pid/pin",
         [this, write_status](coro_http_request& req, coro_http_response& resp) {
+            if (!AuthorizeWrite(req, resp, "partition_pin")) return;
             uint32_t partition_id = 0;
             const auto pid = req.params_.find("pid");
             if (pid == req.params_.end() ||
@@ -329,6 +388,48 @@ void CvmHttpServer::InitRoutes() {
                              true));
         });
 
+    for (const bool unpin : {true, false}) {
+        server_->set_http_handler<POST>(
+            unpin ? "/partition/:pid/unpin" : "/partition/:pid/cancel",
+            [this, unpin, write_status](coro_http_request& req,
+                                        coro_http_response& resp) {
+                if (!AuthorizeWrite(req, resp, unpin ? "partition_unpin"
+                                                     : "partition_cancel"))
+                    return;
+                const auto pid = req.params_.find("pid");
+                const auto target = req.get_query_value("target");
+                uint32_t partition_id = 0;
+                uint64_t expected = 0;
+                const auto limit = config_.fixed_partitions ? kPartitionCount
+                                                            : kLegacyHashPartitionCount;
+                if (pid == req.params_.end() ||
+                    !ParseUintParam(pid->second, partition_id) ||
+                    partition_id >= limit || target.empty() ||
+                    !ParseUint64Param(req.get_query_value("request_seq"), expected)) {
+                    return write_status(resp, ErrorCode::INVALID_PARAMS);
+                }
+                const auto result = UpdateControl([&](RebalanceControl& control) {
+                    if (control.request_seq != expected || expected == UINT64_MAX)
+                        return ErrorCode::ETCD_TRANSACTION_FAIL;
+                    auto& entries = unpin ? control.pinned : control.manual_queue;
+                    const auto found = std::find_if(entries.begin(), entries.end(),
+                        [&](const auto& entry) {
+                            return entry.partition_id == partition_id &&
+                                   entry.target_id == target;
+                        });
+                    if (found == entries.end()) return ErrorCode::ETCD_KEY_NOT_EXIST;
+                    entries.erase(found);
+                    ++control.request_seq;
+                    return ErrorCode::OK;
+                });
+                LOG(INFO) << "event=cvm_rebalance_control_update operation="
+                          << (unpin ? "unpin" : "cancel")
+                          << " partition_id=" << partition_id
+                          << " request_seq=" << expected << " result=" << result;
+                write_status(resp, result);
+            });
+    }
+
     // 管理员在线规划并发布 vsegment 配额（等价 planner CLI 的自动发现 +
     // --publish；etcd/namespace 用本 master 配置，无需调用方传）：
     //   POST /vsegment_quota?member_count=2&stripe_size=65536
@@ -339,6 +440,7 @@ void CvmHttpServer::InitRoutes() {
     server_->set_http_handler<POST>(
         "/vsegment_quota",
         [this](coro_http_request& req, coro_http_response& resp) {
+            if (!AuthorizeWrite(req, resp, "vsegment_quota")) return;
             vsegment::VSegmentUserPolicy policy;
             uint64_t max_bytes = vsegment::kDefaultQuotaMaxEtcdValueBytes;
             std::string json;
@@ -415,9 +517,14 @@ ErrorCode CvmHttpServer::Start() {
                    << config_.port;
         return ErrorCode::RPC_FAIL;
     }
+    if (server_->port() == 0 ||
+        (config_.port != 0 && server_->port() != config_.port)) {
+        server_->stop();
+        return ErrorCode::RPC_FAIL;
+    }
     running_.store(true);
     LOG(INFO) << "CvmHttpServer started on " << config_.host << ":"
-              << config_.port;
+              << server_->port();
     return ErrorCode::OK;
 }
 
@@ -530,15 +637,9 @@ std::string CvmHttpServer::GetPartitionAssignmentsJson() const {
     // state/epoch）+ 进行中的迁移意图。全部只读 etcd，可打向任意 master。
     PartitionLayout meta;
     ViewVersionId version = 0;
-    ErrorCode err = EtcdViewStore::LoadClusterMeta(
-        config_.cluster_namespace, meta, version);
-    if (err != ErrorCode::OK ||
-        meta.fixed_partitions() != config_.fixed_partitions) {
-        LOG(WARNING)
-            << "CvmHttpServer could not read the configured partition layout: "
-            << err;
-        return "";
-    }
+    if (!config_.fixed_partitions &&
+        EtcdViewStore::LoadClusterMeta(config_.cluster_namespace, meta, version) !=
+            ErrorCode::OK) return "";
 
     std::vector<PartitionAssign> assigns;
     if (EtcdViewStore::LoadAllPartitionAssigns(
@@ -595,6 +696,7 @@ std::string CvmHttpServer::GetPartitionAssignmentsJson() const {
     }
     root["rebalance_paused"] = control.paused;
     root["queued_migrations"] = Json::UInt64(control.manual_queue.size());
+    root["request_seq"] = Json::UInt64(control.request_seq);
 
     Json::Value assignment_entries(Json::arrayValue);
     for (const auto& a : assigns) {
@@ -716,6 +818,8 @@ ErrorCode CvmHttpServer::QueueMigrations(
         return ErrorCode::OK;
     }
     return UpdateControl([&](RebalanceControl& control) {
+        if (control.request_seq == UINT64_MAX) return ErrorCode::INVALID_PARAMS;
+        const auto original = control;
         for (const auto& request : pending) {
             const auto existing =
                 std::find_if(control.manual_queue.begin(),
@@ -743,6 +847,17 @@ ErrorCode CvmHttpServer::QueueMigrations(
                 return current.partition_id == requests.front().partition_id;
             });
             control.pinned.push_back(requests.front());
+        }
+        const auto equal_pins = [](const auto& left, const auto& right) {
+            return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                [](const auto& a, const auto& b) {
+                    return a.partition_id == b.partition_id &&
+                           a.target_id == b.target_id && a.force == b.force;
+                });
+        };
+        if (!equal_pins(control.manual_queue, original.manual_queue) ||
+            !equal_pins(control.pinned, original.pinned)) {
+            ++control.request_seq;
         }
         return ErrorCode::OK;
     });

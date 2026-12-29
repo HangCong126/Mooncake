@@ -18,10 +18,18 @@
 
 #include <algorithm>
 #include <charconv>
+#include <fstream>
 #include <thread>
+#include <unistd.h>
 
 #include <glog/logging.h>
+#if __has_include(<jsoncpp/json/json.h>)
+#include <jsoncpp/json/json.h>
+#else
+#include <json/json.h>
+#endif
 
+#include "cluster/subprocess.h"
 #include "cluster/test_port_allocator.h"
 #include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
@@ -196,6 +204,64 @@ std::string SubmasterTestBase::NewKeyOnPartition(uint32_t partition_id) {
 }
 
 // ---- CVM view in etcd ------------------------------------------------------
+
+std::string SubmasterTestBase::FindEtcdctl() const {
+    const auto& etcd = cluster().EtcdBin();
+    const auto slash = etcd.find_last_of('/');
+    if (slash != std::string::npos) {
+        const auto sibling = etcd.substr(0, slash + 1) + "etcdctl";
+        if (::access(sibling.c_str(), X_OK) == 0) {
+            return sibling;
+        }
+    }
+    return SubmasterCluster::FindBinary("", "MOONCAKE_ETCDCTL_BIN", "etcdctl");
+}
+
+void SubmasterTestBase::ReadLeaseAt(const std::string& key,
+                                   EtcdRevisionId revision, EtcdLeaseId& lease) {
+    const auto path = cluster().rootDir() + "/logs/etcdctl-lease.log";
+    Subprocess::Spec spec{FindEtcdctl(),
+                          {"--endpoints=" + cluster().EtcdEndpoints(),
+                           "--write-out=json", "get", key,
+                           "--rev=" + std::to_string(revision)},
+                          {}, path};
+    Subprocess proc(std::move(spec));
+    std::string error;
+    ASSERT_TRUE(proc.Start(error)) << error;
+    const auto status = proc.WaitExit(10000);
+    ASSERT_TRUE(status);
+    ASSERT_EQ(*status, 0);
+    Json::CharReaderBuilder builder;
+    Json::Value result;
+    std::ifstream stream(path);
+    ASSERT_TRUE(Json::parseFromStream(builder, stream, &result, &error)) << error;
+    ASSERT_EQ(result["kvs"].size(), 1u) << key;
+    const auto& reported = result["kvs"][0]["lease"];
+    if (reported.isInt64()) {
+        lease = reported.asInt64();
+    } else {
+        const auto value = reported.asString();
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
+                                            lease);
+        ASSERT_TRUE(parsed.ec == std::errc{} &&
+                    parsed.ptr == value.data() + value.size()) << key;
+    }
+}
+
+bool SubmasterTestBase::CompactEtcd(EtcdRevisionId revision) {
+    const auto etcdctl = FindEtcdctl();
+    if (etcdctl.empty()) return false;
+    Subprocess proc({etcdctl, {"--endpoints=" + cluster().EtcdEndpoints(),
+                               "compact", std::to_string(revision)},
+                     {}, cluster().rootDir() + "/logs/etcdctl.log"});
+    std::string error;
+    if (!proc.Start(error)) {
+        LOG(WARNING) << "cannot start etcdctl: " << error;
+        return false;
+    }
+    const auto status = proc.WaitExit(30000);
+    return status && *status == 0;
+}
 
 std::string SubmasterTestBase::EtcdGet(const std::string &key, bool *found) {
     std::string value;

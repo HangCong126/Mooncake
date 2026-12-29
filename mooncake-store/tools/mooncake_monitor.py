@@ -26,6 +26,7 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 LOG = logging.getLogger("mooncake-monitor")
 STOP = False
 MAX_FRAME = 4096
+MAX_PENDING_STATE_BYTES = 16384
 
 
 def stop(_signum, _frame):
@@ -55,6 +56,43 @@ def read_state(path, default=None):
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
+
+
+def read_pending_isolation(path):
+    try:
+        with path.open("rb") as stream:
+            payload = stream.read(MAX_PENDING_STATE_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    if len(payload) > MAX_PENDING_STATE_BYTES:
+        raise ValueError("pending isolation is too large")
+    pending = json.loads(payload)
+    if not isinstance(pending, dict) or not isinstance(pending.get("identity"), dict):
+        raise ValueError("invalid pending isolation state")
+    record = pending["identity"]
+    if (
+        type(pending.get("generation")) is not int or pending["generation"] <= 0
+        or type(pending.get("pid")) is not int or pending["pid"] <= 1
+        or pending["pid"] != record.get("pid")
+        or type(record.get("ticks")) is not int
+        or pending.get("start_id") != record.get("start_id")
+        or type(pending.get("was_stopped")) is not bool
+    ):
+        raise ValueError("invalid pending isolation identity")
+    for value, limit in (
+        (pending.get("start_id"), 256), (pending.get("event"), 128),
+        (pending.get("revision"), 32), (record.get("boot"), 128),
+        (record.get("executable"), 4096),
+    ):
+        if not isinstance(value, str) or not value or len(value) > limit:
+            raise ValueError("invalid pending isolation field")
+    if not pending["revision"].isascii() or not pending["revision"].isdecimal():
+        raise ValueError("invalid pending isolation revision")
+    if pending.get("phase", "prepared") not in (
+        "prepared", "compare-retry", "outcome-unknown"
+    ):
+        raise ValueError("invalid pending isolation phase")
+    return pending
 
 
 @contextlib.contextmanager
@@ -246,14 +284,22 @@ class Admission:
     def __init__(self, etcd, config):
         self.etcd = etcd
         root = f"/cvm/{config['cluster_id']}/"
-        self.member_prefix = root + "masters/"
+        self.member_prefix = root + "submasters/"
         self.partition_prefix = root + "partitions/"
-        self.member = self.member_prefix + config["master_id"]
+        self.master_id = config["master_id"]
+        self.member = self.member_prefix + self.master_id + "/registration"
         self.record = root + "watchdog/admissions/" + config["master_id"]
         self.budget = root + "watchdog/isolation_revision"
         self.events = root + "watchdog/events/"
         self.next_handoff_check = 0
         self.min_hosts = config.get("minimum_surviving_hosts", 3)
+
+    def registrations(self):
+        for row in self.etcd.members(self.member_prefix):
+            leaf = unb64(row["key"]).removeprefix(self.member_prefix)
+            master, sep, name = leaf.partition("/")
+            if master and sep and name == "registration":
+                yield row
 
     def status(self):
         return decoded(self.etcd.get(self.record))
@@ -281,15 +327,18 @@ class Admission:
             return False
         if now < self.next_handoff_check:
             return True
-        if not self.etcd.members(self.member_prefix):
+        if not any(self.registrations()):
             return False
-        master_id = self.member.removeprefix(self.member_prefix)
-        if any(
-            decoded(row)["primary_id"] == master_id
-            for row in self.etcd.members(self.partition_prefix)
-        ):
-            self.next_handoff_check = now + 5
-            return True
+        for row in self.etcd.members(self.partition_prefix):
+            key = unb64(row["key"]).removeprefix(self.partition_prefix)
+            partition, sep, name = key.partition("/")
+            if (not sep or name != "assignment" or len(partition) != 4
+                    or not partition.isascii() or not partition.isdecimal()
+                    or int(partition) >= 1024):
+                continue
+            if decoded(row)["primary_id"] == self.master_id:
+                self.next_handoff_check = now + 5
+                return True
         return False
 
     def bind_launch(self, pid, start_id):
@@ -355,7 +404,7 @@ class Admission:
         # A launch that never registered does not remove serving capacity.
         if not exited and record["state"] == "Allowed":
             budget = self.etcd.get(self.budget)
-            rows = self.etcd.members(self.member_prefix)
+            rows = self.registrations()
             current_host = pending.get("host")
             hosts = {}
             for peer in rows:
@@ -364,6 +413,8 @@ class Admission:
                 if key != self.member and host and host != current_host:
                     hosts.setdefault(host, peer)
             if len(hosts) < self.min_hosts:
+                LOG.warning("isolation host budget surviving=%d required=%d",
+                            len(hosts), self.min_hosts)
                 return "budget"
             conditions.append(compare(self.budget, budget))
             conditions.extend(
@@ -414,8 +465,18 @@ def probe(path, expected_pid, timeout):
         if not 1 <= size <= MAX_FRAME:
             raise OSError("invalid health frame")
         reply = json.loads(receive_exact(sock, size, deadline))
-        if reply["version"] != 1 or reply["nonce"] != nonce or reply["pid"] != pid:
-            raise OSError("health reply identity mismatch")
+        if (
+            not isinstance(reply, dict)
+            or reply.get("version") != 1
+            or reply.get("nonce") != nonce
+            or reply.get("pid") != pid
+        ):
+            raise ValueError("health reply identity mismatch")
+        for key in ("etcd_reachable", "leader", "business_expected", "running"):
+            if type(reply.get(key)) is not bool:
+                raise ValueError("invalid health field " + key)
+        if type(reply.get("registration")) is not int:
+            raise ValueError("invalid health registration")
         return reply
 
 
@@ -440,6 +501,8 @@ class Observation:
         self.last = now
         fault = None
         if reply:
+            # This latch tracks completion of initial registration only.
+            # Readiness is reported independently and can fall after startup.
             self.ready = self.ready or bool(reply["registration"])
             for key in ("business", "cvm", "replay", "completed"):
                 if key in reply and reply[key] != self.progress.get(key):
@@ -461,10 +524,18 @@ class Observation:
                 fault = "business-stalled"
             elif self.ready and stalled("replay"):
                 fault = "replay-stalled"
+            elif self.ready and reply.get("control_ready") is False:
+                state = reply.get("control_state", "unknown")
+                fault = (
+                    "control-" + state if state in ("lease-unsafe", "reconciling")
+                    else "control-not-ready"
+                )
         else:
             fault = "frozen" if frozen else "socket-unavailable"
 
         if fault is None:
+            # A brief recovery does not discard prior evidence for the same
+            # fault. Three healthy samples clear the confirmation window.
             self.successes += 1
             if self.successes >= 3:
                 self.fault, self.first, self.failures = None, None, 0
@@ -626,6 +697,10 @@ class Supervisor:
         if not self.admission.bind_launch(record["pid"], record["start_id"]):
             raise RuntimeError("SubMaster launch no longer has the expected admission")
         os.environ["MOONCAKE_SUBMASTER_START_ID"] = record["start_id"]
+        record["exec_requested"] = time.monotonic()
+        atomic_write(self.directory / "master.json", record)
+        LOG.info("master launch admission complete pid=%d pre_exec_seconds=%.3f",
+                 record["pid"], record["exec_requested"] - record["launched"])
         # The master holds this lock for its entire lifetime.
         os.set_inheritable(fd, True)
         os.environ["MOONCAKE_SUBMASTER_MASTER_LOCK_FD"] = str(fd)
@@ -685,14 +760,19 @@ class Supervisor:
 
     def isolate(self, record, reply, reason=None):
         path = self.directory / "pending-isolation.json"
-        pending = read_state(path)
+        pending = read_pending_isolation(path)
+        if pending:
+            # Reconcile the original launch even if master.json now describes
+            # another process. Never apply an old action to that new launch.
+            record = pending["identity"]
         with checked_pidfd(record) as fd:
             if fd is None:
                 if pending:
-                    path.unlink(missing_ok=True)
-                return
-            if pending and pending["identity"] != record:
-                path.unlink(missing_ok=True)
+                    result = self.admission.fence(pending, exited=True)
+                    if result in ("confirmed", "replaced"):
+                        path.unlink(missing_ok=True)
+                    else:
+                        self.report("isolation-exited-" + result, False, time.monotonic())
                 return
             if not pending:
                 admission = self.admission.status()
@@ -717,6 +797,8 @@ class Supervisor:
                     "revision": member["create_revision"] if member else "0",
                     "host": self.admission.host(decoded(member)),
                     "was_stopped": paused_threads(record["pid"]),
+                    "started_at": time.monotonic(),
+                    "phase": "prepared",
                     "reason": reason,
                     "event": secrets.token_hex(16),
                 }
@@ -726,6 +808,12 @@ class Supervisor:
                     return
                 atomic_write(path, pending)
 
+            started_at = pending.get("started_at", time.monotonic())
+            if isinstance(started_at, (float, int)) and pending["identity"].get("boot") == BOOT_ID:
+                pending_seconds = time.monotonic() - started_at
+                if pending_seconds >= max(30, self.startup_timeout):
+                    self.report("isolation-pending-" + pending.get("phase", "unknown"),
+                                False, time.monotonic())
             # Prevent already-admitted RPCs from continuing between cluster
             # fencing and process exit. A D-state task is left for manual
             # handling when the entire process cannot be quiesced.
@@ -736,13 +824,21 @@ class Supervisor:
             if not paused_threads(record["pid"]):
                 self.report("process-still-running-after-stop", False, time.monotonic())
                 return
-            result = self.admission.fence(pending, exited=False)
+            try:
+                result = self.admission.fence(pending, exited=False)
+            except (OSError, ValueError, KeyError):
+                if pending.get("phase") != "outcome-unknown":
+                    atomic_write(path, {**pending, "phase": "outcome-unknown"})
+                raise
+            now = time.monotonic()
             LOG.warning(
-                "event=%s generation=%s isolation=%s",
-                pending["event"],
-                pending["generation"],
-                result,
+                "event=%s generation=%s isolation=%s was_stopped=%s elapsed_seconds=%.1f",
+                pending["event"], pending["generation"], result,
+                pending["was_stopped"],
+                max(0.0, now - started_at) if isinstance(started_at, (int, float)) else 0.0,
             )
+            if result == "retry" and pending.get("phase") != "compare-retry":
+                atomic_write(path, {**pending, "phase": "compare-retry"})
             if result == "confirmed":
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
                 path.unlink(missing_ok=True)
@@ -757,6 +853,7 @@ class Supervisor:
                     and admission.get("start_id") == pending["start_id"]
                 ):
                     signal.pidfd_send_signal(fd, signal.SIGCONT)
+                    LOG.info("event=%s isolation-resumed reason=%s", pending["event"], result)
                 path.unlink(missing_ok=True)
 
     def watchdog(self):
@@ -775,6 +872,16 @@ class Supervisor:
             try:
                 self.record_activity("watchdog", start)
                 record = read_state(self.directory / "master.json")
+                if record is not None and (
+                    not isinstance(record, dict)
+                    or type(record.get("pid")) is not int
+                    or type(record.get("ticks")) is not int
+                    or type(record.get("launched")) not in (int, float)
+                    or type(record.get("exec_requested", 0)) not in (int, float)
+                    or not isinstance(record.get("boot"), str)
+                    or not isinstance(record.get("executable"), str)
+                ):
+                    raise ValueError("invalid master process state")
                 pending = (self.directory / "pending-isolation.json").exists()
                 if pending and self.automatic:
                     self.isolate(record, None)
@@ -782,17 +889,24 @@ class Supervisor:
                     self.request_start(budget, start)
                 else:
                     reply = None
+                    invalid_reply = False
                     try:
                         reply = probe(
                             self.socket, record["pid"] if record else None, self.timeout
                         )
-                    except (OSError, ValueError, KeyError):
+                    except (ValueError, KeyError):
+                        invalid_reply = True
+                    except OSError:
                         pass
-                    frozen = matches(record) and paused_threads(record["pid"])
+                    frozen = (not invalid_reply and matches(record)
+                              and paused_threads(record["pid"]))
                     fault, confirmed = self.observation.update(
                         start, record, reply, frozen
                     )
-                    if (
+                    if invalid_reply:
+                        fault, confirmed = "invalid-health-reply", False
+                        self.report(fault, confirmed, start)
+                    elif (
                         record
                         and not self.observation.ready
                         and start - record["launched"] >= self.startup_timeout
@@ -801,11 +915,24 @@ class Supervisor:
                         # Prove the dependency is reachable and this launch is
                         # still in startup before restarting it.
                         startup = self.admission.status() if self.admission else {}
-                        confirmed = confirmed or (
-                            startup.get("state") == "Starting"
-                            and self.observation.failures >= 3
+                        startup_unresponsive = reply is None
+                        confirmed = startup_unresponsive and (
+                            confirmed or (
+                                startup.get("state") == "Starting"
+                                and startup.get("pid") == record["pid"]
+                                and startup.get("start_id") == record.get("start_id")
+                                and self.observation.failures >= 3
+                            )
                         )
-                        self.report("startup-no-response", confirmed, start)
+                        fault = ("startup-no-response" if startup_unresponsive
+                                 else "startup-responsive-unregistered")
+                        if (fault, confirmed) != self.last_report[0]:
+                            LOG.warning(
+                                "startup pid=%d total_seconds=%.1f post_exec_request_seconds=%.1f",
+                                record["pid"], start - record["launched"],
+                                start - record.get("exec_requested", record["launched"]),
+                            )
+                        self.report(fault, confirmed, start)
                     elif fault and self.observation.failures >= 3:
                         self.report(fault, confirmed, start)
                     if (
@@ -820,9 +947,33 @@ class Supervisor:
             jitter = self.interval * (secrets.randbelow(20) / 100 - 0.1)
             time.sleep(max(0.0, self.interval + jitter - (time.monotonic() - start)))
 
+    def preflight(self):
+        if not self.config.get("etcd_endpoints"):
+            LOG.info("mode=observe capacity=unknown no_etcd_endpoints")
+            return
+        admission = Admission(Etcd(self.config["etcd_endpoints"]), self.config)
+        rows = list(admission.registrations())
+        local = next((decoded(row) for row in rows
+                      if unb64(row["key"]) == admission.member), {})
+        local_host = admission.host(local) or self.config.get("host_id")
+        peers = {admission.host(decoded(row)) for row in rows
+                 if unb64(row["key"]) != admission.member}
+        peers.discard("")
+        peers.discard(None)
+        if local_host:
+            peers.discard(local_host)
+        LOG.info("mode=%s local_host=%s surviving_hosts=%d required_hosts=%d isolation=%s",
+                 self.config.get("mode", "observe"), local_host or "unknown",
+                 len(peers), admission.min_hosts,
+                 "unknown" if not local_host else
+                 "available" if len(peers) >= admission.min_hosts else "budget-blocked")
+
     def set_stopped(self):
         with lock(self.directory / "launch.lock", blocking=True):
             atomic_write(self.directory / "Stopped", True)
+            if (self.directory / "pending-isolation.json").exists():
+                LOG.warning("maintenance requested while isolation is pending; "
+                            "resolve the saved transaction before touching the master")
 
     def set_running(self):
         with lock(self.directory / "launch.lock", blocking=True):
@@ -835,6 +986,7 @@ def main():
     parser.add_argument("--config", required=True)
     modes = parser.add_mutually_exclusive_group(required=True)
     for mode in (
+        "preflight",
         "ensure-running",
         "monitor",
         "watchdog",
@@ -852,6 +1004,7 @@ def main():
     try:
         supervisor = Supervisor(args.config)
         for mode in (
+            "preflight",
             "ensure_running",
             "monitor",
             "watchdog",

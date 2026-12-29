@@ -648,11 +648,14 @@ TEST_F(RouteRefreshTest,
     }
     EXPECT_TRUE(cvm::SameRouteContent(table, decoded));
 
-    // The client indexes the sparse array by partition id: a key of a listed
-    // partition resolves to the inlined owner address, a key of an unlisted
-    // partition has no owner.
+    // The codec can represent a sparse table, but the client only installs
+    // a complete fixed view.
     MasterClient client(generate_uuid());
-    ASSERT_EQ(client.ApplyRouteTable(raw, 200), ErrorCode::OK);
+    EXPECT_EQ(client.ApplyRouteTable(raw, 200), ErrorCode::INVALID_VERSION);
+    auto complete = FixedTable("127.0.0.1:12001");
+    for (const auto& entry : table.entries)
+        complete.entries[entry.partition_id] = entry;
+    ASSERT_EQ(client.ApplyRouteTable(Serialize(complete), 200), ErrorCode::OK);
     EXPECT_EQ(client.RouteRevision(), 200);
     const auto owner_of = [&](uint32_t partition_id) {
         const auto key = KeyOfPartition(partition_id);
@@ -662,7 +665,7 @@ TEST_F(RouteRefreshTest,
     EXPECT_EQ(owner_of(0), std::optional<std::string>("127.0.0.1:12001"));
     EXPECT_EQ(owner_of(511), std::optional<std::string>("127.0.0.1:12002"));
     EXPECT_EQ(owner_of(1023), std::optional<std::string>("127.0.0.1:12003"));
-    EXPECT_FALSE(owner_of(1).has_value());
+    EXPECT_EQ(owner_of(1), std::optional<std::string>("127.0.0.1:12001"));
     // The migration target is part of the address set as well.
     EXPECT_EQ(AddressSet(client),
               (std::set<std::string>{"127.0.0.1:12001", "127.0.0.1:12002",
@@ -674,19 +677,19 @@ TEST_F(RouteRefreshTest,
     const auto refused = [&](const RouteTable& broken, const char* what) {
         const auto broken_raw = Serialize(broken);
         EXPECT_EQ(client.ApplyRouteTable(broken_raw, 201),
-                  ErrorCode::INVALID_PARAMS)
+                  ErrorCode::INVALID_VERSION)
             << what;
         EXPECT_EQ(client.RouteRevision(), 200) << what;
         EXPECT_EQ(owner_of(0), std::optional<std::string>("127.0.0.1:12001"))
             << what;
     };
-    auto duplicate = table;
+    auto duplicate = complete;
     duplicate.entries.push_back(Entry(0, "127.0.0.1:12009"));
     refused(duplicate, "duplicate partition id");
-    auto zero_epoch = table;
+    auto zero_epoch = complete;
     zero_epoch.entries[0].epoch = 0;
     refused(zero_epoch, "epoch 0");
-    auto bad_state = table;
+    auto bad_state = complete;
     bad_state.entries[0].state = 7;
     refused(bad_state, "state outside the enum");
 

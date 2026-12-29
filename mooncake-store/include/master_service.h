@@ -1890,6 +1890,14 @@ class MasterService {
                            const ReplicateConfig& config,
                            std::string_view action)
         -> tl::expected<WriteStartPlan, ErrorCode>;
+    auto PutStartImpl(const UUID& client_id, const std::string& key,
+                      const TenantId& tenant_id, uint64_t slice_length,
+                      const ReplicateConfig& config, bool allow_forward)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+    auto UpsertStartImpl(const UUID& client_id, const std::string& key,
+                         const TenantId& tenant_id, uint64_t slice_length,
+                         const ReplicateConfig& config, bool allow_forward)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // CVM slot ownership for PutStart / UpsertStart: nullopt when this master
     // writes the key itself, otherwise the reply to return (the slot owner's,
     // for a forwarded call, or SLOT_MIGRATING / SLOT_NOT_OWNED).
@@ -1897,7 +1905,8 @@ class MasterService {
                                          const UUID& client_id,
                                          const ObjectIdentity& object_id,
                                          uint64_t slice_length,
-                                         const ReplicateConfig& config)
+                                         const ReplicateConfig& config,
+                                         bool allow_forward)
         -> std::optional<
             tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>;
     // A write's first step under the key: drops the held object's stale
@@ -2499,6 +2508,7 @@ class MasterService {
     const bool enable_oplog_;
     const bool weight_management_mutations_enabled_;
     const uint32_t oplog_batch_max_entries_;
+    const uint32_t oplog_max_pending_entries_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
     // cluster id for persistent sub directory

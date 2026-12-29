@@ -1,3 +1,5 @@
+#include <optional>
+#include "cvm/cvm_keys.h"
 #include "ha/oplog/oplog_batch_storage.h"
 
 #include <gtest/gtest.h>
@@ -464,25 +466,39 @@ TEST(PartitionOpLogReplicaTest, CheckpointMustCoverFloorAndExcludeColdHistory) {
     FakeHaKvBackend backend;
     constexpr uint32_t kPartition = 7;
     const std::string cluster = "checkpoint-policy-" + std::to_string(getpid());
+    const auto generation = cvm::CheckpointHistoryGenerationKey(cluster);
+    ASSERT_EQ(backend.Put(generation, "history-1"), ErrorCode::OK);
     const std::string master = "a";
     const auto source = PartitionOpLogSourceId(kPartition);
     const auto prefix = BuildDurablePrefixKey(cluster, source);
     const auto floor =
         ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster, source);
-    const char* configured_root = std::getenv("MOONCAKE_SUBMASTER_CHECKPOINT_DIR");
-    const auto checkpoint = std::filesystem::path(configured_root && *configured_root
-                                ? configured_root
-                                : "mooncake-submaster-checkpoints") /
-                            cluster / "61" / "7.bin";
+    auto directory_template =
+        (std::filesystem::temp_directory_path() / "mooncake-checkpoint-XXXXXX")
+            .string();
+    const char* previous_root = std::getenv("MOONCAKE_SUBMASTER_CHECKPOINT_DIR");
+    const auto saved_root = previous_root
+                                ? std::optional<std::string>(previous_root)
+                                : std::nullopt;
+    ASSERT_NE(mkdtemp(directory_template.data()), nullptr);
     struct CheckpointCleanup {
-        std::filesystem::path path;
+        std::filesystem::path root;
+        std::optional<std::string> previous_root;
         ~CheckpointCleanup() {
+            if (previous_root) {
+                setenv("MOONCAKE_SUBMASTER_CHECKPOINT_DIR",
+                       previous_root->c_str(), 1);
+            } else {
+                unsetenv("MOONCAKE_SUBMASTER_CHECKPOINT_DIR");
+            }
             std::error_code error;
-            std::filesystem::remove(path, error);
-            std::filesystem::remove(path.parent_path(), error);
-            std::filesystem::remove(path.parent_path().parent_path(), error);
+            std::filesystem::remove_all(root, error);
         }
-    } cleanup{checkpoint};
+    } cleanup{directory_template, saved_root};
+    ASSERT_EQ(setenv("MOONCAKE_SUBMASTER_CHECKPOINT_DIR",
+                    directory_template.c_str(), 1), 0);
+    const auto checkpoint =
+        cleanup.root / cluster / "61" / "7.bin";
 
     const auto write_batch = [&](uint64_t id) {
         auto batch = MakeBatch(id, id, 1);
@@ -520,6 +536,11 @@ TEST(PartitionOpLogReplicaTest, CheckpointMustCoverFloorAndExcludeColdHistory) {
     ASSERT_EQ(replica.Poll(), ErrorCode::OK);
     EXPECT_EQ(replica.ObjectCount(), 2u);
     EXPECT_EQ(replica.cursor(), (DurablePrefix{2, 2}));
+
+    ASSERT_EQ(backend.Put(generation, "history-2"), ErrorCode::OK);
+    EXPECT_EQ(replica.Restore(master), ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    EXPECT_TRUE(replica.history_lost());
+    ASSERT_EQ(backend.Put(generation, "history-1"), ErrorCode::OK);
 
     ASSERT_TRUE(std::ofstream(checkpoint, std::ios::binary | std::ios::trunc)
                 << "corrupt checkpoint");

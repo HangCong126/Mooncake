@@ -64,7 +64,8 @@ class SubmasterColdFailoverTest : public SubmasterFailoverTest {
    protected:
     void ConfigureCluster(SubmasterClusterOptions &opts) override {
         const std::map<std::string, std::string> env{
-            {"MC_STANDBY_MUTUAL_PAIRING", "0"}};
+            {"MC_STANDBY_MUTUAL_PAIRING", "0"},
+            {"MOONCAKE_SUBMASTER_ALLOW_COLD_START", "1"}};
         opts.masterEnvs.assign(opts.numMasters, env);
         // Exercise the full cold-install grace within the test deadline.
         opts.masterFlags["put_start_discard_timeout_sec"] = "2";
@@ -618,6 +619,174 @@ INSTANTIATE_TEST_SUITE_P(
         return info.param ? "DuringWarmAdoption" : "BeforeTakeover";
     });
 
+class SubmasterReplayReportFenceTest
+    : public SubmasterOpLogFailpointTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(SubmasterReplayReportFenceTest, DelayedReplayReportCannotOverwriteCurrentState) {
+#ifndef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    GTEST_SKIP() << "requires MOONCAKE_ENABLE_TEST_FAILPOINTS";
+#else
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    constexpr uint32_t partition = 7;
+    const auto& ns = cluster().ns();
+    const auto key = NewKeyOnPartition(partition);
+    ASSERT_FALSE(key.empty());
+    ST_ASSERT_OK(Put(key, "initial"));
+    ASSERT_TRUE(WaitStandbyCaughtUp(partition));
+    const auto before = LoadPartition(partition);
+    ASSERT_TRUE(before && before->standby_ids.size() == 1);
+    const auto standby = before->standby_ids.front();
+    const int index = MasterIndexOf(standby);
+    ASSERT_GE(index, 0);
+    const auto members = LoadMasters();
+    const auto member = std::find_if(members.begin(), members.end(),
+        [&](const auto& candidate) { return candidate.master_id == standby; });
+    ASSERT_NE(member, members.end());
+    const auto heartbeat = cvm::PartitionReplayWorkerKey(ns, standby);
+    const auto progress = cvm::PartitionStandbyProgressKey(ns, partition, standby);
+    const auto assignment_key = cvm::AssignmentKey(ns, partition);
+    const auto reported_value = EtcdGet(progress);
+    ASSERT_FALSE(reported_value.empty());
+
+    TestFailpoint pause(FailpointDirectory(index), "partition_before_replay_report_7");
+    ASSERT_TRUE(pause.Arm());
+    const auto next = NewKeyOnPartition(partition);
+    ASSERT_FALSE(next.empty());
+    ST_ASSERT_OK(Put(next, "replayed-later"));
+    ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return pause.Hit(); },
+                                                kDefaultWaitMs));
+
+    using Compare = EtcdHelper::TxnCompareKind;
+    const auto registration_key = cvm::MasterRegistrationKey(ns, standby);
+    EtcdLeaseId replacement_lease = 0;
+    EtcdRevisionId replacement_term = 0;
+    EtcdRevisionId current_progress_mod = 0;
+    if (GetParam()) {
+        const auto raw_registration = EtcdGet(registration_key);
+        ASSERT_FALSE(raw_registration.empty());
+        ST_ASSERT_OK(EtcdHelper::GrantLease(120, replacement_lease));
+        ST_ASSERT_OK(EtcdHelper::TxnCompareAndPut(
+            {{registration_key, Compare::kCreateRevisionEquals, {},
+              member->create_revision}}, {}, {registration_key}));
+        ST_ASSERT_OK(EtcdHelper::CreateWithLease(
+            registration_key.data(), registration_key.size(),
+            raw_registration.data(), raw_registration.size(),
+            replacement_lease, replacement_term));
+        ASSERT_GT(replacement_term, member->create_revision);
+        EXPECT_EQ(EtcdGet(heartbeat), std::to_string(member->create_revision));
+        const auto unchanged = LoadPartition(partition);
+        ASSERT_TRUE(unchanged);
+        EXPECT_EQ(unchanged->mod_revision, before->mod_revision);
+        ST_ASSERT_OK(EtcdHelper::PutWithLease(
+            progress.data(), progress.size(), reported_value.data(),
+            reported_value.size(), replacement_lease));
+        std::string current_progress;
+        EtcdRevisionId read_revision = 0;
+        ST_ASSERT_OK(EtcdHelper::GetRevisioned(
+            progress, false, current_progress, current_progress_mod, read_revision));
+        ASSERT_EQ(current_progress, reported_value);
+    } else {
+        // Advance the assignment mod revision without moving its owner.
+        std::string assignment;
+        ST_ASSERT_OK(cvm::EtcdViewStore::SerializePartitionAssign(*before, assignment));
+        ST_ASSERT_OK(EtcdHelper::TxnCompareAndPut(
+            {{assignment_key, Compare::kModRevisionEquals, {}, before->mod_revision}},
+            {{assignment_key, assignment}}));
+        const auto current = LoadPartition(partition);
+        ASSERT_TRUE(current);
+        ASSERT_GT(current->mod_revision, before->mod_revision);
+    }
+    ASSERT_TRUE(pause.Release());
+    const auto rejected = "test_replay_report_result partition=7 assignment_rev=" +
+                          std::to_string(before->mod_revision) + " registration_rev=" +
+                          std::to_string(member->create_revision) + " error=" +
+                          toString(ErrorCode::ETCD_TRANSACTION_FAIL);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return cluster().MasterLogContains(index, rejected); },
+        kDefaultWaitMs, 100));
+    if (GetParam()) {
+        EtcdRevisionId observed_mod = 0;
+        EtcdRevisionId read_revision = 0;
+        std::string observed_progress;
+        ST_ASSERT_OK(EtcdHelper::GetRevisioned(
+            progress, false, observed_progress, observed_mod, read_revision));
+        EXPECT_EQ(observed_progress, reported_value);
+        EXPECT_EQ(observed_mod, current_progress_mod);
+        const auto alternate = std::find_if(members.begin(), members.end(),
+            [&](const auto& candidate) {
+                return candidate.master_id != standby &&
+                       candidate.master_id != before->primary_id;
+            });
+        ASSERT_NE(alternate, members.end());
+        const int leader = MasterIndexOf(alternate->master_id);
+        const int old_owner = MasterIndexOf(before->primary_id);
+        ASSERT_GE(leader, 0);
+        ASSERT_GE(old_owner, 0);
+        TestFailpoint trace(FailpointDirectory(leader), "cvm_test_trace_layout_watch");
+        ASSERT_TRUE(trace.Arm());
+        // Keep the old heartbeat visible under the replacement lease. Its
+        // value still names the superseded registration.
+        const auto old_term = std::to_string(member->create_revision);
+        ST_ASSERT_OK(EtcdHelper::PutWithLease(
+            heartbeat.data(), heartbeat.size(), old_term.data(), old_term.size(),
+            replacement_lease));
+        cluster().KillMaster(old_owner);
+        const auto ignored = "test_cvm_old_replay_heartbeat master=" + standby +
+                             " heartbeat_term=" + old_term +
+                             " registration_term=" + std::to_string(replacement_term);
+        ASSERT_TRUE(cluster().WaitForExpectedResult(
+            [&] { return cluster().MasterLogContains(leader, ignored); },
+            kDefaultWaitMs, 100));
+        cluster().KillMaster(index);
+        ASSERT_TRUE(cluster().MasterExitStatus(index, 10000));
+        ST_ASSERT_OK(EtcdHelper::RevokeLease(replacement_lease));
+        ASSERT_TRUE(cluster().StartMaster(index)) << cluster().LastFailure();
+        EtcdRevisionId fresh_heartbeat_revision = 0;
+        ASSERT_TRUE(cluster().WaitForExpectedResult(
+            [&] {
+                const auto current = LoadMasters();
+                const auto registered = std::find_if(current.begin(), current.end(),
+                    [&](const auto& candidate) { return candidate.master_id == standby; });
+                std::string fresh_heartbeat;
+                EtcdRevisionId read_revision = 0;
+                return registered != current.end() &&
+                       registered->create_revision > replacement_term &&
+                       EtcdHelper::GetRevisioned(heartbeat, false, fresh_heartbeat,
+                                                fresh_heartbeat_revision, read_revision) ==
+                           ErrorCode::OK &&
+                       fresh_heartbeat == std::to_string(registered->create_revision);
+            }, kDefaultWaitMs, 100));
+        if (!FindEtcdctl().empty()) {
+            EtcdLeaseId fresh_lease = 0;
+            EtcdLeaseId heartbeat_lease = 0;
+            ASSERT_NO_FATAL_FAILURE(ReadLeaseAt(
+                registration_key, fresh_heartbeat_revision, fresh_lease));
+            ASSERT_NO_FATAL_FAILURE(ReadLeaseAt(
+                heartbeat, fresh_heartbeat_revision, heartbeat_lease));
+            EXPECT_GT(fresh_lease, 0);
+            EXPECT_NE(fresh_lease, replacement_lease);
+            EXPECT_EQ(heartbeat_lease, fresh_lease);
+        }
+    } else {
+        EXPECT_EQ(EtcdGet(heartbeat), std::to_string(member->create_revision));
+    }
+    if (GetParam()) {
+        ASSERT_TRUE(WaitPartitionStable(partition)) << DescribePartition(partition);
+        EXPECT_TRUE(WaitGetEquals(next, "replayed-later"));
+    } else {
+        ASSERT_TRUE(WaitStandbyCaughtUp(partition));
+        EXPECT_NE(EtcdGet(progress), reported_value);
+    }
+#endif
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReplayReportFence, SubmasterReplayReportFenceTest, ::testing::Bool(),
+    [](const ::testing::TestParamInfo<bool>& info) {
+        return info.param ? "RegistrationReplaced" : "AssignmentRevised";
+    });
+
 TEST_F(SubmasterTwoStandbyFailoverTest, TwoConsecutiveOwnerCrashesKeepData) {
     ASSERT_TRUE(EnsureClient()) << clientError();
     const auto key = NewKey("two-takeovers");
@@ -755,8 +924,16 @@ TEST_F(SubmasterTwoStandbyFailoverTest, HistoryGapPromotesACaughtUpAlternate) {
 TEST_F(SubmasterFailoverTest,
        PartitionStreamsAdvanceIndependentlyAcrossTakeover) {
     ASSERT_TRUE(EnsureClient()) << clientError();
-    const auto key = NewKey("stream");
-    const auto partition_id = PartitionOf(key);
+    constexpr uint32_t partition_id = 7;
+    const auto key = NewKeyOnPartition(partition_id);
+    ASSERT_FALSE(key.empty());
+    const auto namespace_id = cluster().ns();
+    const std::string partition_stream = "p/7";
+    const auto prefix_key = "/oplog/" + namespace_id + "/p/7/durable_prefix";
+    EXPECT_EQ(BuildDurablePrefixKey(namespace_id, PartitionOpLogSourceId(partition_id)),
+              prefix_key);
+    EXPECT_EQ(cvm::AssignmentKey(namespace_id, partition_id),
+              "/cvm/" + namespace_id + "/partitions/0007/assignment");
     const auto original = LoadPartition(partition_id);
     ASSERT_TRUE(original.has_value());
     ASSERT_FALSE(original->standby_ids.empty());
@@ -773,6 +950,12 @@ TEST_F(SubmasterFailoverTest,
     const auto other_key = NewKeyOnPartition(other->partition_id);
     ASSERT_FALSE(other_key.empty());
     ASSERT_EQ(Put(key, "first"), ErrorCode::OK);
+    ASSERT_TRUE(WaitStandbyCaughtUp(partition_id));
+    const auto first_committed = DurableBatchId(partition_id);
+    ASSERT_TRUE(first_committed);
+    const auto another_key = NewKeyOnPartition(partition_id);
+    ASSERT_FALSE(another_key.empty());
+    ASSERT_EQ(Put(another_key, "same-stream"), ErrorCode::OK);
     ASSERT_EQ(Put(other_key, "second"), ErrorCode::OK);
     ASSERT_TRUE(WaitStandbyCaughtUp(partition_id)) << DescribePartition(partition_id);
     ASSERT_TRUE(WaitStandbyCaughtUp(other->partition_id))
@@ -781,6 +964,18 @@ TEST_F(SubmasterFailoverTest,
     const auto other_prefix = DurableBatchId(other->partition_id);
     ASSERT_TRUE(first_prefix.has_value());
     ASSERT_TRUE(other_prefix.has_value());
+    ASSERT_GT(*first_prefix, *first_committed);
+    DurablePrefix old_tail;
+    const auto prefix_before = EtcdGet(prefix_key);
+    ASSERT_TRUE(DecodeDurablePrefix(prefix_before, &old_tail));
+    const auto earlier_batch = BuildBatchRecordKey(namespace_id, *first_committed,
+                                                   partition_stream);
+    const auto latest_batch = BuildBatchRecordKey(namespace_id, *first_prefix,
+                                                  partition_stream);
+    const auto earlier_bytes = EtcdGet(earlier_batch);
+    const auto latest_bytes = EtcdGet(latest_batch);
+    ASSERT_FALSE(earlier_bytes.empty());
+    ASSERT_FALSE(latest_bytes.empty());
 
     // TC-F22. Segment mount records use the old owner's audit stream.
     // Remove one audit batch while preserving the authoritative segment
@@ -828,7 +1023,9 @@ TEST_F(SubmasterFailoverTest,
         << DescribePartition(partition_id);
     ASSERT_TRUE(WaitPrimaryIs(other->partition_id, other->standby_ids.front()))
         << DescribePartition(other->partition_id);
-    EXPECT_EQ(DurableBatchId(partition_id), first_prefix);
+    EXPECT_EQ(EtcdGet(prefix_key), prefix_before);
+    EXPECT_EQ(EtcdGet(earlier_batch), earlier_bytes);
+    EXPECT_EQ(EtcdGet(latest_batch), latest_bytes);
     EXPECT_EQ(DurableBatchId(other->partition_id), other_prefix);
     const auto write_store = AddWriteStore();
     ASSERT_TRUE(write_store.has_value()) << clientError();
@@ -840,6 +1037,23 @@ TEST_F(SubmasterFailoverTest,
         [&] { return DurableBatchId(partition_id).value_or(0) > *first_prefix; },
         kDefaultWaitMs));
     EXPECT_EQ(DurableBatchId(other->partition_id), other_prefix);
+    DurablePrefix new_tail;
+    ASSERT_TRUE(DecodeDurablePrefix(EtcdGet(prefix_key), &new_tail));
+    ASSERT_GT(new_tail.batch_id, old_tail.batch_id);
+    auto previous_sequence = old_tail.last_seq;
+    for (auto batch_id = old_tail.batch_id + 1; batch_id <= new_tail.batch_id;
+         ++batch_id) {
+        OpLogBatchRecord record;
+        ASSERT_TRUE(DecodeOpLogBatchRecord(
+            EtcdGet(BuildBatchRecordKey(namespace_id, batch_id, partition_stream)),
+            &record)) << batch_id;
+        EXPECT_EQ(record.first_seq, previous_sequence + 1);
+        previous_sequence = record.last_seq;
+    }
+    EXPECT_EQ(previous_sequence, new_tail.last_seq);
+    EXPECT_EQ(EtcdGet(earlier_batch), earlier_bytes);
+    EXPECT_EQ(EtcdGet(latest_batch), latest_bytes);
+    EXPECT_TRUE(WaitGetEquals(another_key, "same-stream"));
     EXPECT_TRUE(WaitGetEquals(next_key, "after-failover"));
     EXPECT_TRUE(WaitGetEquals(key, "first"));
     EXPECT_TRUE(WaitGetEquals(other_key, "second"));
@@ -1008,8 +1222,9 @@ TEST_F(SubmasterOpLogFailpointTest, MixedBatchDropsOnlyTheOldPartitionFence) {
     GTEST_SKIP() << "requires MOONCAKE_ENABLE_TEST_FAILPOINTS";
 #else
     ASSERT_TRUE(EnsureClient()) << clientError();
-    const auto old = NewKey("old-fence");
-    const auto partition = PartitionOf(old);
+    constexpr uint32_t partition = 7;
+    const auto old = NewKeyOnPartition(partition);
+    ASSERT_FALSE(old.empty());
     const auto before = LoadPartition(partition);
     ASSERT_TRUE(before);
     ASSERT_FALSE(before->standby_ids.empty());

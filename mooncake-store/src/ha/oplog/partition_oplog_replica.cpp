@@ -35,13 +35,17 @@ namespace mooncake {
 namespace {
 
 struct Checkpoint {
-    uint32_t version{1};
+    uint32_t version{2};
+    uint32_t partition_id{0};
+    std::string history_generation;
+    std::string cold_history;
     uint64_t batch{0};
     uint64_t seq{0};
     std::vector<StandbyObjectEntry> objects;
     std::vector<vsegment::PartitionVSegmentSnapshot> vsegments;
 };
-YLT_REFL(Checkpoint, version, batch, seq, objects, vsegments);
+YLT_REFL(Checkpoint, version, partition_id, history_generation, cold_history,
+         batch, seq, objects, vsegments);
 
 int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -97,6 +101,14 @@ ErrorCode PartitionOpLogReplica::Restore(
     caught_up_ = false;
     history_lost_ = false;
     reader_.reset();
+    history_generation_.clear();
+    cold_history_.clear();
+    const auto generation_key = cvm::CheckpointHistoryGenerationKey(cluster_);
+    std::string observed_generation;
+    if (backend_.Get(generation_key, observed_generation) == ErrorCode::OK) {
+        history_generation_ = std::move(observed_generation);
+    }
+    const auto restore_started = std::chrono::steady_clock::now();
     OpLogBatchStorage storage(cluster_, backend_, source_);
     DurablePrefix durable;
     auto read = storage.ReadDurablePrefix(durable);
@@ -162,14 +174,34 @@ ErrorCode PartitionOpLogReplica::Restore(
     } else if (cold_error != ErrorCode::ETCD_KEY_NOT_EXIST) {
         return cold_error;
     }
+    if (cold_error == ErrorCode::OK) cold_history_ = cold_raw;
     const auto install_baseline = [&](const DurablePrefix& cursor,
                                       const char* source) {
+        if (!history_generation_.empty()) {
+            std::string current;
+            const auto read_generation = backend_.Get(generation_key, current);
+            if (read_generation != ErrorCode::OK || current != history_generation_) {
+                return ErrorCode::ETCD_OPERATION_ERROR;
+            }
+            const auto read_cold = backend_.Get(
+                BuildPartitionColdStartKey(cluster_, partition_id_), current);
+            if ((read_cold != ErrorCode::OK &&
+                 read_cold != ErrorCode::ETCD_KEY_NOT_EXIST) ||
+                (cold_history_.empty() && read_cold != ErrorCode::ETCD_KEY_NOT_EXIST) ||
+                (!cold_history_.empty() &&
+                 (read_cold != ErrorCode::OK || current != cold_history_))) {
+                return ErrorCode::ETCD_OPERATION_ERROR;
+            }
+        }
         const auto error = SetCursor(cursor);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - restore_started).count();
         VLOG(1) << "event=partition_replay_baseline namespace=" << cluster_
                 << " partition_id=" << partition_id_ << " master=" << master_id
                 << " source=" << source << " batch=" << cursor.batch_id
                 << " seq=" << cursor.last_seq << " floor=" << floor
-                << " durable_batch=" << durable.batch_id << " error=" << error;
+                << " durable_batch=" << durable.batch_id
+                << " elapsed_ms=" << elapsed_ms << " error=" << error;
         return error;
     };
     const auto min_checkpoint =
@@ -236,6 +268,7 @@ ErrorCode PartitionOpLogReplica::Restore(
 
 ErrorCode PartitionOpLogReplica::Poll(size_t max_batches,
                                       const std::function<bool()>& cancelled) {
+    can_retry_poll_ = false;
     if (!reader_) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
@@ -245,6 +278,15 @@ ErrorCode PartitionOpLogReplica::Poll(size_t max_batches,
         (!suffix_wait_since_ ||
          now - *suffix_wait_since_ < std::chrono::seconds(2));
     auto result = reader_->PollOnce(max_batches, serializable, cancelled);
+    can_retry_poll_ =
+        result.disposition == OpLogBatchStandbyPollDisposition::RETRYABLE &&
+        result.initial_fatal_error == ErrorCode::OK;
+    if (result.floor_recheck_error != ErrorCode::OK) {
+        LOG(WARNING) << "event=partition_oplog_gap_unconfirmed partition_id="
+                     << partition_id_ << " namespace=" << cluster_
+                     << " initial_error=" << result.initial_fatal_error
+                     << " floor_error=" << result.floor_recheck_error;
+    }
     stream_present_ = stream_present_ || result.durable_prefix_present;
     if (auto cursor = reader_->GetLastAppliedDurablePrefix()) {
         cursor_ = *cursor;
@@ -263,6 +305,8 @@ ErrorCode PartitionOpLogReplica::Poll(size_t max_batches,
     }
     history_lost_ =
         result.disposition == OpLogBatchStandbyPollDisposition::FATAL &&
+        result.floor_read_error == ErrorCode::OK &&
+        result.floor_recheck_error == ErrorCode::OK &&
         (result.error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP ||
          result.error == ErrorCode::ETCD_KEY_NOT_EXIST ||
          result.error == ErrorCode::DESERIALIZE_FAIL);
@@ -321,6 +365,7 @@ std::filesystem::path PartitionOpLogReplica::CheckpointPath(
 bool PartitionOpLogReplica::LoadCheckpoint(const std::string& master_id,
                                            const DurablePrefix& durable,
                                            uint64_t floor) {
+    if (history_generation_.empty()) return false;
     std::ifstream file(CheckpointPath(master_id), std::ios::binary);
     if (!file) {
         return false;
@@ -334,7 +379,9 @@ bool PartitionOpLogReplica::LoadCheckpoint(const std::string& master_id,
     }
     Checkpoint checkpoint;
     if (struct_pack::deserialize_to(checkpoint, data) ||
-        checkpoint.version != 1 || checkpoint.batch < floor ||
+        checkpoint.version != 2 || checkpoint.partition_id != partition_id_ ||
+        checkpoint.history_generation != history_generation_ ||
+        checkpoint.cold_history != cold_history_ || checkpoint.batch < floor ||
         checkpoint.batch > durable.batch_id ||
         checkpoint.seq > durable.last_seq ||
         (checkpoint.batch == durable.batch_id &&
@@ -359,10 +406,26 @@ bool PartitionOpLogReplica::LoadCheckpoint(const std::string& master_id,
 
 ErrorCode PartitionOpLogReplica::SaveCheckpoint(
     const std::string& master_id) const {
-    if (!stream_present_ || !caught_up_ || cursor_.batch_id == 0) {
+    if (!stream_present_ || !caught_up_ || cursor_.batch_id == 0 ||
+        history_generation_.empty()) {
         return ErrorCode::OK;
     }
+    std::string observed;
+    const auto generation =
+        backend_.Get(cvm::CheckpointHistoryGenerationKey(cluster_), observed);
+    if (generation != ErrorCode::OK || observed != history_generation_) {
+        return ErrorCode::STALE_ROUTE;
+    }
+    const auto cold = backend_.Get(
+        BuildPartitionColdStartKey(cluster_, partition_id_), observed);
+    if ((cold_history_.empty() && cold != ErrorCode::ETCD_KEY_NOT_EXIST) ||
+        (!cold_history_.empty() && (cold != ErrorCode::OK || observed != cold_history_))) {
+        return ErrorCode::STALE_ROUTE;
+    }
     Checkpoint checkpoint;
+    checkpoint.partition_id = partition_id_;
+    checkpoint.history_generation = history_generation_;
+    checkpoint.cold_history = cold_history_;
     checkpoint.batch = cursor_.batch_id;
     checkpoint.seq = cursor_.last_seq;
     SnapshotObjects(checkpoint.objects);
@@ -386,6 +449,25 @@ ErrorCode PartitionOpLogReplica::SaveCheckpoint(
     }
     std::filesystem::rename(temp, path, ec);
     return ec ? ErrorCode::INTERNAL_ERROR : ErrorCode::OK;
+}
+
+std::unique_ptr<PartitionOpLogReplica>
+PartitionOpLogReplica::CaptureForSnapshot() const {
+    auto capture = std::make_unique<PartitionOpLogReplica>(
+        cluster_, partition_id_, backend_, store_, fixed_partitions_);
+    capture->cursor_ = cursor_;
+    capture->caught_up_ = caught_up_;
+    capture->stream_present_ = stream_present_;
+    capture->vsegments_ = vsegments_;
+    std::vector<StandbyObjectEntry> objects;
+    SnapshotObjects(objects);
+    for (const auto& object : objects) {
+        if (!capture->metadata_.RestoreMetadata(object.tenant_id, object.key,
+                                                object.metadata)) {
+            return nullptr;
+        }
+    }
+    return capture;
 }
 
 ErrorCode PartitionOpLogReplica::PublishSnapshot(

@@ -129,6 +129,7 @@ bool WaitFor(Predicate pred, int timeout_ms, const std::string& what) {
 struct ControllerHaHarness {
     std::string ns;
     std::map<std::string, std::unique_ptr<CvmController>> controllers;
+    bool allow_cold_start{false};
 
     explicit ControllerHaHarness(std::string namespace_name)
         : ns(std::move(namespace_name)) {}
@@ -145,6 +146,7 @@ struct ControllerHaHarness {
         cfg.rebalance_join_stable = std::chrono::milliseconds(500);
         cfg.rebalance_max_inflight = 2;
         cfg.standby_copies = 1;
+        cfg.allow_partition_cold_start = allow_cold_start;
         cfg.enable_snapshots = snapshots;
         cfg.snapshot_interval_seconds = 1;
         cfg.snapshot_max_inflight = 2;
@@ -248,13 +250,6 @@ struct ControllerHaHarness {
     bool AwaitBootstrapped() {
         return WaitFor(
             [&] {
-                PartitionLayout meta;
-                ViewVersionId version = 0;
-                if (EtcdViewStore::LoadClusterMeta(ns, meta, version) !=
-                        ErrorCode::OK ||
-                    meta.partition_count != cvm::kPartitionCount) {
-                    return false;
-                }
                 RouteTable route;
                 std::string raw;
                 return AllStable() &&
@@ -780,6 +775,7 @@ TEST(CvmControllerHaTest, ColdTakeoverWithoutLiveStandby) {
         GTEST_SKIP() << *reason;
     }
     auto harness = MakeHarness("cold_no_standby");
+    harness->allow_cold_start = true;
     StartAbc(harness.get());
     ASSERT_TRUE(harness->AwaitBootstrapped());
 
@@ -1108,17 +1104,14 @@ class ScopedControllerNamespace {
         return EtcdHelper::Get(key.data(), key.size(), raw, revision);
     }
 
-    void SeedLayout() const {
-        std::string raw;
-        ASSERT_EQ(EtcdViewStore::SerializePartitionLayout({}, raw), ErrorCode::OK);
-        ASSERT_NO_FATAL_FAILURE(Put(cvm::ClusterMetaKey(ns), raw));
-    }
-
     void PutAssignment(const PartitionAssign& assignment) const {
         std::string raw;
         ASSERT_EQ(EtcdViewStore::SerializePartitionAssign(assignment, raw),
                   ErrorCode::OK);
         ASSERT_NO_FATAL_FAILURE(Put(cvm::AssignmentKey(ns, assignment.partition_id), raw));
+        ASSERT_NO_FATAL_FAILURE(Put(
+            cvm::PartitionOpLogFenceKey(ns, assignment.partition_id),
+            cvm::PartitionOpLogFenceValue(assignment.primary_id, assignment.epoch)));
     }
 
     void PutMember(const std::string& id, const std::string& address) const {
@@ -1159,7 +1152,6 @@ PartitionAssign MakeControllerAssignment(uint32_t partition, const std::string& 
 TEST(CvmControllerHaTest, AdoptedReadyBatchIsAllOrNothingAndRegistrationScoped) {
     if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
     ScopedControllerNamespace cluster("adopted_ready_batch");
-    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
     // This earlier member is the leader candidate. Keeping it external to
     // this fixture leaves the seeded adoption records available for checks.
     ASSERT_NO_FATAL_FAILURE(cluster.PutMember("old-leader", "127.0.0.2:5081"));
@@ -1243,7 +1235,6 @@ TEST(CvmControllerHaTest, AdoptedReadyBatchIsAllOrNothingAndRegistrationScoped) 
 TEST(CvmControllerHaTest, TakeoverWaitsForLaggingStandbyAndSkipsStalledOne) {
     if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
     ScopedControllerNamespace cluster("recovery_standby_replay");
-    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
     constexpr auto leader_id = "leader";
     constexpr auto standby_id = "standby";
     constexpr auto old_owner = "lost-owner";
@@ -1304,7 +1295,6 @@ TEST(CvmControllerHaTest, TakeoverWaitsForLaggingStandbyAndSkipsStalledOne) {
 TEST(CvmControllerHaTest, RecoveryUsesHealthyAlternateAndValidatesColdResetFloor) {
     if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
     ScopedControllerNamespace cluster("history_loss_recovery");
-    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
     constexpr auto owner = "recovering";
     constexpr auto standby = "alternate";
     constexpr uint64_t epoch = 11;
@@ -1325,6 +1315,7 @@ TEST(CvmControllerHaTest, RecoveryUsesHealthyAlternateAndValidatesColdResetFloor
 
     auto config = cluster.Config(owner);
     config.enable_partition_oplog = true;
+    config.allow_partition_cold_start = true;
     CvmController controller(config);
     ASSERT_EQ(controller.Start(), ErrorCode::OK);
     ASSERT_NO_FATAL_FAILURE(cluster.PutMember(standby, "127.0.0.2:5082"));
@@ -1401,7 +1392,6 @@ TEST(CvmControllerHaTest, RecoveryUsesHealthyAlternateAndValidatesColdResetFloor
 TEST(CvmControllerHaTest, InterruptedMigrationRollsBackBeforeCutoverAndRecoversAfter) {
     if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
     ScopedControllerNamespace cluster("interrupted_migration");
-    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
     constexpr auto owner = "remaining";
     constexpr auto departed = "departed";
     constexpr uint64_t epoch = 12;
@@ -1488,7 +1478,6 @@ TEST(CvmControllerHaTest, InterruptedMigrationRollsBackBeforeCutoverAndRecoversA
 TEST(CvmControllerHaTest, PruningDeletesBoundedBatchesAndKeepsMalformedFloors) {
     if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
     ScopedControllerNamespace cluster("bounded_prune");
-    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
     constexpr auto owner = "pruner";
     for (uint32_t id : {0, 1, 2, 3, 4}) {
         ASSERT_NO_FATAL_FAILURE(cluster.PutAssignment(
@@ -1561,7 +1550,6 @@ TEST(CvmControllerHaTest, PruningDeletesBoundedBatchesAndKeepsMalformedFloors) {
 TEST(CvmControllerHaTest, SnapshotSchedulerRetiresOnlyCompletedInvalidAndFailedJobs) {
     if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
     ScopedControllerNamespace cluster("snapshot_retirement");
-    ASSERT_NO_FATAL_FAILURE(cluster.SeedLayout());
     constexpr auto leader_id = "scheduler";
     constexpr auto standby_id = "standby";
     constexpr uint64_t epoch = 3;

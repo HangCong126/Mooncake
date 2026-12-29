@@ -31,7 +31,6 @@ inline std::string CvmNamespaceRoot(const std::string& cluster_namespace) {
     return std::string(kCvmRootPrefix) + cluster_namespace + "/";
 }
 
-// "/cvm/<namespace>/masters/"
 inline std::string CvmLeaderKey(const std::string& cluster_namespace) {
     return CvmNamespaceRoot(cluster_namespace) + "leader";
 }
@@ -43,13 +42,28 @@ inline std::string CvmLeaderValue(const std::string& master_id,
 
 inline std::string MasterRegistrationPrefix(
     const std::string& cluster_namespace) {
-    return CvmNamespaceRoot(cluster_namespace) + "masters/";
+    return CvmNamespaceRoot(cluster_namespace) + "submasters/";
 }
 
-// "/cvm/<namespace>/masters/<master_id>"
+// "/cvm/<namespace>/submasters/<master_id>/registration"
 inline std::string MasterRegistrationKey(const std::string& cluster_namespace,
                                          const std::string& master_id) {
-    return MasterRegistrationPrefix(cluster_namespace) + master_id;
+    return MasterRegistrationPrefix(cluster_namespace) + master_id + "/registration";
+}
+
+inline bool IsCvmPathComponent(std::string_view value) {
+    return !value.empty() && value.find('/') == std::string_view::npos &&
+           value.find('\0') == std::string_view::npos;
+}
+
+inline std::string_view MasterIdFromRegistrationKey(std::string_view key,
+                                                      std::string_view prefix) {
+    constexpr std::string_view suffix = "/registration";
+    if (!key.starts_with(prefix)) return {};
+    key.remove_prefix(prefix.size());
+    if (!key.ends_with(suffix)) return {};
+    key.remove_suffix(suffix.size());
+    return IsCvmPathComponent(key) ? key : std::string_view{};
 }
 
 // "/cvm/<namespace>/cluster_meta" — cluster-wide PartitionLayout (§15.3).
@@ -57,6 +71,12 @@ inline std::string MasterRegistrationKey(const std::string& cluster_namespace,
 // primary ring as the masters.
 inline std::string ClusterMetaKey(const std::string& cluster_namespace) {
     return CvmNamespaceRoot(cluster_namespace) + "cluster_meta";
+}
+
+// Persistent identity of the namespace history, independent of leader terms.
+inline std::string CheckpointHistoryGenerationKey(
+    const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "checkpoint_history_generation";
 }
 
 // "/cvm/<namespace>/snapshot/"
@@ -165,41 +185,72 @@ inline std::string AssignmentPrefix(const std::string& cluster_namespace,
            (fixed_partitions ? "partitions/" : "ring_slots/");
 }
 
+inline std::string PartitionRecordKey(const std::string& cluster_namespace,
+                                      uint32_t partition_id,
+                                      std::string_view record) {
+    char id[16];
+    std::snprintf(id, sizeof(id), "%04u", partition_id);
+    return AssignmentPrefix(cluster_namespace) + id + "/" + std::string(record);
+}
+
 inline std::string AssignmentKey(const std::string& cluster_namespace,
                                  uint32_t partition_id,
                                  bool fixed_partitions = true) {
-    char suffix[16];
-    std::snprintf(suffix, sizeof(suffix), fixed_partitions ? "%04u" : "%05u",
-                  partition_id);
-    return AssignmentPrefix(cluster_namespace, fixed_partitions) + suffix;
+    if (fixed_partitions) {
+        return PartitionRecordKey(cluster_namespace, partition_id, "assignment");
+    }
+    char id[16];
+    std::snprintf(id, sizeof(id), "%05u", partition_id);
+    return AssignmentPrefix(cluster_namespace, false) + id;
 }
 
-// Other partition records share this parser and may use unpadded keys.
+inline bool ParsePartitionNumber(std::string_view digits, size_t width,
+                                 uint32_t limit, uint32_t& partition_id) {
+    if (digits.empty() || digits.size() != width ||
+        digits.find_first_not_of("0123456789") != std::string_view::npos)
+        return false;
+    uint32_t parsed = 0;
+    for (const char c : digits)
+        parsed = parsed * 10u + static_cast<uint32_t>(c - '0');
+    if (parsed >= limit) return false;
+    partition_id = parsed;
+    return true;
+}
+
+inline bool ParsePartitionRecordKey(std::string_view key, std::string_view prefix,
+                                    uint32_t& partition_id, std::string_view& leaf) {
+    if (!key.starts_with(prefix)) return false;
+    auto suffix = key.substr(prefix.size());
+    if (suffix.size() <= 5 || suffix[4] != '/' ||
+        !ParsePartitionNumber(suffix.substr(0, 4), 4, kPartitionCount,
+                              partition_id)) {
+        return false;
+    }
+    leaf = suffix.substr(5);
+    return true;
+}
+
 inline bool ParsePartitionAssignmentKey(std::string_view key,
                                         std::string_view prefix,
                                         uint32_t& partition_id,
                                         bool fixed_partitions = true) {
-    if (!key.starts_with(prefix) || key.size() == prefix.size()) {
-        return false;
+    if (fixed_partitions) {
+        std::string_view leaf;
+        uint32_t decoded = 0;
+        if (!ParsePartitionRecordKey(key, prefix, decoded, leaf) ||
+            leaf != "assignment") return false;
+        partition_id = decoded;
+        return true;
     }
-    const std::string_view digits = key.substr(prefix.size());
-    if (digits.size() > 5 ||
-        digits.find_first_not_of("0123456789") != std::string_view::npos) {
-        return false;
-    }
-    uint32_t value = 0;
-    for (const char c : digits) {
-        value = value * 10u + static_cast<uint32_t>(c - '0');
-    }
-    if (value >=
-        (fixed_partitions ? kPartitionCount : kLegacyHashPartitionCount))
-        return false;
-    partition_id = value;
-    return true;
+    if (!key.starts_with(prefix)) return false;
+    const auto digits = key.substr(prefix.size());
+    return !digits.empty() && digits.size() <= 5 &&
+           ParsePartitionNumber(digits, digits.size(),
+                                kLegacyHashPartitionCount, partition_id);
 }
 
 inline std::string RouteTableKey(const std::string& cluster_namespace) {
-    return CvmNamespaceRoot(cluster_namespace) + "route_table";
+    return CvmNamespaceRoot(cluster_namespace) + "submaster_route_table";
 }
 
 inline std::string RebalanceControlKey(const std::string& cluster_namespace) {
@@ -208,21 +259,19 @@ inline std::string RebalanceControlKey(const std::string& cluster_namespace) {
 
 // ---- reshard 意图键（§16.19.1，P4）----
 
-// "/cvm/<namespace>/reshard_intent/"
 inline std::string ReshardIntentPrefix(
     const std::string& cluster_namespace) {
-    return CvmNamespaceRoot(cluster_namespace) + "reshard_intent/";
+    return AssignmentPrefix(cluster_namespace);
 }
 
 inline std::string PartitionOpLogFencePrefix(
     const std::string& cluster_namespace) {
-    return CvmNamespaceRoot(cluster_namespace) + "oplog_fence/";
+    return AssignmentPrefix(cluster_namespace);
 }
 
 inline std::string PartitionOpLogFenceKey(const std::string& cluster_namespace,
                                          uint32_t partition_id) {
-    return PartitionOpLogFencePrefix(cluster_namespace) +
-           std::to_string(partition_id);
+    return PartitionRecordKey(cluster_namespace, partition_id, "oplog_fence");
 }
 
 inline std::string PartitionOpLogFenceValue(std::string_view owner_id,
@@ -233,49 +282,48 @@ inline std::string PartitionOpLogFenceValue(std::string_view owner_id,
 inline std::string PartitionStandbyProgressKey(
     const std::string& cluster_namespace, uint32_t partition_id,
     const std::string& master_id) {
-    return CvmNamespaceRoot(cluster_namespace) + "standby_progress/" +
-           std::to_string(partition_id) + "/" + master_id;
+    return PartitionRecordKey(cluster_namespace, partition_id,
+                              "standby_progress/" + master_id);
 }
 
 inline std::string PartitionStandbyStalledKey(
     const std::string& cluster_namespace, uint32_t partition_id,
     const std::string& master_id) {
-    return CvmNamespaceRoot(cluster_namespace) + "standby_stalled/" +
-           std::to_string(partition_id) + "/" + master_id;
+    return PartitionRecordKey(cluster_namespace, partition_id,
+                              "standby_stalled/" + master_id);
 }
 
 inline std::string PartitionReplayWorkerKey(
     const std::string& cluster_namespace, const std::string& master_id) {
-    return CvmNamespaceRoot(cluster_namespace) + "replay_workers/" + master_id;
+    return MasterRegistrationPrefix(cluster_namespace) + master_id + "/replay_workers";
 }
 
 inline std::string PartitionSnapshotTriggerPrefix(
     const std::string& cluster_namespace) {
-    return CvmNamespaceRoot(cluster_namespace) + "snapshot_triggers/";
+    return AssignmentPrefix(cluster_namespace);
 }
 
 inline std::string PartitionSnapshotByteTriggerKey(
     const std::string& cluster_namespace, uint32_t partition_id) {
-    return PartitionSnapshotTriggerPrefix(cluster_namespace) +
-           std::to_string(partition_id) + "/bytes";
+    return PartitionRecordKey(cluster_namespace, partition_id,
+                              "snapshot/triggers/bytes");
 }
 
 inline std::string PartitionSnapshotGapKey(
     const std::string& cluster_namespace, uint32_t partition_id,
     const std::string& reporter) {
-    return PartitionSnapshotTriggerPrefix(cluster_namespace) +
-           std::to_string(partition_id) + "/gap/" + reporter;
+    return PartitionRecordKey(cluster_namespace, partition_id,
+                              "snapshot/triggers/gap/" + reporter);
 }
 
 inline std::string PartitionSnapshotJobPrefix(
     const std::string& cluster_namespace) {
-    return CvmNamespaceRoot(cluster_namespace) + "snapshot_jobs/";
+    return AssignmentPrefix(cluster_namespace);
 }
 
 inline std::string PartitionSnapshotJobKey(const std::string& cluster_namespace,
                                            uint32_t partition_id) {
-    return PartitionSnapshotJobPrefix(cluster_namespace) +
-           std::to_string(partition_id);
+    return PartitionRecordKey(cluster_namespace, partition_id, "snapshot/job");
 }
 
 inline std::string PartitionObjectEstimateKey(
@@ -287,24 +335,30 @@ inline std::string PartitionObjectEstimateKey(
            std::to_string(partition_id);
 }
 
+inline std::string PartitionObjectObservationKey(
+    const std::string& cluster_namespace, uint32_t partition_id,
+    bool fixed_partitions = true) {
+    return PartitionObjectEstimateKey(cluster_namespace, partition_id,
+                                      fixed_partitions) + "/observation";
+}
+
 inline std::string PartitionReadyPrefix(const std::string& cluster_namespace,
                                         bool fixed_partitions = true) {
-    return CvmNamespaceRoot(cluster_namespace) +
-           (fixed_partitions ? "partition_ready/" : "rank_ready/");
+    return fixed_partitions ? AssignmentPrefix(cluster_namespace)
+                            : CvmNamespaceRoot(cluster_namespace) + "rank_ready/";
 }
 
 inline std::string PartitionReadyKey(const std::string& cluster_namespace,
                                      uint32_t partition_id,
                                      bool fixed_partitions = true) {
-    return PartitionReadyPrefix(cluster_namespace, fixed_partitions) +
-           std::to_string(partition_id);
+    return fixed_partitions ? PartitionRecordKey(cluster_namespace, partition_id, "ready")
+                            : PartitionReadyPrefix(cluster_namespace, false) +
+                                  std::to_string(partition_id);
 }
 
 inline std::string ReshardIntentKey(const std::string& cluster_namespace,
                                      uint32_t partition_id) {
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%05u", partition_id);
-    return ReshardIntentPrefix(cluster_namespace) + buf;
+    return PartitionRecordKey(cluster_namespace, partition_id, "reshard_intent");
 }
 
 }  // namespace cvm

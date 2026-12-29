@@ -317,7 +317,7 @@ TEST(WatchdogAdmissionTest, AdmissionKeyVariants) {
 TEST(WatchdogAdmissionTest, RegisterMemberWithoutEtcdReturnsAnError) {
     int64_t revision = 0;
     const ErrorCode err = RegisterMember("cov-watchdog", "master-a",
-                                         "/cvm/cov-watchdog/masters/master-a",
+                                         "/cvm/cov-watchdog/submasters/master-a/registration",
                                          "value", 7, revision);
     EXPECT_NE(err, ErrorCode::OK);
 }

@@ -32,6 +32,9 @@ struct OpLogBatchStandbyPollResult {
     size_t applied_batches{0};
     DurablePrefix durable_prefix{};
     uint64_t compaction_floor{0};
+    ErrorCode initial_fatal_error{ErrorCode::OK};
+    ErrorCode floor_read_error{ErrorCode::OK};
+    ErrorCode floor_recheck_error{ErrorCode::OK};
 };
 
 class OpLogBatchStandbyReader {

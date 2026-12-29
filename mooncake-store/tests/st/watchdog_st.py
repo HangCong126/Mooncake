@@ -167,8 +167,8 @@ def scenario(args, root, etcd_binary):
         admission = monitor.Admission(
             etcd, {"cluster_id": namespace, "master_id": first}
         )
-        member_a = prefix + "masters/" + first
-        member_b = prefix + "masters/" + second
+        member_a = prefix + "submasters/" + first + "/registration"
+        member_b = prefix + "submasters/" + second + "/registration"
 
         def generation(number):
             current = admission.status()
@@ -221,7 +221,7 @@ def scenario(args, root, etcd_binary):
         wait_for("second registration", lambda: etcd.get(member_b))
 
         def assignment():
-            return monitor.decoded(etcd.get(prefix + "partitions/0000"))
+            return monitor.decoded(etcd.get(prefix + "partitions/0000/assignment"))
 
         original = wait_for(
             "initial partition owner",
@@ -415,14 +415,14 @@ def check_guardrails(runtime, invoke, etcd, admission, assignment, original):
     instance = admission.status()
     members_before = {
         row["key"]: row["create_revision"]
-        for row in etcd.members(admission.member_prefix)
+        for row in admission.registrations()
     }
 
     def verify_unchanged():
         assert admission.status() == instance
         assert {
             row["key"]: row["create_revision"]
-            for row in etcd.members(admission.member_prefix)
+            for row in admission.registrations()
         } == members_before
         assert etcd.get(admission.member)["create_revision"] == registration
         assert etcd.members(admission.events) == []
@@ -590,13 +590,15 @@ def check_peer_outage(cleanup, root, args, etcd, prefix, endpoints, addresses, o
     def registrations():
         return {
             row["key"]: row["create_revision"]
-            for row in etcd.members(prefix + "masters/")
+            for row in etcd.members(prefix + "submasters/")
+            if monitor.unb64(row["key"]).endswith("/registration")
         }
 
     def assignment_epochs():
         return {
             value["partition_id"]: (value["primary_id"], value["epoch"])
             for row in etcd.members(prefix + "partitions/")
+            if monitor.unb64(row["key"]).endswith("/assignment")
             for value in [monitor.decoded(row)]
         }
 
@@ -769,7 +771,7 @@ def scenario_dual(args, root, etcd_binary):
             runtimes.append(runtime)
             wait_for(
                 f"registration of {address}",
-                lambda: etcd.get(prefix + "masters/" + address),
+                lambda: etcd.get(prefix + "submasters/" + address + "/registration"),
             )
 
         wait_for(
@@ -779,6 +781,8 @@ def scenario_dual(args, root, etcd_binary):
         def original_partitions():
             owners = {}
             for row in etcd.members(prefix + "partitions/"):
+                if not monitor.unb64(row["key"]).endswith("/assignment"):
+                    continue
                 a = monitor.decoded(row)
                 if a["primary_id"] in addresses[:3] and len(a["standby_ids"]) == 2:
                     owners.setdefault(a["primary_id"], a)
@@ -861,7 +865,7 @@ def scenario_dual(args, root, etcd_binary):
 
                 wait_for("surviving standby replayed seeded write", recovered_baseline)
                 revisions.append(
-                    etcd.get(prefix + "masters/" + owner)["create_revision"]
+                    etcd.get(prefix + "submasters/" + owner + "/registration")["create_revision"]
                 )
             sample_healthy()
             injected = time.monotonic()
@@ -880,14 +884,14 @@ def scenario_dual(args, root, etcd_binary):
                 )
                 assert health["etcd_reachable"] and health["running"] == 1
                 assert (
-                    etcd.get(prefix + "masters/" + owner)["create_revision"]
+                    etcd.get(prefix + "submasters/" + owner + "/registration")["create_revision"]
                     == revisions[i]
                 )
         else:
             for process in processes[:2]:
                 assert send(process, signal.SIGSTOP)
 
-        targets = {prefix + "masters/" + address for address in addresses[:2]}
+        targets = {prefix + "submasters/" + address + "/registration" for address in addresses[:2]}
 
         def live_fences():
             sample_healthy()
@@ -905,7 +909,7 @@ def scenario_dual(args, root, etcd_binary):
             assert dropped.is_set() and len(dropped_ids) == 1
             assert (
                 monitor.decoded(etcd.get(event_prefix + dropped_ids[0]))["member"]
-                == prefix + "masters/" + addresses[0]
+                == prefix + "submasters/" + addresses[0] + "/registration"
             )
             for i, connection in enumerate(blocked):
                 (failpoints[i] / "watchdog_put_end_after_route_check.release").touch()

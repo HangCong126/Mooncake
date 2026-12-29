@@ -67,6 +67,12 @@ class EtcdHelper {
     // read_revision is also available when the key is absent.
     static bool ProbeQuorum(std::string_view key, int timeout_ms);
     static tl::expected<bool, ErrorCode> HasNoSpaceAlarm(int timeout_ms);
+    struct BackendUsageSample {
+        uint64_t max_bytes{0};
+        int successful{0};
+        int total{0};
+    };
+    static BackendUsageSample SampleBackendUsage(int timeout_ms);
     static tl::expected<uint64_t, ErrorCode> MaxBackendBytes(int timeout_ms);
     static ErrorCode GetRevisioned(std::string_view key, bool serializable,
                                    std::string& value,
@@ -197,6 +203,8 @@ class EtcdHelper {
      * @param timeout_ms: Wait timeout in milliseconds.
      * @return: Error code.
      */
+    // Only confirms local cancellation registration. Use KeepAliveOnce to
+    // confirm a response from the etcd server.
     static ErrorCode WaitKeepAliveReady(EtcdLeaseId lease_id, int timeout_ms);
 
     /*
@@ -255,6 +263,13 @@ class EtcdHelper {
         const size_t end_key_size, size_t limit, std::string& json,
         EtcdRevisionId& revision_id, bool serializable = false);
 
+    // Optional fixed revision and key projection for a range snapshot.
+    static ErrorCode GetRangeAsJson(
+        const char* start_key, size_t start_key_size, const char* end_key,
+        size_t end_key_size, size_t limit, std::string& json,
+        EtcdRevisionId& revision_id, bool serializable,
+        EtcdRevisionId at_revision, bool keys_only);
+
     /*
      * @brief Get the first key with a given prefix (sorted by key).
      * @param prefix: The prefix to search for.
@@ -305,6 +320,14 @@ class EtcdHelper {
         void (*callback_func)(void*, const char*, size_t, const char*, size_t,
                               int, int64_t),
         bool event_revision = false);
+
+    // Prefix watch with an independent cancellation handle. Progress is
+    // reported only after the response's events have all been dispatched.
+    static ErrorCode WatchWithPrefixFromRevision(
+        std::string_view prefix, std::string_view handle,
+        EtcdRevisionId start_revision, void* callback_context,
+        void (*callback)(void*, const char*, size_t, const char*, size_t, int,
+                         int64_t));
 
     /*
      * @brief Cancel watching a prefix.

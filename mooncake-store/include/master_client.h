@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <condition_variable>
 #include <map>
@@ -459,16 +460,16 @@ class MasterClient {
      * @brief Removes objects from the master whose keys match a regex pattern.
      * @param str The regular expression string to match against object keys.
      * @param force If true, skip lease and replication task checks
-     * @return An expected object containing the number of removed objects on
-     * success, or an ErrorCode on failure.
+     * @return The number removed by the connected master, or an ErrorCode.
+     * In SubMaster HA, this count covers only that master's work.
      */
     [[nodiscard]] tl::expected<long, ErrorCode> RemoveByRegex(
         const std::string& str, bool force = false);
 
     /**
-     * @brief Removes all objects and all its replicas
+     * @brief Requests removal of all eligible objects on the connected master.
      * @param force If true, skip lease and replication task checks
-     * @return tl::expected<long, ErrorCode> number of removed objects or error
+     * @return The number removed locally, or an ErrorCode.
      */
     [[nodiscard]] tl::expected<long, ErrorCode> RemoveAll(bool force = false);
 
@@ -1142,20 +1143,41 @@ class MasterClient {
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args&&... args);
 
+    template <auto ServiceMethod, typename ResultType, typename... Args>
+    [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
+    invoke_batch_rpc_at(const std::string& address, size_t input_size,
+                        Args&&... args);
+
     void WarmupRpcPool();
 
-    /**
-     * @brief Switches the underlying RPC pool to the submaster that owns the
-     * slot of the given key (single-target switching). Keeps the current
-     * connection when the routing table is not loaded (single-master mode).
-     * @return ErrorCode::OK on switch (or no-op), otherwise an error.
-     */
-    [[nodiscard]] ErrorCode SwitchToSubmaster(const std::string& tenant_id,
-                                              const std::string& key);
+    struct RoutedTarget {
+        std::shared_ptr<RpcClientPool::ClientPool> pool;
+        EtcdRevisionId revision{0};
+        std::string address;
+        uint64_t routing_generation{0};
+    };
+    [[nodiscard]] tl::expected<RoutedTarget, ErrorCode>
+    ResolveRoutedTarget(const std::string& tenant_id, const std::string& key);
+    ErrorCode CheckRoutedTargetVersion(const RoutedTarget& target);
+
+    struct RoutedVersionCheck {
+        std::mutex mutex;
+        EtcdRevisionId revision{0};
+        uint64_t routing_generation{0};
+        ErrorCode result{ErrorCode::RPC_FAIL};
+        std::chrono::steady_clock::time_point valid_until;
+    };
+    std::mutex routed_version_mutex_;
+    std::map<std::string, std::shared_ptr<RoutedVersionCheck>> routed_versions_;
 
     // Refreshes the previously configured CVM snapshot after a server reports
     // SLOT_NOT_OWNED. The caller remains responsible for a bounded retry.
     [[nodiscard]] ErrorCode RefreshSubmasterRouting(EtcdRevisionId previous);
+    ErrorCode ReloadRouteTableForRevision(bool serializable, EtcdRevisionId& read_revision,
+                                          std::optional<EtcdRevisionId> rejected_revision);
+    ErrorCode ApplyRouteTableForNamespace(std::string_view value,
+                                         EtcdRevisionId revision,
+                                         const std::string& ns, uint64_t generation);
 
     // Resolves a vsegment Partition to its owner. Decimal partition ids map
     // directly to the existing KV slot table; named partitions use the
@@ -1164,19 +1186,12 @@ class MasterClient {
     [[nodiscard]] tl::expected<std::string, ErrorCode>
     ResolveVSegmentSubmaster(const std::string& partition_id);
 
-    /**
-     * @brief 带 slot 迁移重试语义的单 RPC 调用（Phase 6）。
-     * 对「已 SwitchToSubmaster 的 key」执行一次 RPC，并按错误码闭环处理：
-     *   - SLOT_NOT_OWNED：环已变化 → 刷新路由 + 重切 submaster，重试一次；
-     *   - SLOT_MIGRATING ：owner 已 expected 但元数据未就绪 → 退避（有界）后
-     *     原地重试，不刷新（环本身正确）。
-     * @tparam ServiceMethod 成员函数指针；ReturnType 为 RPC 返回值类型。
-     * @param tenant_id / key 仅用于错误重试时的 SwitchToSubmaster 路由。
-     * @param args 原样按值转发给 invoke_rpc（多次调用安全，不会被 move 掉）。
-     */
+    // Each attempt keeps its selected pool alive. A stale result resolves a
+    // fresh target and a migration retry keeps the first destination.
     template <auto ServiceMethod, typename ReturnType, typename... Args>
     [[nodiscard]] tl::expected<ReturnType, ErrorCode> InvokeRoutedWithSlotRetry(
-        RoutedCallTiming* timing, const std::string& tenant_id,
+        const RoutedTarget& initial, RoutedCallTiming* timing,
+        const std::string& tenant_id,
         const std::string& key, uint32_t rpc_stat_key, Args... args);
 
     /**
@@ -1197,12 +1212,6 @@ class MasterClient {
         const std::string& tenant_id, const std::vector<std::string>& keys,
         std::vector<tl::expected<ResultType, ErrorCode>>& results,
         SendGroupFn send_group);
-
-    /**
-     * @brief Switches the underlying RPC pool to the given submaster address.
-     * @param address Submaster address (primary_master_id).
-     */
-    void SwitchToSubmasterByAddress(const std::string& address);
 
     /**
      * @brief Groups key indices by their owning submaster. Keys without a
@@ -1261,7 +1270,11 @@ class MasterClient {
     mutable std::mutex routing_config_mutex_;
     std::condition_variable routing_changed_;
     EtcdRevisionId route_revision_{0};
+    std::chrono::steady_clock::time_point route_last_installed_;
+    std::chrono::steady_clock::time_point route_next_rejection_log_;
+    uint64_t route_rejections_{0};
     std::string routing_cluster_namespace_;
+    uint64_t routing_config_generation_{0};
     // Metrics for tracking RPC operations
     MasterClientMetric* metrics_;
     std::shared_ptr<coro_io::client_pools<coro_rpc::coro_rpc_client>>

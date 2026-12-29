@@ -26,10 +26,16 @@
 #include <future>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include <glog/logging.h>
+#if __has_include(<jsoncpp/json/json.h>)
+#include <jsoncpp/json/json.h>
+#else
+#include <json/json.h>
+#endif
 
 #include "cluster/test_port_allocator.h"
 #include "cluster/test_failpoint.h"
@@ -663,9 +669,10 @@ TEST_F(SubmasterMutationRoutingTest, BatchOperationsPreserveInputOrderAcrossOwne
     EXPECT_EQ(ReadBytes(*client, first[4]), payloads[4]);
 }
 
-// TC-F07. Hold out the moving partition from three callers' local route
-// tables. A successful Remove would become OBJECT_NOT_FOUND if replayed.
-TEST_F(SubmasterMutationRoutingTest, BatchRetriesOnlyKeysMissingFromTheRoute) {
+// TC-F07. Reject an incomplete table before migration, then retry only the
+// stale keys after its owner changes. Replaying a successful Remove would
+// return OBJECT_NOT_FOUND.
+TEST_F(SubmasterMutationRoutingTest, BatchRetriesStaleKeysAfterRejectingIncompleteRoute) {
     const auto store = AddWriteStore("default", MasterId(0));
     ASSERT_TRUE(store) << clientError();
     const auto writer = CreateClientWithStore("default", {}, false);
@@ -711,17 +718,40 @@ TEST_F(SubmasterMutationRoutingTest, BatchRetriesOnlyKeysMissingFromTheRoute) {
         ASSERT_EQ(ReadBytes(*writer, keys[i]), values[i]) << i;
     }
     ASSERT_TRUE(WaitStandbyCaughtUp(moving->partition_id));
-    std::erase_if(route->entries, [&](const auto& entry) {
-        return entry.partition_id == moving->partition_id;
-    });
-    std::string partial_route;
-    ST_ASSERT_OK(cvm::EtcdViewStore::SerializeRouteTable(*route, partial_route));
-    const auto partial_revision = reader.RouteRevision() + 1;
-    for (auto* caller : {&reader, &allocator, &remover}) {
-        ST_ASSERT_OK(caller->ApplyRouteTable(partial_route, partial_revision));
-        EXPECT_FALSE(caller->ResolveSubmaster(keys[1]));
-        EXPECT_FALSE(caller->ResolveSubmaster(keys[4]));
-    }
+    std::string raw;
+    ST_ASSERT_OK(cvm::EtcdViewStore::SerializeRouteTable(*route, raw));
+    Json::CharReaderBuilder builder;
+    Json::StreamWriterBuilder writer_builder;
+    Json::Value complete;
+    std::string errors;
+    std::istringstream input(raw);
+    ASSERT_TRUE(Json::parseFromStream(builder, input, &complete, &errors)) << errors;
+
+    const auto first_revision = reader.RouteRevision() + 1;
+    const auto reject = [&](const Json::Value& candidate, EtcdRevisionId revision,
+                            ErrorCode expected = ErrorCode::INVALID_VERSION) {
+        const auto invalid = Json::writeString(writer_builder, candidate);
+        for (auto* caller : {&reader, &allocator, &remover}) {
+            const auto installed = caller->RouteRevision();
+            EXPECT_EQ(caller->ApplyRouteTable(invalid, revision), expected);
+            EXPECT_EQ(caller->RouteRevision(), installed);
+            EXPECT_EQ(caller->ResolveSubmaster(keys[1]), moving->primary_id);
+            EXPECT_EQ(caller->ResolveSubmaster(keys[4]), moving->primary_id);
+        }
+    };
+    const auto row = static_cast<Json::ArrayIndex>(moving->partition_id);
+    auto missing = complete;
+    ASSERT_TRUE(missing["entries"].removeIndex(row, nullptr));
+    reject(missing, first_revision);
+    auto duplicate = complete;
+    duplicate["entries"][row]["partition_id"] = partitions[0];
+    reject(duplicate, first_revision + 1);
+    auto out_of_range = complete;
+    out_of_range["entries"][row]["partition_id"] = cvm::kPartitionCount;
+    reject(out_of_range, first_revision + 2, ErrorCode::DESERIALIZE_FAIL);
+    auto unknown_schema = complete;
+    unknown_schema["schema_version"] = cvm::kPartitionLayoutVersion + 1;
+    reject(unknown_schema, first_revision + 3);
 
     const auto request = cluster().CvmPost(donor, "/reshard?partition_id=" +
         std::to_string(moving->partition_id) + "&target=" + receiver);
@@ -732,7 +762,7 @@ TEST_F(SubmasterMutationRoutingTest, BatchRetriesOnlyKeysMissingFromTheRoute) {
         [&] {
             EtcdRevisionId revision = 0;
             return probe.ReloadRouteTable(false, revision) == ErrorCode::OK &&
-                   probe.RouteRevision() > partial_revision &&
+                   probe.RouteRevision() >= first_revision &&
                    probe.ResolveSubmaster(keys[1]) == receiver;
         }, kDefaultWaitMs));
 

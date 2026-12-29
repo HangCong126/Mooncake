@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include <glog/logging.h>
 
@@ -36,6 +37,7 @@
 #include "cvm/etcd_view_store.h"
 #include "cvm/legacy_partition_layout.h"
 #include "etcd_helper.h"
+#include "ha/oplog/oplog_batch_types.h"
 #include "partition/partition_router.h"
 #include "submaster/submaster_test_base.h"
 
@@ -171,45 +173,28 @@ TEST_F(SubmasterStartupTest, LegacyLayoutIsDisabledByDefault) {
     const auto status = StartAndWaitForExit(120);
     ASSERT_TRUE(status.has_value()) << cluster().MasterLog(0);
     EXPECT_NE(*status, 0);
-    EXPECT_TRUE(cluster().MasterLogContains(0, "legacy_layout_enabled=0"))
+    EXPECT_TRUE(cluster().MasterLogContains(0, "Invalid fixed SubMaster storage layout"))
         << cluster().MasterLog(0);
 }
 
-TEST_F(SubmasterStartupLegacyLayoutTest, OpensPersistedRankNamespace) {
+TEST_F(SubmasterStartupLegacyLayoutTest, RejectsPersistedRankNamespace) {
     ST_ASSERT_OK(SeedLegacyLayout(cluster().ns()));
-    ASSERT_TRUE(cluster().StartMaster(0)) << cluster().LastFailure();
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] {
-            const auto response = cluster().CvmGet(0, "/ring_slots");
-            return response.status == 200 &&
-                   response.body.find("\"slot_group_count\":2") !=
-                       std::string::npos &&
-                   cluster().AdminHealthOf(0).serviceReady;
-        },
-        120000, 200))
-        << cluster().MasterLog(0);
-
-    std::vector<cvm::PartitionAssign> assignments;
-    ViewVersionId revision = 0;
-    ST_ASSERT_OK(cvm::EtcdViewStore::LoadAllPartitionAssigns(
-        cluster().ns(), assignments, revision, false));
-    ASSERT_EQ(assignments.size(), 2u);
-    EXPECT_EQ(assignments[0].partition_id, 0u);
-    EXPECT_EQ(assignments[1].partition_id, 1u);
-    EXPECT_EQ(assignments[0].primary_id, cluster().master(0).id);
-    EXPECT_EQ(assignments[1].primary_id, cluster().master(0).id);
+    const auto status = StartAndWaitForExit(120);
+    ASSERT_TRUE(status.has_value()) << cluster().MasterLog(0);
+    EXPECT_NE(*status, 0);
+    EXPECT_TRUE(cluster().MasterLogContains(
+        0, "Invalid fixed SubMaster storage layout"));
 }
 
 TEST_F(SubmasterStartupLegacyLayoutTest, NewNamespaceStillUsesFixedLayout) {
     ASSERT_TRUE(cluster().StartMaster(0)) << cluster().LastFailure();
     ASSERT_TRUE(cluster().WaitForExpectedResult(
         [&] {
-            cvm::PartitionLayout layout;
-            ViewVersionId revision = 0;
-            return cvm::EtcdViewStore::LoadClusterMeta(
-                       cluster().ns(), layout, revision) == ErrorCode::OK &&
-                   layout.fixed_partitions() &&
-                   layout.partition_count == cvm::kPartitionCount;
+            cvm::RouteTable table;
+            std::string raw;
+            return cvm::EtcdViewStore::LoadRouteTable(
+                       cluster().ns(), table, raw) == ErrorCode::OK &&
+                   cvm::IsCompleteFixedRouteTable(table);
         },
         120000, 200))
         << cluster().MasterLog(0);
@@ -269,26 +254,140 @@ TEST_F(SubmasterStartupLegacyLayoutTest,
               "a-second");
 }
 
-// Inconsistent bootstrap state must never be overwritten.
-TEST_F(SubmasterStartupTest, MasterRefusesAssignmentsWithoutLayoutMetadata) {
-    const std::string key = cvm::AssignmentKey(cluster().ns(), 0);
-    const std::string value = "{}";
-    ST_ASSERT_OK(
-        EtcdHelper::Put(key.c_str(), key.size(), value.c_str(), value.size()));
+class SubmasterBrokenLayoutTest
+    : public SubmasterStartupTest,
+      public ::testing::WithParamInterface<int> {
+   protected:
+    void ExpectRejection(const std::string& bad_key) {
+        const auto& ns = cluster().ns();
+        const std::vector<std::string> prefixes{cvm::CvmNamespaceRoot(ns),
+                                               "/oplog/" + ns + "/"};
+        const auto snapshot = [](const std::string& prefix, std::string& json) {
+            const auto end = cvm::PrefixEnd(prefix);
+            EtcdRevisionId revision = 0;
+            return EtcdHelper::GetRangeAsJson(prefix.data(), prefix.size(),
+                                             end.data(), end.size(), 0, json,
+                                             revision);
+        };
+        std::vector<std::string> before(prefixes.size());
+        for (size_t i = 0; i < prefixes.size(); ++i) {
+            ST_ASSERT_OK(snapshot(prefixes[i], before[i]));
+        }
 
-    const auto status = StartAndWaitForExit(120);
-    ASSERT_TRUE(status.has_value()) << cluster().MasterLog(0);
-    EXPECT_NE(*status, 0);
-    EXPECT_TRUE(cluster().MasterLogContains(0, "CVM layout metadata missing"))
-        << cluster().MasterLog(0);
+        const auto status = StartAndWaitForExit(120);
+        ASSERT_TRUE(status) << cluster().MasterLog(0);
+        EXPECT_NE(*status, 0);
+        EXPECT_TRUE(cluster().MasterLogContains(
+            0, "Invalid fixed SubMaster storage layout: namespace=" +
+                   cluster().ns() + " key=" + bad_key))
+            << cluster().MasterLog(0);
 
-    // No layout metadata was written over the assignment data.
-    cvm::PartitionLayout meta;
-    ViewVersionId version = 0;
-    EXPECT_EQ(
-        cvm::EtcdViewStore::LoadClusterMeta(cluster().ns(), meta, version),
-        ErrorCode::ETCD_KEY_NOT_EXIST);
+        for (size_t i = 0; i < prefixes.size(); ++i) {
+            SCOPED_TRACE(prefixes[i]);
+            std::string after;
+            ST_ASSERT_OK(snapshot(prefixes[i], after));
+            EXPECT_EQ(after, before[i]);
+        }
+        EXPECT_TRUE(LoadMasters().empty());
+        EXPECT_TRUE(EtcdGet(cvm::CvmLeaderKey(ns)).empty());
+        EXPECT_TRUE(EtcdGet(cvm::RouteTableKey(ns)).empty());
+    }
+
+    static ErrorCode PutRecord(const std::string& key, const std::string& value) {
+        return EtcdHelper::Put(key.data(), key.size(), value.data(), value.size());
+    }
+
+    cvm::PartitionAssign Assignment(uint32_t id) {
+        cvm::PartitionAssign assignment;
+        assignment.partition_id = id;
+        assignment.primary_id = MasterId(0);
+        assignment.epoch = 1;
+        return assignment;
+    }
+};
+
+TEST_P(SubmasterBrokenLayoutTest, MasterRefusesBrokenAssignmentBeforeBootstrap) {
+    const auto& ns = cluster().ns();
+    const auto good_key = cvm::AssignmentKey(ns, 0);
+    const auto good_fence = cvm::PartitionOpLogFenceKey(ns, 0);
+    std::string raw;
+    const auto good = Assignment(0);
+    ST_ASSERT_OK(cvm::EtcdViewStore::SerializePartitionAssign(good, raw));
+    ST_ASSERT_OK(PutRecord(good_key, raw));
+    ST_ASSERT_OK(PutRecord(good_fence,
+                           cvm::PartitionOpLogFenceValue(good.primary_id, 1)));
+
+    auto key = cvm::AssignmentKey(ns, 7);
+    auto bad = Assignment(7);
+    switch (GetParam()) {
+        case 1: key = cvm::AssignmentPrefix(ns) + "7/assignment"; break;
+        case 2: key = cvm::AssignmentPrefix(ns) + "1024/assignment"; break;
+        case 3: bad.partition_id = 8; break;
+        case 4: bad.epoch = 0; break;
+        case 5: bad.state = 99; break;
+    }
+    ST_ASSERT_OK(cvm::EtcdViewStore::SerializePartitionAssign(bad, raw));
+    ST_ASSERT_OK(PutRecord(key, GetParam() == 0 ? "{}" : raw));
+    ASSERT_NO_FATAL_FAILURE(ExpectRejection(key));
 }
+
+INSTANTIATE_TEST_SUITE_P(InvalidAssignment, SubmasterBrokenLayoutTest,
+                         ::testing::Range(0, 6),
+                         [](const ::testing::TestParamInfo<int>& info) {
+                             const char* names[] = {"Malformed", "Unpadded",
+                                 "OutOfRange", "MismatchedId", "ZeroEpoch",
+                                 "UnknownState"};
+                             return names[info.param];
+                         });
+
+class SubmasterFenceLayoutTest : public SubmasterBrokenLayoutTest {};
+
+TEST_P(SubmasterFenceLayoutTest, RefusesOrphanLogOrConflictingFence) {
+    const auto& ns = cluster().ns();
+    const auto assignment_key = cvm::AssignmentKey(ns, 0);
+    const auto fence_key = cvm::PartitionOpLogFenceKey(ns, 0);
+    const auto log_key = BuildBatchRecordKey(ns, 1, "p/7");
+    const auto assignment = Assignment(0);
+    std::string raw;
+    ST_ASSERT_OK(cvm::EtcdViewStore::SerializePartitionAssign(assignment, raw));
+    ST_ASSERT_OK(PutRecord(assignment_key, raw));
+    if (GetParam() != 1) {
+        const auto owner = GetParam() == 2 ? "other-owner" : assignment.primary_id;
+        const auto epoch = GetParam() == 3 ? 2 : assignment.epoch;
+        ST_ASSERT_OK(PutRecord(fence_key, cvm::PartitionOpLogFenceValue(owner, epoch)));
+    }
+    if (GetParam() == 0) {
+        ST_ASSERT_OK(PutRecord(log_key, "orphan batch"));
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectRejection(GetParam() == 0 ? log_key : assignment_key));
+
+    if (GetParam() == 0) {
+        ST_ASSERT_OK(EtcdHelper::TxnCompareAndPut(
+            {{log_key, EtcdHelper::TxnCompareKind::kValueEquals, "orphan batch"}},
+            {}, {log_key}));
+    }
+    ST_ASSERT_OK(PutRecord(fence_key, cvm::PartitionOpLogFenceValue(
+                                         assignment.primary_id, assignment.epoch)));
+    ASSERT_TRUE(cluster().RestartMaster(0)) << cluster().LastFailure();
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            const auto route = LoadRoute();
+            return route && cvm::IsCompleteFixedRouteTable(*route);
+        }, 120000, 200)) << cluster().MasterLog(0);
+    const auto repaired = LoadPartition(0);
+    ASSERT_TRUE(repaired);
+    EXPECT_EQ(repaired->primary_id, assignment.primary_id);
+    EXPECT_EQ(repaired->epoch, assignment.epoch);
+}
+
+INSTANTIATE_TEST_SUITE_P(InvalidFence, SubmasterFenceLayoutTest,
+                         ::testing::Range(0, 4),
+                         [](const ::testing::TestParamInfo<int>& info) {
+                             const char* names[] = {"OrphanLog", "MissingFence",
+                                                    "WrongOwner", "WrongEpoch"};
+                             return names[info.param];
+                         });
 
 }  // namespace
 

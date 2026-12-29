@@ -41,13 +41,15 @@ ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
         char* err_msg = nullptr;
         int ret = NewStoreEtcdClient(const_cast<char*>(etcd_endpoints.c_str()),
                                      &err_msg);
-        // ret == -2 means the etcd client has already been initialized
+        // Go returns -2 only for an existing client with the same endpoints.
         if (ret != 0 && ret != -2) {
-            LOG(ERROR) << "Failed to initialize etcd client: " << err_msg;
+            LOG(ERROR) << "Failed to initialize etcd client: "
+                       << (err_msg ? err_msg : "");
             free(err_msg);
-            err_msg = nullptr;
-            return ErrorCode::ETCD_OPERATION_ERROR;
+            return ret == -3 ? ErrorCode::INVALID_PARAMS
+                             : ErrorCode::ETCD_OPERATION_ERROR;
         }
+        free(err_msg);
         // Record the connection to avoid future connection attempts
         connected_endpoints_ = etcd_endpoints;
         etcd_connected_ = true;
@@ -117,6 +119,14 @@ tl::expected<bool, ErrorCode> EtcdHelper::HasNoSpaceAlarm(int timeout_ms) {
         return tl::unexpected(ErrorCode::ETCD_OPERATION_ERROR);
     }
     return result != 0;
+}
+
+EtcdHelper::BackendUsageSample EtcdHelper::SampleBackendUsage(int timeout_ms) {
+    BackendUsageSample sample;
+    const auto bytes = EtcdStoreBackendUsageWrapper(
+        timeout_ms, &sample.successful, &sample.total);
+    if (bytes >= 0) sample.max_bytes = static_cast<uint64_t>(bytes);
+    return sample;
 }
 
 tl::expected<uint64_t, ErrorCode> EtcdHelper::MaxBackendBytes(int timeout_ms) {
@@ -585,9 +595,18 @@ ErrorCode EtcdHelper::GetKeysAsJson(std::span<const std::string> keys,
 }
 
 ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, size_t start_key_size, const char* end_key,
+    size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
+    return GetRangeAsJson(start_key, start_key_size, end_key, end_key_size,
+                          limit, json, revision_id, serializable, 0, false);
+}
+
+ErrorCode EtcdHelper::GetRangeAsJson(
     const char* start_key, const size_t start_key_size, const char* end_key,
     const size_t end_key_size, size_t limit, std::string& json,
-    EtcdRevisionId& revision_id, bool serializable) {
+    EtcdRevisionId& revision_id, bool serializable,
+    EtcdRevisionId at_revision, bool keys_only) {
     char* err_msg = nullptr;
     char* json_ptr = nullptr;
     int json_size = 0;
@@ -596,10 +615,18 @@ ErrorCode EtcdHelper::GetRangeAsJson(
     const auto get_range = serializable
                                ? EtcdStoreGetSerializableRangeAsJsonWrapper
                                : EtcdStoreGetRangeAsJsonWrapper;
-    int ret =
-        get_range(const_cast<char*>(start_key), (int)start_key_size,
-                  const_cast<char*>(end_key), (int)end_key_size, (int)limit,
-                  &json_ptr, &json_size, &go_revision_id, &err_msg);
+    int ret = 0;
+    if (at_revision > 0 || keys_only) {
+        ret = EtcdStoreGetRangeAtRevisionAsJsonWrapper(
+            const_cast<char*>(start_key), static_cast<int>(start_key_size),
+            const_cast<char*>(end_key), static_cast<int>(end_key_size),
+            static_cast<int>(limit), at_revision, keys_only, &json_ptr,
+            &json_size, &go_revision_id, &err_msg);
+    } else {
+        ret = get_range(const_cast<char*>(start_key), (int)start_key_size,
+                        const_cast<char*>(end_key), (int)end_key_size, (int)limit,
+                        &json_ptr, &json_size, &go_revision_id, &err_msg);
+    }
     if (ret != 0) {
         LOG(ERROR) << "start_key=" << std::string(start_key, start_key_size)
                    << ", end_key=" << std::string(end_key, end_key_size)
@@ -699,6 +726,21 @@ ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
         return ErrorCode::ETCD_OPERATION_ERROR;
     }
     return ErrorCode::OK;
+}
+
+ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
+    std::string_view prefix, std::string_view handle,
+    EtcdRevisionId start_revision, void* callback_context,
+    void (*callback)(void*, const char*, size_t, const char*, size_t, int,
+                     int64_t)) {
+    char* message = nullptr;
+    const int rc = EtcdStoreWatchPrefixWithHandleFromRevisionWrapper(
+        const_cast<char*>(prefix.data()), static_cast<int>(prefix.size()),
+        const_cast<char*>(handle.data()), static_cast<int>(handle.size()),
+        start_revision, callback_context, reinterpret_cast<void*>(callback),
+        &message);
+    free(message);
+    return rc == 0 ? ErrorCode::OK : ErrorCode::ETCD_OPERATION_ERROR;
 }
 
 ErrorCode EtcdHelper::WatchKeyFromRevision(
@@ -824,12 +866,22 @@ tl::expected<bool, ErrorCode> EtcdHelper::HasNoSpaceAlarm(int) {
     return tl::unexpected(ErrorCode::ETCD_OPERATION_ERROR);
 }
 
+EtcdHelper::BackendUsageSample EtcdHelper::SampleBackendUsage(int) {
+    return {};
+}
+
 tl::expected<uint64_t, ErrorCode> EtcdHelper::MaxBackendBytes(int) {
     return tl::unexpected(ErrorCode::ETCD_OPERATION_ERROR);
 }
 
 ErrorCode EtcdHelper::GetRevisioned(std::string_view, bool, std::string&,
                                     EtcdRevisionId&, EtcdRevisionId&) {
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
+    std::string_view, std::string_view, EtcdRevisionId, void*,
+    void (*)(void*, const char*, size_t, const char*, size_t, int, int64_t)) {
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
@@ -971,9 +1023,18 @@ ErrorCode EtcdHelper::GetKeysAsJson(std::span<const std::string>, std::string&) 
 }
 
 ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, size_t start_key_size, const char* end_key,
+    size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
+    return GetRangeAsJson(start_key, start_key_size, end_key, end_key_size,
+                          limit, json, revision_id, serializable, 0, false);
+}
+
+ErrorCode EtcdHelper::GetRangeAsJson(
     const char* start_key, const size_t start_key_size, const char* end_key,
     const size_t end_key_size, size_t limit, std::string& json,
-    EtcdRevisionId& revision_id, bool serializable) {
+    EtcdRevisionId& revision_id, bool serializable,
+    EtcdRevisionId at_revision, bool keys_only) {
     (void)start_key;
     (void)start_key_size;
     (void)end_key;
@@ -982,6 +1043,8 @@ ErrorCode EtcdHelper::GetRangeAsJson(
     (void)json;
     (void)revision_id;
     (void)serializable;
+    (void)at_revision;
+    (void)keys_only;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }

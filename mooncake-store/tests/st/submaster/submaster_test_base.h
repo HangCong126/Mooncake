@@ -107,6 +107,10 @@ class SubmasterTestBase : public ClusterTest {
                                             const std::string &standbyId);
     // Raw etcd read of the case cluster; empty string when absent.
     std::string EtcdGet(const std::string &key, bool *found = nullptr);
+    std::string FindEtcdctl() const;
+    void ReadLeaseAt(const std::string& key, EtcdRevisionId revision,
+                     EtcdLeaseId& lease);
+    bool CompactEtcd(EtcdRevisionId revision);
 
     // Index of the master with this id, -1 when it is not a member.
     int MasterIndexOf(const std::string &masterId) const;

@@ -472,7 +472,7 @@ DEFINE_string(ha_mode, "single_master", "HA mode: single_master | submaster.");
 DEFINE_uint32(cvm_http_port, 0,
               "Port for the CVM external HTTP API (CvmHttpServer). 0 keeps it "
               "disabled.");
-DEFINE_string(cvm_http_host, "0.0.0.0",
+DEFINE_string(cvm_http_host, "127.0.0.1",
               "Bind host for the CVM external HTTP API (CvmHttpServer).");
 // 资源事实（Store 注册时上报到 SegmentDescriptor，供 vsegment 自动发现）。
 DEFINE_string(cvm_segment_default_medium, "REGISTERED_MEMORY",
@@ -508,8 +508,10 @@ DEFINE_string(snapshot_object_store_type, "",
 DEFINE_int32(oplog_poll_interval_ms, 1000,
              "Batch-record standby poll interval.");
 DEFINE_uint32(oplog_batch_max_entries, 1024,
-              "Maximum number of committed/reserved entries in the open "
-              "batch-record OpLog waiting batch.");
+              "Maximum entries in one persisted OpLog batch.");
+DEFINE_uint32(oplog_max_pending_entries, 0,
+              "Waiting entry limit before sealing an OpLog batch. Zero uses "
+              "the batch entry limit.");
 DEFINE_uint32(batch_oplog_retry_timeout_sec, 180,
               "Maximum time to retry transient batch OpLog standby errors.");
 
@@ -885,6 +887,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
+    default_config.GetUInt32("oplog_max_pending_entries",
+                             &master_config.oplog_max_pending_entries,
+                             FLAGS_oplog_max_pending_entries);
     default_config.GetUInt32("batch_oplog_retry_timeout_sec",
                              &master_config.batch_oplog_retry_timeout_sec,
                              FLAGS_batch_oplog_retry_timeout_sec);
@@ -1514,6 +1519,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_max_pending_entries", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_max_pending_entries = FLAGS_oplog_max_pending_entries;
     }
     if ((google::GetCommandLineFlagInfo("batch_oplog_retry_timeout_sec",
                                         &info) &&

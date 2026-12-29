@@ -1,3 +1,4 @@
+#include "cvm/cvm_keys.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
 
 #include <gtest/gtest.h>
@@ -1195,6 +1196,8 @@ namespace {
 class PartitionOpLogReplicaTest : public ::testing::Test {
    protected:
     void SetUp() override {
+        ASSERT_EQ(backend_.Put(cvm::CheckpointHistoryGenerationKey(kCluster),
+                               "checkpoint-test-history"), ErrorCode::OK);
         const auto* previous = std::getenv(kCheckpointEnv);
         if (previous != nullptr) {
             previous_checkpoint_dir_ = previous;

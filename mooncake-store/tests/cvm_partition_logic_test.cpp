@@ -79,8 +79,8 @@ TEST(CvmPartitionLogicTest, NamespaceKeysAreBuiltFromTheRootPrefix) {
     EXPECT_EQ(cvm::CvmLeaderKey("ns"), "/cvm/ns/leader");
     EXPECT_EQ(cvm::CvmLeaderValue("m1", 42), "m1|42");
     EXPECT_EQ(cvm::CvmLeaderValue("m1", -7), "m1|-7");
-    EXPECT_EQ(cvm::MasterRegistrationPrefix("ns"), "/cvm/ns/masters/");
-    EXPECT_EQ(cvm::MasterRegistrationKey("ns", "m1"), "/cvm/ns/masters/m1");
+    EXPECT_EQ(cvm::MasterRegistrationPrefix("ns"), "/cvm/ns/submasters/");
+    EXPECT_EQ(cvm::MasterRegistrationKey("ns", "m1"), "/cvm/ns/submasters/m1/registration");
     EXPECT_EQ(cvm::ClusterMetaKey("ns"), "/cvm/ns/cluster_meta");
     EXPECT_EQ(cvm::SnapshotPrefix("ns"), "/cvm/ns/snapshot/");
     EXPECT_EQ(cvm::KvViewSnapshotKey("ns"), "/cvm/ns/snapshot/kv_view");
@@ -102,66 +102,67 @@ TEST(CvmPartitionLogicTest, NamespaceKeysAreBuiltFromTheRootPrefix) {
               "/cvm/ns/snapshot/m1/segments/seg-1");
     EXPECT_EQ(cvm::PartitionRoutePrefix("ns"), "/cvm/ns/partition_route/");
     EXPECT_EQ(cvm::PartitionRouteKey("ns", "7"), "/cvm/ns/partition_route/7");
-    EXPECT_EQ(cvm::RouteTableKey("ns"), "/cvm/ns/route_table");
+    EXPECT_EQ(cvm::RouteTableKey("ns"), "/cvm/ns/submaster_route_table");
     EXPECT_EQ(cvm::RebalanceControlKey("ns"), "/cvm/ns/rebalance_control");
-    EXPECT_EQ(cvm::ReshardIntentPrefix("ns"), "/cvm/ns/reshard_intent/");
-    EXPECT_EQ(cvm::ReshardIntentKey("ns", 7), "/cvm/ns/reshard_intent/00007");
+    EXPECT_EQ(cvm::ReshardIntentPrefix("ns"), "/cvm/ns/partitions/");
+    EXPECT_EQ(cvm::ReshardIntentKey("ns", 7), "/cvm/ns/partitions/0007/reshard_intent");
 }
 
 TEST(CvmPartitionLogicTest, PartitionScopedKeysUseTheRightLayoutNames) {
     EXPECT_EQ(cvm::AssignmentPrefix("ns"), "/cvm/ns/partitions/");
     EXPECT_EQ(cvm::AssignmentPrefix("ns", false), "/cvm/ns/ring_slots/");
-    EXPECT_EQ(cvm::AssignmentKey("ns", 0), "/cvm/ns/partitions/0000");
+    EXPECT_EQ(cvm::AssignmentKey("ns", 0), "/cvm/ns/partitions/0000/assignment");
     EXPECT_EQ(cvm::AssignmentKey("ns", cvm::kPartitionCount - 1),
-              "/cvm/ns/partitions/1023");
+              "/cvm/ns/partitions/1023/assignment");
     EXPECT_EQ(cvm::AssignmentKey("ns", 5, false), "/cvm/ns/ring_slots/00005");
     EXPECT_EQ(
         cvm::AssignmentKey("ns", cvm::kLegacyHashPartitionCount - 1, false),
         "/cvm/ns/ring_slots/16383");
 
-    EXPECT_EQ(cvm::PartitionOpLogFencePrefix("ns"), "/cvm/ns/oplog_fence/");
-    EXPECT_EQ(cvm::PartitionOpLogFenceKey("ns", 7), "/cvm/ns/oplog_fence/7");
+    EXPECT_EQ(cvm::PartitionOpLogFencePrefix("ns"), "/cvm/ns/partitions/");
+    EXPECT_EQ(cvm::PartitionOpLogFenceKey("ns", 7), "/cvm/ns/partitions/0007/oplog_fence");
     EXPECT_EQ(cvm::PartitionOpLogFenceValue("owner", 5), "owner|5");
     EXPECT_EQ(cvm::PartitionOpLogFenceValue("", 0), "|0");
     EXPECT_EQ(cvm::PartitionStandbyProgressKey("ns", 7, "m1"),
-              "/cvm/ns/standby_progress/7/m1");
+              "/cvm/ns/partitions/0007/standby_progress/m1");
     EXPECT_EQ(cvm::PartitionStandbyStalledKey("ns", 7, "m1"),
-              "/cvm/ns/standby_stalled/7/m1");
+              "/cvm/ns/partitions/0007/standby_stalled/m1");
     EXPECT_EQ(cvm::PartitionReplayWorkerKey("ns", "m1"),
-              "/cvm/ns/replay_workers/m1");
+              "/cvm/ns/submasters/m1/replay_workers");
     EXPECT_EQ(cvm::PartitionSnapshotTriggerPrefix("ns"),
-              "/cvm/ns/snapshot_triggers/");
+              "/cvm/ns/partitions/");
     EXPECT_EQ(cvm::PartitionSnapshotByteTriggerKey("ns", 7),
-              "/cvm/ns/snapshot_triggers/7/bytes");
+              "/cvm/ns/partitions/0007/snapshot/triggers/bytes");
     EXPECT_EQ(cvm::PartitionSnapshotGapKey("ns", 7, "m1"),
-              "/cvm/ns/snapshot_triggers/7/gap/m1");
-    EXPECT_EQ(cvm::PartitionSnapshotJobPrefix("ns"), "/cvm/ns/snapshot_jobs/");
-    EXPECT_EQ(cvm::PartitionSnapshotJobKey("ns", 7), "/cvm/ns/snapshot_jobs/7");
+              "/cvm/ns/partitions/0007/snapshot/triggers/gap/m1");
+    EXPECT_EQ(cvm::PartitionSnapshotJobPrefix("ns"), "/cvm/ns/partitions/");
+    EXPECT_EQ(cvm::PartitionSnapshotJobKey("ns", 7), "/cvm/ns/partitions/0007/snapshot/job");
     EXPECT_EQ(cvm::PartitionObjectEstimateKey("ns", 7),
               "/cvm/ns/partition_object_estimate/7");
     EXPECT_EQ(cvm::PartitionObjectEstimateKey("ns", 7, false),
               "/cvm/ns/rank_object_estimate/7");
-    EXPECT_EQ(cvm::PartitionReadyPrefix("ns"), "/cvm/ns/partition_ready/");
+    EXPECT_EQ(cvm::PartitionReadyPrefix("ns"), "/cvm/ns/partitions/");
     EXPECT_EQ(cvm::PartitionReadyPrefix("ns", false), "/cvm/ns/rank_ready/");
-    EXPECT_EQ(cvm::PartitionReadyKey("ns", 7), "/cvm/ns/partition_ready/7");
+    EXPECT_EQ(cvm::PartitionReadyKey("ns", 7), "/cvm/ns/partitions/0007/ready");
     EXPECT_EQ(cvm::PartitionReadyKey("ns", 7, false), "/cvm/ns/rank_ready/7");
 }
 
-TEST(CvmPartitionLogicTest, AssignmentKeyParserAcceptsPaddedAndUnpaddedIds) {
+TEST(CvmPartitionLogicTest, AssignmentKeyParserRequiresCanonicalFixedIdAndLeaf) {
     const auto prefix = cvm::AssignmentPrefix("ns");
     uint32_t id = 99;
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/0000",
+    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/0000/assignment",
                                                  prefix, id));
     EXPECT_EQ(id, 0u);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/1023",
+    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/1023/assignment",
                                                  prefix, id));
     EXPECT_EQ(id, 1023u);
-    EXPECT_TRUE(
-        cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/7", prefix, id));
-    EXPECT_EQ(id, 7u);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/00007",
-                                                 prefix, id));
-    EXPECT_EQ(id, 7u);
+    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
+        "/cvm/ns/partitions/7/assignment", prefix, id));
+    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
+        "/cvm/ns/partitions/00007/assignment", prefix, id));
+    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
+        "/cvm/ns/partitions/0007/ready", prefix, id));
+    EXPECT_EQ(id, 1023u);
 
     const auto legacy_prefix = cvm::AssignmentPrefix("ns", false);
     EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/ring_slots/16383",

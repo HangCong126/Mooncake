@@ -39,6 +39,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -495,15 +497,21 @@ func SetStoreEtcdMaxSendMessageBytes(maxBytes C.int32_t, errMsg **C.char) int {
 func NewStoreEtcdClient(endpoints *C.char, errMsg **C.char) int {
 	storeMutex.Lock()
 	defer storeMutex.Unlock()
-	if storeClient != nil {
-		*errMsg = C.CString("etcd client can be initialized only once")
-		return -2
-	}
-
 	validEndpoints := parseEtcdEndpoints(endpoints)
 	if len(validEndpoints) == 0 {
 		*errMsg = C.CString("no valid endpoints provided")
 		return -1
+	}
+	if storeClient != nil {
+		configured := slices.Clone(storeClient.Endpoints())
+		slices.Sort(configured)
+		requested := slices.Clone(validEndpoints)
+		slices.Sort(requested)
+		if !slices.Equal(slices.Compact(configured), slices.Compact(requested)) {
+			*errMsg = C.CString("existing etcd store client uses different endpoints")
+			return -3
+		}
+		return -2
 	}
 
 	clientConfig, err := newStoreClientConfig(validEndpoints)
@@ -676,6 +684,13 @@ func EtcdStoreNoSpaceAlarmWrapper(timeoutMs C.int) int {
 
 //export EtcdStoreMaxBackendBytesWrapper
 func EtcdStoreMaxBackendBytesWrapper(timeoutMs C.int) int64 {
+	var successful, total C.int
+	return EtcdStoreBackendUsageWrapper(timeoutMs, &successful, &total)
+}
+
+//export EtcdStoreBackendUsageWrapper
+func EtcdStoreBackendUsageWrapper(timeoutMs C.int, successful *C.int, total *C.int) int64 {
+	*successful, *total = 0, 0
 	cli := getStoreClient()
 	if cli == nil {
 		return -1
@@ -683,6 +698,7 @@ func EtcdStoreMaxBackendBytesWrapper(timeoutMs C.int) int64 {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	endpoints := cli.Endpoints()
+	*total = C.int(len(endpoints))
 	sizes := make(chan int64, len(endpoints))
 	for _, endpoint := range endpoints {
 		go func(endpoint string) {
@@ -696,8 +712,9 @@ func EtcdStoreMaxBackendBytesWrapper(timeoutMs C.int) int64 {
 	}
 	maxBytes := int64(-1)
 	for range endpoints {
-		if bytes := <-sizes; bytes > maxBytes {
-			maxBytes = bytes
+		if bytes := <-sizes; bytes >= 0 {
+			*successful += 1
+			maxBytes = max(maxBytes, bytes)
 		}
 	}
 	return maxBytes
@@ -1158,6 +1175,9 @@ func EtcdStoreCancelKeepAliveWrapper(leaseId int64, errMsg **C.char) int {
 	return 0
 }
 
+// EtcdStoreWaitKeepAliveReadyWrapper only waits for a registered cancellation
+// context. Call KeepAliveOnce if the caller needs to confirm a server reply.
+//
 //export EtcdStoreWaitKeepAliveReadyWrapper
 func EtcdStoreWaitKeepAliveReadyWrapper(leaseId int64, timeoutMs int, errMsg **C.char) int {
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
@@ -1503,15 +1523,56 @@ func EtcdStoreGetKeysAsJsonWrapper(keys **C.char, sizes *C.int, count C.int, out
 
 //export EtcdStoreGetRangeAsJsonWrapper
 func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char) int {
-	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, false)
+	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, false, 0, false)
 }
 
 //export EtcdStoreGetSerializableRangeAsJsonWrapper
 func EtcdStoreGetSerializableRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char) int {
-	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, true)
+	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, true, 0, false)
 }
 
-func etcdStoreGetRangeAsJson(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char, serializable bool) int {
+//export EtcdStoreGetRangeAtRevisionAsJsonWrapper
+func EtcdStoreGetRangeAtRevisionAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, revision C.longlong, keysOnly C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char) int {
+	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, false, int64(revision), keysOnly != 0)
+}
+
+// waitAfterAssignmentFirstPage lets the SubMaster ST commit a change between
+// two pages of one snapshot. The normal range deadline bounds the pause.
+func waitAfterAssignmentFirstPage(ctx context.Context, prefix string, revision int64) {
+	if !strings.HasPrefix(prefix, "/cvm/") || !strings.HasSuffix(prefix, "/partitions/") {
+		return
+	}
+	dir := os.Getenv("MOONCAKE_TEST_FAILPOINT_DIR")
+	if dir == "" {
+		return
+	}
+	base := filepath.Join(dir, "etcd_after_assignment_first_page")
+	claim, hit, release := base+".claimed", base+".hit", base+".release"
+	if os.Rename(base+".arm", claim) != nil {
+		return
+	}
+	defer os.Remove(claim)
+	defer os.Remove(hit)
+	_ = os.Remove(release)
+	if os.WriteFile(claim, []byte(strconv.FormatInt(revision, 10)), 0600) != nil ||
+		os.Rename(claim, hit) != nil {
+		return
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if os.Remove(release) == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func etcdStoreGetRangeAsJson(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char, serializable bool, revision int64, keysOnly bool) int {
 	cli := getStoreClient()
 	if cli == nil {
 		*errMsg = C.CString("etcd client not initialized")
@@ -1523,32 +1584,50 @@ func etcdStoreGetRangeAsJson(startKey *C.char, startKeySize C.int, endKey *C.cha
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	opts := []clientv3.OpOption{
-		clientv3.WithRange(end),
-		clientv3.WithSort(clientv3.SortByKey, clientv3.SortAscend),
+	const pageSize = 256
+	kvs := make([]storeKVPair, 0)
+	for {
+		count := int64(pageSize)
+		if limit > 0 {
+			count = int64(limit)
+		}
+		opts := []clientv3.OpOption{
+			clientv3.WithRange(end),
+			clientv3.WithSort(clientv3.SortByKey, clientv3.SortAscend),
+			clientv3.WithLimit(count),
+		}
+		if serializable {
+			opts = append(opts, clientv3.WithSerializable())
+		}
+		if revision > 0 {
+			opts = append(opts, clientv3.WithRev(revision))
+		}
+		if keysOnly {
+			opts = append(opts, clientv3.WithKeysOnly())
+		}
+		resp, err := cli.Get(ctx, start, opts...)
+		if err != nil {
+			*errMsg = C.CString(err.Error())
+			return -1
+		}
+		if revision == 0 {
+			revision = resp.Header.Revision
+			if limit == 0 && resp.More {
+				waitAfterAssignmentFirstPage(ctx, start, revision)
+			}
+		}
+		for _, kv := range resp.Kvs {
+			kvs = append(kvs, storeKVPair{
+				Key: string(kv.Key), Value: string(kv.Value),
+				CreateRevision: kv.CreateRevision, ModRevision: kv.ModRevision,
+			})
+		}
+		if limit > 0 || !resp.More || len(resp.Kvs) == 0 {
+			break
+		}
+		start = string(resp.Kvs[len(resp.Kvs)-1].Key) + "\x00"
 	}
-	if limit > 0 {
-		opts = append(opts, clientv3.WithLimit(int64(limit)))
-	}
-	if serializable {
-		opts = append(opts, clientv3.WithSerializable())
-	}
-	resp, err := cli.Get(ctx, start, opts...)
-	if err != nil {
-		*errMsg = C.CString(err.Error())
-		return -1
-	}
-
-	if resp != nil && resp.Header != nil {
-		*revisionId = C.longlong(resp.Header.Revision)
-	} else {
-		*revisionId = 0
-	}
-
-	kvs := make([]storeKVPair, 0, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		kvs = append(kvs, storeKVPair{Key: string(kv.Key), Value: string(kv.Value), CreateRevision: kv.CreateRevision, ModRevision: kv.ModRevision})
-	}
+	*revisionId = C.longlong(revision)
 	b, jerr := json.Marshal(kvs)
 	if jerr != nil {
 		*errMsg = C.CString(jerr.Error())
@@ -1641,6 +1720,11 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 	return watchStoreKey(p, p, startRevision, false, eventRevision != 0, callbackContext, callbackFunc, errMsg)
 }
 
+//export EtcdStoreWatchPrefixWithHandleFromRevisionWrapper
+func EtcdStoreWatchPrefixWithHandleFromRevisionWrapper(prefix *C.char, prefixSize C.int, handle *C.char, handleSize C.int, startRevision C.longlong, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
+	return watchStoreKey(C.GoStringN(prefix, prefixSize), C.GoStringN(handle, handleSize), startRevision, false, true, callbackContext, callbackFunc, errMsg)
+}
+
 //export EtcdStoreWatchKeyFromRevisionWrapper
 func EtcdStoreWatchKeyFromRevisionWrapper(key *C.char, keySize C.int, handle *C.char, handleSize C.int, startRevision C.longlong, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
 	return watchStoreKey(C.GoStringN(key, keySize), C.GoStringN(handle, handleSize), startRevision, true, true, callbackContext, callbackFunc, errMsg)
@@ -1708,10 +1792,11 @@ func watchStoreKey(key string, p string, startRevision C.longlong, exact bool, e
 		// WithCreatedNotify makes etcd send an initial response with
 		// Created == true as soon as the watch is registered server-side.
 		opts := []clientv3.OpOption{clientv3.WithCreatedNotify()}
-		if exact {
-			opts = append(opts, clientv3.WithProgressNotify())
-		} else {
+		if !exact {
 			opts = append(opts, clientv3.WithPrefix())
+		}
+		if eventRevision {
+			opts = append(opts, clientv3.WithProgressNotify())
 		}
 		if startRevision > 0 {
 			opts = append(opts, clientv3.WithRev(int64(startRevision)))
@@ -1738,7 +1823,7 @@ func watchStoreKey(key string, p string, startRevision C.longlong, exact bool, e
 				if watchResp.Created {
 					signalCreated(true)
 				}
-				if exact && watchResp.CompactRevision > 0 {
+				if eventRevision && watchResp.CompactRevision > 0 {
 					callback.invoke(nil, 0, nil, 0, 3, C.longlong(watchResp.CompactRevision))
 					return
 				}
@@ -1760,9 +1845,10 @@ func watchStoreKey(key string, p string, startRevision C.longlong, exact bool, e
 					respRev = watchResp.Header.Revision
 				}
 
-				if exact && watchResp.IsProgressNotify() {
+				if eventRevision && watchResp.IsProgressNotify() {
 					callback.invoke(nil, 0, nil, 0, 4, C.longlong(respRev))
 				}
+				var lastEventRev C.longlong
 				for _, event := range watchResp.Events {
 					select {
 					case <-ctx.Done():
@@ -1802,11 +1888,17 @@ func watchStoreKey(key string, p string, startRevision C.longlong, exact bool, e
 					}
 
 					callback.invoke(keyPtr, keySize, valuePtr, valueSize, eventType, modRev)
+					lastEventRev = modRev
 
 					C.free(unsafe.Pointer(keyPtr))
 					if valuePtr != nil {
 						C.free(unsafe.Pointer(valuePtr))
 					}
+				}
+				// A prefix watch can contain several events in the same revision.
+				// Publish the resume cursor only after dispatching the entire response.
+				if eventRevision && !exact && lastEventRev > 0 {
+					callback.invoke(nil, 0, nil, 0, 4, lastEventRev)
 				}
 			case <-ctx.Done():
 				notifyStorePrefixWatchBrokenOnce(p, callback, false)

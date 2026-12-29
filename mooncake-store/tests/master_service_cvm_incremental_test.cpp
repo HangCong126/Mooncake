@@ -532,12 +532,7 @@ TEST_F(MasterServiceCvmReplayTest, RecoveryPublishesOnlyObjectsInItsCurrentEpoch
     while (cvm::KeyToPartitionId(tenant, other_key) == partition) {
         other_key += 'x';
     }
-    cvm::PartitionLayout layout;
     std::string raw;
-    ASSERT_EQ(cvm::EtcdViewStore::SerializePartitionLayout(layout, raw),
-              ErrorCode::OK);
-    ASSERT_NO_FATAL_FAILURE(StoreRaw(cvm::ClusterMetaKey(cluster_), raw));
-
     auto config = MakeControllerConfig();
     config.cluster_namespace = cluster_;
     config.sync_interval = std::chrono::milliseconds(50);
@@ -548,6 +543,9 @@ TEST_F(MasterServiceCvmReplayTest, RecoveryPublishesOnlyObjectsInItsCurrentEpoch
     ASSERT_EQ(cvm::EtcdViewStore::SerializePartitionAssign(assignment, raw, true),
               ErrorCode::OK);
     ASSERT_NO_FATAL_FAILURE(StoreRaw(cvm::AssignmentKey(cluster_, partition), raw));
+    ASSERT_NO_FATAL_FAILURE(StoreRaw(
+        cvm::PartitionOpLogFenceKey(cluster_, partition),
+        cvm::PartitionOpLogFenceValue(assignment.primary_id, assignment.epoch)));
     cvm::CvmController controller(config);
     ASSERT_EQ(controller.Start(), ErrorCode::OK);
 
@@ -615,12 +613,6 @@ class MasterServicePartitionOpLogTest : public MasterServiceCvmReplayTest {
     void SetUp() override {
         MasterServiceCvmReplayTest::SetUp();
         if (HasFatalFailure() || IsSkipped()) return;
-        const auto layout_key = cvm::ClusterMetaKey(cluster_);
-        std::string raw;
-        ASSERT_EQ(cvm::EtcdViewStore::SerializePartitionLayout({}, raw),
-                  ErrorCode::OK);
-        ASSERT_NO_FATAL_FAILURE(StoreRaw(layout_key, raw));
-
         auto config = MakeControllerConfig();
         config.cluster_namespace = cluster_;
         config.master_id = kOwner;

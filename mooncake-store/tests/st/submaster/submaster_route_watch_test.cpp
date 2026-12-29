@@ -28,17 +28,16 @@
 // STALE_ROUTE refresh path cannot be the cause and the push is the only
 // remaining source (its 1 h fallback read is far outside every window here).
 //
-// The route table is never forged: it only moves when a real owner is killed
-// and the CVM controller takes its partitions over.
+// The controller publishes the routes the watcher should install. A sibling
+// key is used to verify that the exact route watch ignores other records.
 //
 // W4 (compaction) has an inherent timing race and is opt-in, see the case.
-
-#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -50,7 +49,7 @@
 #include <glog/logging.h>
 
 #include "client_service.h"
-#include "cluster/subprocess.h"
+#include "cluster/test_failpoint.h"
 #include "cluster/test_port_allocator.h"
 #include "cvm/cvm_keys.h"
 #include "cvm/cvm_types.h"
@@ -60,6 +59,18 @@
 
 namespace mooncake {
 namespace st {
+
+struct SubmasterRouteWatchAccess {
+    static EtcdRevisionId Revision(const Client& client) {
+        return client.master_client_.RouteRevision();
+    }
+
+    static std::optional<std::string> Owner(const Client& client,
+                                            const std::string& key) {
+        return client.master_client_.ResolveSubmaster(key);
+    }
+};
+
 namespace {
 
 // The push has to arrive inside this window (W1): the design asked for 15 s,
@@ -194,12 +205,62 @@ class SubmasterRouteWatchTest : public SubmasterTestBase {
 // for a refresh.
 
 TEST_F(SubmasterRouteWatchTest, W1_PushArrivesBeforeAnyBusinessRpc) {
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    constexpr uint32_t partition = 7;
+    const auto object = NewKeyOnPartition(partition);
+    ASSERT_FALSE(object.empty());
+    ST_ASSERT_OK(Put(object, "before-route-push"));
+    ASSERT_TRUE(WaitStandbyCaughtUp(partition));
+    const auto assignment = LoadPartition(partition);
+    ASSERT_TRUE(assignment && !assignment->standby_ids.empty());
+    const int source = MasterIndexOf(assignment->primary_id);
+    ASSERT_GE(source, 0);
+    const auto target = assignment->standby_ids.front();
     const auto watcher = StartWatcher();
     ASSERT_NE(watcher, nullptr) << watcherError();
     const auto before = LivingAddresses();
     ASSERT_EQ(before.size(), cluster().MasterCount());
     ASSERT_TRUE(WaitAddresses(watcher, before, kDefaultWaitMs))
         << Describe(watcher, before);
+
+    const auto installed = SubmasterRouteWatchAccess::Revision(*watcher);
+    ASSERT_GT(installed, 0);
+    auto shadow = LoadRoute();
+    ASSERT_TRUE(shadow && cvm::IsCompleteFixedRouteTable(*shadow));
+    const auto owner = shadow->entries.front();
+    for (auto& row : shadow->entries) {
+        row.owner_id = owner.owner_id;
+        row.owner_address = owner.owner_address;
+    }
+    const auto shadow_key = cvm::RouteTableKey(cluster().ns()) + "-shadow";
+    std::string raw;
+    ST_ASSERT_OK(cvm::EtcdViewStore::SerializeRouteTable(*shadow, raw));
+    ST_ASSERT_OK(EtcdHelper::Put(shadow_key.data(), shadow_key.size(),
+                                 raw.data(), raw.size()));
+    EXPECT_FALSE(cluster().WaitForExpectedResult(
+        [&] { return SubmasterRouteWatchAccess::Revision(*watcher) != installed; },
+        2000, 50));
+    EXPECT_EQ(AddressSet(*watcher), before);
+
+    const auto response = cluster().CvmPost(
+        source, "/reshard?partition_id=" + std::to_string(partition) +
+                    "&target=" + target);
+    ASSERT_EQ(response.status, 200) << response.body;
+    ASSERT_TRUE(WaitPrimaryIs(partition, target));
+    ASSERT_TRUE(WaitRouteOwnerIs(partition, target));
+    EtcdRevisionId published = 0;
+    EtcdRevisionId read_revision = 0;
+    ST_ASSERT_OK(EtcdHelper::GetRevisioned(cvm::RouteTableKey(cluster().ns()),
+                                          false, raw, published, read_revision));
+    ASSERT_GT(published, installed);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            return SubmasterRouteWatchAccess::Revision(*watcher) >= published &&
+                   SubmasterRouteWatchAccess::Owner(*watcher, object) == target;
+        }, kPushTimeoutMs, 50));
+    const auto exists = watcher->IsExist(object);
+    ASSERT_TRUE(exists);
+    EXPECT_TRUE(*exists);
 
     const int victim = PrimaryIndexOf(0);
     ASSERT_GE(victim, 0);
@@ -219,6 +280,73 @@ TEST_F(SubmasterRouteWatchTest, W1_PushArrivesBeforeAnyBusinessRpc) {
     // output where whoever runs the case can read it.
     std::cout << "W1: the pushed route table arrived " << elapsed
               << " ms after the owner was killed" << std::endl;
+}
+
+class SubmasterRouteDeletionTest : public SubmasterRouteWatchTest {
+   protected:
+    void ConfigureCluster(SubmasterClusterOptions& opts) override {
+        opts.masterEnvs.resize(opts.numMasters);
+        for (auto& env : opts.masterEnvs) {
+            env["MOONCAKE_TEST_FAILPOINT_DIR"] = GetTestCaseDataDir();
+            env["MOONCAKE_TEST_FAILPOINT_TIMEOUT_SEC"] = "120";
+        }
+    }
+};
+
+TEST_F(SubmasterRouteDeletionTest, MissingRouteKeepsInstalledViewUntilRepublish) {
+#ifndef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    GTEST_SKIP() << "requires MOONCAKE_ENABLE_TEST_FAILPOINTS";
+#else
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    const auto object = NewKey("route-delete");
+    ST_ASSERT_OK(Put(object, "through-route-republish"));
+    const auto existing = StartWatcher();
+    ASSERT_NE(existing, nullptr) << watcherError();
+    const auto addresses = AddressSet(*existing);
+    ASSERT_FALSE(addresses.empty());
+    const auto installed = SubmasterRouteWatchAccess::Revision(*existing);
+    ASSERT_GT(installed, 0);
+    std::future<Watcher> joining;
+    TestFailpoint hold(GetTestCaseDataDir(), "cvm_before_publish_missing_route");
+    ASSERT_TRUE(hold.Arm());
+    const auto key = cvm::RouteTableKey(cluster().ns());
+    const auto raw = EtcdGet(key);
+    ASSERT_FALSE(raw.empty());
+    ST_ASSERT_OK(EtcdHelper::TxnCompareAndPut(
+        {{key, EtcdHelper::TxnCompareKind::kValueEquals, raw}}, {}, {key}));
+    ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return hold.Hit(); },
+                                                kDefaultWaitMs));
+
+    joining = std::async(std::launch::async, [this] { return StartWatcher(); });
+    // The join first waits up to 30 seconds for the single-master view.
+    EXPECT_EQ(joining.wait_for(std::chrono::seconds(34)),
+              std::future_status::timeout);
+    EXPECT_FALSE(LoadRoute());
+    EXPECT_EQ(AddressSet(*existing), addresses);
+    EXPECT_EQ(SubmasterRouteWatchAccess::Revision(*existing), installed);
+    const auto during_delete = existing->IsExist(object);
+    ASSERT_TRUE(during_delete);
+    EXPECT_TRUE(*during_delete);
+
+    ASSERT_TRUE(hold.Release());
+    ASSERT_EQ(joining.wait_for(std::chrono::seconds(25)), std::future_status::ready);
+    const auto fresh = joining.get();
+    ASSERT_NE(fresh, nullptr) << watcherError();
+    const auto new_revision = SubmasterRouteWatchAccess::Revision(*fresh);
+    EXPECT_GT(new_revision, installed);
+    EXPECT_EQ(AddressSet(*fresh), addresses);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return SubmasterRouteWatchAccess::Revision(*existing) >= new_revision; },
+        kDefaultWaitMs, 50));
+    EXPECT_EQ(AddressSet(*existing), addresses);
+    const auto republished = LoadRoute();
+    ASSERT_TRUE(republished);
+    EXPECT_TRUE(cvm::IsCompleteFixedRouteTable(*republished));
+    const auto joined_read = fresh->IsExist(object);
+    ASSERT_TRUE(joined_read);
+    EXPECT_TRUE(*joined_read);
+    EXPECT_TRUE(WaitGetEquals(object, "through-route-republish"));
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -621,20 +749,6 @@ class SubmasterRouteWatchCompactionTest : public SubmasterRouteWatchTest {
    protected:
     int GetTestCaseTimeoutSecs() const override { return 1500; }
 
-    // etcdctl next to the etcd binary of the case, then $PATH.
-    std::string FindEtcdctl() const {
-        const auto etcd = cluster().EtcdBin();
-        const auto slash = etcd.find_last_of('/');
-        if (slash != std::string::npos) {
-            const std::string sibling = etcd.substr(0, slash + 1) + "etcdctl";
-            if (access(sibling.c_str(), X_OK) == 0) {
-                return sibling;
-            }
-        }
-        return SubmasterCluster::FindBinary("", "MOONCAKE_ETCDCTL_BIN",
-                                            "etcdctl");
-    }
-
     std::optional<int64_t> CurrentRevision() {
         const auto key = cvm::RouteTableKey(cluster().ns());
         std::string value;
@@ -648,28 +762,7 @@ class SubmasterRouteWatchCompactionTest : public SubmasterRouteWatchTest {
         return read_revision;
     }
 
-    bool Compact(int64_t revision) {
-        const auto etcdctl = FindEtcdctl();
-        if (etcdctl.empty()) {
-            return false;
-        }
-        Subprocess::Spec spec{etcdctl,
-                              {"--endpoints=" + cluster().EtcdEndpoints(),
-                               "compact", std::to_string(revision)},
-                              {},
-                              cluster().rootDir() + "/logs/etcdctl.log"};
-        Subprocess proc(std::move(spec));
-        std::string error;
-        if (!proc.Start(error)) {
-            LOG(WARNING) << "cannot start etcdctl: " << error;
-            return false;
-        }
-        const auto status = proc.WaitExit(30000);
-        LOG(INFO) << "etcdctl compact " << revision << " exited with "
-                  << (status.has_value() ? std::to_string(*status)
-                                         : std::string("timeout"));
-        return status.has_value() && *status == 0;
-    }
+
 };
 
 TEST_F(SubmasterRouteWatchCompactionTest, W4_CompactionReload) {
@@ -707,7 +800,7 @@ TEST_F(SubmasterRouteWatchCompactionTest, W4_CompactionReload) {
         ASSERT_TRUE(cluster().WaitEtcdAlive(30)) << cluster().LastFailure();
         const auto revision = CurrentRevision();
         ASSERT_TRUE(revision.has_value()) << "cannot read the etcd revision";
-        ASSERT_TRUE(Compact(*revision))
+        ASSERT_TRUE(CompactEtcd(*revision))
             << "etcdctl compact failed, see " << cluster().rootDir()
             << "/logs/etcdctl.log";
 

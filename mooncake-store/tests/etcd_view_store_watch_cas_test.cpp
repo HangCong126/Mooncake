@@ -126,6 +126,20 @@ class EtcdViewStoreWatchCasTest : public ::testing::Test {
         return assign;
     }
 
+    ErrorCode SeedRouteTable(PartitionAssign assignment) {
+        const auto create =
+            EtcdViewStore::CreatePartitionAssign(ns_, assignment, fence_);
+        if (create != ErrorCode::OK) return create;
+        RouteTable table;
+        table.version = 1;
+        for (uint32_t id = 0; id < kPartitionCount; ++id) {
+            table.entries.push_back(
+                {id, assignment.primary_id, "127.0.0.1:5001",
+                 assignment.epoch, assignment.state, {}});
+        }
+        return EtcdViewStore::PublishRouteTable(ns_, table, {}, true, fence_);
+    }
+
     std::string ns_;
     std::filesystem::path snapshot_dir_;
     CvmWriteFence fence_;
@@ -301,7 +315,7 @@ TEST_F(EtcdViewStoreWatchCasTest,
 }
 
 TEST_F(EtcdViewStoreWatchCasTest, ColdSwitchFencesOnDurableCursorAndClearsIntent) {
-    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(ns_, MakeAssign(5, 1), fence_),
+    ASSERT_EQ(SeedRouteTable(MakeAssign(5, 1)),
               ErrorCode::OK);
     PartitionAssign current;
     ViewVersionId version = 0;
@@ -430,7 +444,7 @@ TEST_F(EtcdViewStoreWatchCasTest, WatchesReceiveAssignmentAndRouteUpdates) {
               ErrorCode::OK);
     ASSERT_EQ(EtcdViewStore::WatchRouteTable(ns_, 0, &route_events_, CountWatchEvent),
               ErrorCode::OK);
-    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(ns_, MakeAssign(7, 1), fence_),
+    ASSERT_EQ(SeedRouteTable(MakeAssign(7, 1)),
               ErrorCode::OK);
 
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -449,8 +463,7 @@ TEST_F(EtcdViewStoreWatchCasTest, WatchesReceiveAssignmentAndRouteUpdates) {
 TEST_F(EtcdViewStoreWatchCasTest, SnapshotPublicationRequiresCurrentJobAndAssignment) {
     constexpr uint32_t partition = 9;
     const std::string executor = "master-a";
-    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(
-                  ns_, MakeAssign(partition, 1), fence_), ErrorCode::OK);
+    ASSERT_EQ(SeedRouteTable(MakeAssign(partition, 1)), ErrorCode::OK);
     PartitionAssign assignment;
     ViewVersionId version = 0;
     ASSERT_EQ(EtcdViewStore::LoadPartitionAssign(ns_, partition, assignment,
@@ -527,8 +540,7 @@ TEST_F(EtcdViewStoreWatchCasTest, SnapshotPruningRequiresCurrentStandbyProgress)
     constexpr char observer[] = "master-c";
     auto assignment = MakeAssign(partition, 1);
     assignment.standby_ids = {executor, observer, "offline"};
-    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(ns_, assignment, fence_),
-              ErrorCode::OK);
+    ASSERT_EQ(SeedRouteTable(assignment), ErrorCode::OK);
     ViewVersionId version = 0;
     ASSERT_EQ(EtcdViewStore::LoadPartitionAssign(ns_, partition, assignment,
                                                 version, true),
@@ -659,8 +671,7 @@ TEST_F(EtcdViewStoreWatchCasTest,
        SnapshotPublicationPreservesArtifactsWhenCommitResultIsAmbiguous) {
     constexpr uint32_t partition = 12;
     const std::string executor = "master-a";
-    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(ns_, MakeAssign(partition, 1),
-                                                   fence_),
+    ASSERT_EQ(SeedRouteTable(MakeAssign(partition, 1)),
               ErrorCode::OK);
     PartitionAssign assignment;
     ViewVersionId version = 0;

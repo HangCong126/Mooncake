@@ -24,11 +24,13 @@ namespace cvm {
 class CvmHttpServer {
    public:
     struct Config {
-        std::string host = "0.0.0.0";
+        std::string host = "127.0.0.1";
         uint16_t port = 0;
         std::string cluster_namespace;
         bool fixed_partitions{true};
         std::function<RebalancePreview()> preview_rebalance;
+        std::function<bool()> can_serve;
+        std::function<bool()> is_leader;
     };
 
     explicit CvmHttpServer(Config config);
@@ -71,12 +73,16 @@ class CvmHttpServer {
 
    private:
     void InitRoutes();
+    bool AuthorizeWrite(coro_http::coro_http_request& request,
+                        coro_http::coro_http_response& response,
+                        const char* operation) const;
     ErrorCode UpdateControl(
         const std::function<ErrorCode(RebalanceControl&)>& update);
     ErrorCode QueueMigrations(const std::vector<PinnedPartition>& requests,
                               bool pin);
 
     Config config_;
+    std::string admin_token_;
     std::unique_ptr<coro_http::coro_http_server> server_;
 
     std::atomic<bool> running_{false};

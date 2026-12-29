@@ -465,7 +465,7 @@ TEST_F(CvmHttpServerEtcdTest, EtcdViewStoreWriteHelpersReachTheEtcdPath) {
     ReshardIntent intent;
     intent.partition_id = 1;
     EXPECT_NO_THROW(EtcdViewStore::CreateReshardIntent(ns_, intent, fence, 1));
-    EXPECT_NO_THROW(EtcdViewStore::DeleteReshardIntent(ns_, 1));
+    EXPECT_NO_THROW(EtcdViewStore::DeleteReshardIntent(ns_, {.partition_id = 1}, 0, {}));
 }
 
 }  // namespace

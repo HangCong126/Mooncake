@@ -168,9 +168,14 @@ class EtcdViewStore {
     // ---- Cluster ring metadata (cluster_meta) ----
     // Stores the fixed partition layout and decodes older partition-based layouts.
     // to derive the same primary ring locally.
+    // Validate the fixed layout at a single etcd revision before joining it.
+    static ErrorCode ValidateFixedNamespace(const std::string& cluster_namespace);
+
     static ErrorCode SaveClusterMeta(const std::string& cluster_namespace,
                                      const PartitionLayout& meta,
                                      const CvmWriteFence& fence);
+    static ErrorCode EnsureCheckpointHistoryGeneration(
+        const std::string& cluster_namespace, const CvmWriteFence& fence);
     static ErrorCode LoadClusterMeta(const std::string& cluster_namespace,
                                      PartitionLayout& out,
                                      ViewVersionId& version);
@@ -351,10 +356,12 @@ class EtcdViewStore {
                                          const CvmWriteFence& fence,
                                          EtcdRevisionId assignment_revision);
 
-    // 幂等删除（key 不存在视为 OK）：迁移完成 / 晋升覆盖 kMigrating 时清理
-    // 残留意图（§16.15.4 / §16.16.7），防止把新 owner 误拉入多余迁移。
+    // Delete the exact intent if the leader, assignment and intent still
+    // match the observed revisions. Assignment revision zero requires absence.
     static ErrorCode DeleteReshardIntent(const std::string& cluster_namespace,
-                                          uint32_t partition_id);
+                                         const ReshardIntent& intent,
+                                         EtcdRevisionId assignment_revision,
+                                         const CvmWriteFence& fence);
 
     // 扫描全部 reshard 意图，按 key 排序返回（零填充 == partition 升序）。
     static ErrorCode LoadPartitionOpLogFences(

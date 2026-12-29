@@ -312,7 +312,7 @@ TEST(EtcdViewStoreEntrypointTest, WritesAreRejectedOrFailBeforeEtcd) {
               ErrorCode::OK);
     EXPECT_NE(EtcdViewStore::CreateReshardIntent(kNs, ReshardIntent{}, fence, 1),
               ErrorCode::OK);
-    EXPECT_NE(EtcdViewStore::DeleteReshardIntent(kNs, 1), ErrorCode::OK);
+    EXPECT_NE(EtcdViewStore::DeleteReshardIntent(kNs, {.partition_id = 1}, 0, {}), ErrorCode::OK);
     EXPECT_NE(EtcdViewStore::DeleteSegmentDescriptor(kNs, "seg-1"),
               ErrorCode::OK);
     EXPECT_NE(EtcdViewStore::DeleteMountEntry(kNs, "master-a", "seg-1"),

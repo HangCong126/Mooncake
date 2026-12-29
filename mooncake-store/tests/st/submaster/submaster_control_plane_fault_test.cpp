@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +28,7 @@
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
 #include "etcd_helper.h"
+#include "ha/oplog/oplog_batch_types.h"
 #include "master_client.h"
 #include "submaster/submaster_test_base.h"
 
@@ -503,19 +505,61 @@ TEST_F(SubmasterControlPlaneFaultTest,
     const auto members = LoadMasters();
     ASSERT_EQ(members.size(), 3u);
     ASSERT_NO_FATAL_FAILURE(PauseAutomaticMigration(members.front()));
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    const auto& ns = cluster().ns();
+    constexpr uint32_t partition = 7;
+    const auto object = NewKeyOnPartition(partition);
+    ASSERT_FALSE(object.empty());
+    ST_ASSERT_OK(Put(object, "durable-before-outage"));
+    ASSERT_TRUE(WaitStandbyCaughtUp(partition));
     const auto before = LoadPartitions();
+    const auto batch = DurableBatchId(partition);
+    ASSERT_TRUE(batch);
+    const auto stream = "p/" + std::to_string(partition);
+    const std::vector<std::string> durable_keys{
+        cvm::AssignmentKey(ns, partition), cvm::PartitionOpLogFenceKey(ns, partition),
+        cvm::RouteTableKey(ns), BuildDurablePrefixKey(ns, stream),
+        BuildBatchRecordKey(ns, *batch, stream)};
+    std::map<std::string, cvm::EtcdViewStore::RevisionedValue> durable_before;
+    ST_ASSERT_OK(cvm::EtcdViewStore::LoadExactValues(durable_keys, durable_before));
+    ASSERT_EQ(durable_before.size(), durable_keys.size());
+
+    std::vector<std::string> leased_keys{cvm::CvmLeaderKey(ns)};
+    for (const auto& member : members) {
+        leased_keys.push_back(cvm::MasterRegistrationKey(ns, member.master_id));
+        leased_keys.push_back(cvm::PartitionReplayWorkerKey(ns, member.master_id));
+    }
+    const auto assignment = LoadPartition(partition);
+    ASSERT_TRUE(assignment && !assignment->standby_ids.empty());
+    leased_keys.push_back(cvm::PartitionStandbyProgressKey(
+        ns, partition, assignment->standby_ids.front()));
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            std::map<std::string, cvm::EtcdViewStore::RevisionedValue> current;
+            return cvm::EtcdViewStore::LoadExactValues(leased_keys, current) ==
+                       ErrorCode::OK &&
+                   current.size() == leased_keys.size();
+        }, kDefaultWaitMs));
+
     for (uint32_t i = 0; i < cluster().MasterCount(); ++i) {
         cluster().KillMaster(i);
     }
     ASSERT_TRUE(cluster().WaitForExpectedResult(
         [&] {
-            std::vector<cvm::MasterRegistration> registered;
-            ViewVersionId revision = 0;
-            return cvm::EtcdViewStore::LoadAllMasters(
-                       cluster().ns(), registered, revision) == ErrorCode::OK &&
-                   registered.empty();
-        },
-        kDefaultWaitMs, 500));
+            std::map<std::string, cvm::EtcdViewStore::RevisionedValue> current;
+            return cvm::EtcdViewStore::LoadExactValues(leased_keys, current) ==
+                       ErrorCode::OK &&
+                   current.empty();
+        }, kDefaultWaitMs, 500));
+    std::map<std::string, cvm::EtcdViewStore::RevisionedValue> durable_after;
+    ST_ASSERT_OK(cvm::EtcdViewStore::LoadExactValues(durable_keys, durable_after));
+    ASSERT_EQ(durable_after.size(), durable_before.size());
+    for (const auto& [key, record] : durable_before) {
+        SCOPED_TRACE(key);
+        ASSERT_TRUE(durable_after.contains(key));
+        EXPECT_EQ(durable_after.at(key).value, record.value);
+        EXPECT_EQ(durable_after.at(key).revision, record.revision);
+    }
     ASSERT_NO_FATAL_FAILURE(ExpectOwnershipChanges(before));
 
     // Bring the former follower back first to verify that the election uses

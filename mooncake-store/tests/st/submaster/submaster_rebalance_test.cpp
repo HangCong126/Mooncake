@@ -303,6 +303,17 @@ TEST_F(SubmasterRebalanceTest, ManualReshardMovesThePartitionAndKeepsData) {
     ASSERT_FALSE(target.empty());
     ASSERT_NE(source, target);
 
+    const auto& ns = cluster().ns();
+    const auto assignment_key = cvm::AssignmentKey(ns, partition_id);
+    const auto fence_key = cvm::PartitionOpLogFenceKey(ns, partition_id);
+    const auto route_key = cvm::RouteTableKey(ns);
+    std::string old_fence;
+    EtcdRevisionId old_fence_revision = 0;
+    EtcdRevisionId before_revision = 0;
+    ST_ASSERT_OK(EtcdHelper::GetRevisioned(
+        fence_key, false, old_fence, old_fence_revision, before_revision));
+    EXPECT_EQ(old_fence, cvm::PartitionOpLogFenceValue(source, before->epoch));
+
     const auto resp =
         cluster().CvmPost(0, "/reshard?partition_id=" + std::to_string(partition_id) +
                                  "&target=" + target);
@@ -311,6 +322,107 @@ TEST_F(SubmasterRebalanceTest, ManualReshardMovesThePartitionAndKeepsData) {
 
     ExpectPlannedMove(partition_id, source, target, before->epoch, before->cold_epoch,
                       key, value);
+
+    const int receiver = MasterIndexOf(target);
+    ASSERT_GE(receiver, 0);
+    EXPECT_TRUE(cluster().MasterLogContains(
+        receiver, "event=partition_receiver_imported partition_id=" +
+                      std::to_string(partition_id) + " epoch=" +
+                      std::to_string(before->epoch + 1) + " receiver=" + target));
+    std::string new_fence;
+    EtcdRevisionId last_fence_write = 0;
+    EtcdRevisionId current_revision = 0;
+    ST_ASSERT_OK(EtcdHelper::GetRevisioned(
+        fence_key, false, new_fence, last_fence_write, current_revision));
+    ASSERT_GT(last_fence_write, before_revision);
+    EXPECT_EQ(new_fence, cvm::PartitionOpLogFenceValue(target, before->epoch + 1));
+
+    const auto read_at = [&](const std::string& etcd_key, EtcdRevisionId revision,
+                             std::string& value, EtcdRevisionId& mod_revision) {
+        std::string raw;
+        auto end = etcd_key;
+        end.push_back('\0');
+        EtcdRevisionId read_revision = 0;
+        ST_ASSERT_OK(EtcdHelper::GetRangeAsJson(
+            etcd_key.data(), etcd_key.size(), end.data(), end.size(), 1,
+            raw, read_revision, false, revision, false));
+        Json::CharReaderBuilder builder;
+        Json::Value rows;
+        std::string errors;
+        std::istringstream stream(raw);
+        ASSERT_TRUE(Json::parseFromStream(builder, stream, &rows, &errors))
+            << errors;
+        ASSERT_EQ(rows.size(), 1u) << etcd_key;
+        mod_revision = rows[0]["mod_revision"].asInt64();
+        value = rows[0]["value"].asString();
+    };
+
+    // Stabilization can rewrite all three keys again. Identify the first
+    // revision with the target's fence and inspect the two adjacent views.
+    auto lower = before_revision + 1;
+    auto upper = last_fence_write;
+    while (lower < upper) {
+        const auto middle = lower + (upper - lower) / 2;
+        std::string candidate;
+        EtcdRevisionId mod = 0;
+        ASSERT_NO_FATAL_FAILURE(read_at(fence_key, middle, candidate, mod));
+        ASSERT_TRUE(candidate == old_fence || candidate == new_fence);
+        if (candidate == old_fence) {
+            lower = middle + 1;
+        } else {
+            upper = middle;
+        }
+    }
+    const auto cutover = lower;
+    EtcdRevisionId projection_mod = 0;
+    std::string fence_value;
+    ASSERT_NO_FATAL_FAILURE(read_at(fence_key, cutover - 1, fence_value, projection_mod));
+    EXPECT_EQ(fence_value, old_fence);
+    ASSERT_NO_FATAL_FAILURE(read_at(fence_key, cutover, fence_value, projection_mod));
+    EXPECT_EQ(fence_value, new_fence);
+    EXPECT_EQ(projection_mod, cutover);
+
+    std::string assignment_value;
+    ASSERT_NO_FATAL_FAILURE(
+        read_at(assignment_key, cutover - 1, assignment_value, projection_mod));
+    cvm::PartitionAssign pre_cutover;
+    ST_ASSERT_OK(cvm::EtcdViewStore::DeserializePartitionAssign(
+        assignment_value, pre_cutover));
+    EXPECT_EQ(pre_cutover.primary_id, source);
+    EXPECT_EQ(pre_cutover.epoch, before->epoch);
+    ASSERT_NO_FATAL_FAILURE(read_at(assignment_key, cutover, assignment_value,
+                                    projection_mod));
+    EXPECT_EQ(projection_mod, cutover);
+    cvm::PartitionAssign switched;
+    ST_ASSERT_OK(cvm::EtcdViewStore::DeserializePartitionAssign(
+        assignment_value, switched));
+    EXPECT_EQ(switched.primary_id, target);
+    EXPECT_EQ(switched.epoch, before->epoch + 1);
+    std::string route_value;
+    ASSERT_NO_FATAL_FAILURE(read_at(route_key, cutover, route_value, projection_mod));
+    EXPECT_EQ(projection_mod, cutover);
+    cvm::RouteTable switched_route;
+    ST_ASSERT_OK(cvm::EtcdViewStore::DeserializeRouteTable(route_value, switched_route));
+    ASSERT_TRUE(cvm::IsCompleteFixedRouteTable(switched_route));
+    const auto entry = std::find_if(switched_route.entries.begin(),
+                                   switched_route.entries.end(), [&](const auto& row) {
+                                       return row.partition_id == partition_id;
+                                   });
+    ASSERT_NE(entry, switched_route.entries.end());
+    EXPECT_EQ(entry->owner_id, switched.primary_id);
+    EXPECT_EQ(entry->epoch, switched.epoch);
+    EXPECT_EQ(entry->state, switched.state);
+
+    ASSERT_NO_FATAL_FAILURE(read_at(route_key, cutover - 1, route_value, projection_mod));
+    cvm::RouteTable previous_route;
+    ST_ASSERT_OK(cvm::EtcdViewStore::DeserializeRouteTable(route_value, previous_route));
+    const auto previous = std::find_if(previous_route.entries.begin(),
+                                      previous_route.entries.end(), [&](const auto& row) {
+                                          return row.partition_id == partition_id;
+                                      });
+    ASSERT_NE(previous, previous_route.entries.end());
+    EXPECT_EQ(previous->owner_id, source);
+    EXPECT_EQ(previous->epoch, before->epoch);
 
     // Not a pin: nothing is pinned after a plain reshard.
     const auto control = LoadRebalanceControl();

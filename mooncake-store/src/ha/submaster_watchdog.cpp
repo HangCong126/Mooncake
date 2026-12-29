@@ -36,6 +36,7 @@ struct ProbeState {
     std::atomic<uint64_t> generation{0};
     std::atomic<bool> leader{false};
     std::atomic<bool> etcd_reachable{false};
+    std::atomic<CvmReadiness> readiness{CvmReadiness::kStarting};
     std::atomic<bool> enabled{false};
     std::mutex mutex;
     std::function<void()> submit;
@@ -118,6 +119,16 @@ void HandleProbe(int fd) {
     reply["replay"] = Json::UInt64(state.replay.load());
     reply["leader"] = state.leader.load();
     reply["etcd_reachable"] = state.etcd_reachable.load();
+    const auto readiness = state.readiness.load();
+    reply["control_ready"] = readiness == CvmReadiness::kReady;
+    switch (readiness) {
+        case CvmReadiness::kStarting: reply["control_state"] = "starting"; break;
+        case CvmReadiness::kEtcdUnavailable:
+            reply["control_state"] = "etcd-unavailable"; break;
+        case CvmReadiness::kLeaseUnsafe: reply["control_state"] = "lease-unsafe"; break;
+        case CvmReadiness::kReconciling: reply["control_state"] = "reconciling"; break;
+        case CvmReadiness::kReady: reply["control_state"] = "ready"; break;
+    }
     {
         std::lock_guard lock(state.mutex);
         reply["business_expected"] = static_cast<bool>(state.business);
@@ -234,6 +245,10 @@ void HealthSocket::ReportCvmProgress() {
     if (state.enabled.load(std::memory_order_relaxed)) ++state.cvm;
 }
 
+void HealthSocket::ReportCvmReadiness(CvmReadiness readiness) {
+    State().readiness.store(readiness);
+}
+
 void HealthSocket::ReportEtcd(bool reachable) {
     State().etcd_reachable.store(reachable);
 }
@@ -250,6 +265,10 @@ ErrorCode RegisterMember(const std::string& ns, const std::string& id,
                          const std::string& member_key,
                          const std::string& value, int64_t lease,
                          int64_t& revision) {
+#ifndef STORE_USE_ETCD
+    revision = 0;
+    return ErrorCode::NOT_SUPPORTED;
+#else
     using Compare = EtcdHelper::TxnCompareKind;
     const auto key = AdmissionKey(ns, id);
     std::string current;
@@ -299,6 +318,7 @@ ErrorCode RegisterMember(const std::string& ns, const std::string& id,
     State().generation.store(generation);
     State().registration.store(revision);
     return ErrorCode::OK;
+#endif
 }
 
 }  // namespace mooncake::watchdog

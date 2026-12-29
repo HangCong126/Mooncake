@@ -72,6 +72,13 @@ void PartitionOwnerHeartbeat::Stop() {
 }
 
 ErrorCode PartitionOwnerHeartbeat::PublishOnce() {
+    if (publishing_.exchange(true)) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    struct PublishGuard {
+        std::atomic<bool>& publishing;
+        ~PublishGuard() { publishing.store(false); }
+    } guard{publishing_};
     // Under dynamic partition the owned partition_id set is recomputed every
     // publish so it follows cluster membership changes; otherwise use the
     // static set.

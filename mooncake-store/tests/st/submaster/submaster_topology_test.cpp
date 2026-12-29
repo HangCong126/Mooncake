@@ -109,9 +109,8 @@ TEST_F(SubmasterTopologyTest, BootstrapCreatesFixedPartitionLayout) {
 
     cvm::PartitionLayout meta;
     ViewVersionId version = 0;
-    ST_ASSERT_OK(cvm::EtcdViewStore::LoadClusterMeta(ns, meta, version));
-    EXPECT_EQ(meta.schema_version, cvm::kPartitionLayoutVersion);
-    EXPECT_EQ(meta.partition_count, cvm::kPartitionCount);
+    EXPECT_EQ(cvm::EtcdViewStore::LoadClusterMeta(ns, meta, version),
+              ErrorCode::ETCD_KEY_NOT_EXIST);
 
     const auto route = LoadRoute();
     ASSERT_TRUE(route.has_value());

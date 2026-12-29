@@ -40,6 +40,7 @@
 // route_refresh_test.cpp). Every case owns its namespace; the suite never
 // compacts or stops etcd, so it is safe on a shared instance.
 
+#include <initializer_list>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -63,6 +64,7 @@
 #include "cvm/ha_policy.h"
 #include "cvm/legacy_partition_layout.h"
 #include "etcd_helper.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "types.h"
 
 DEFINE_string(etcd_endpoints, "127.0.0.1:12379",
@@ -302,10 +304,7 @@ class RoutePublishEtcdTest : public ::testing::Test {
                                   leader_value.data(), leader_value.size()),
                   ErrorCode::OK);
 
-        // StorePartitionAndRoute builds the first table from the layout.
-        ASSERT_EQ(
-            EtcdViewStore::SaveClusterMeta(ns_, cvm::PartitionLayout{}, fence_),
-            ErrorCode::OK);
+        ASSERT_EQ(EtcdViewStore::ValidateFixedNamespace(ns_), ErrorCode::OK);
     }
 
     void TearDown() override {
@@ -352,6 +351,38 @@ class RoutePublishEtcdTest : public ::testing::Test {
         return assign;
     }
 
+    static RouteTable CompleteRoute() {
+        RouteTable table;
+        table.version = 1;
+        for (uint32_t id = 0; id < cvm::kPartitionCount; ++id)
+            table.entries.push_back(Entry(id, kLeaderId, kLeaderAddress, 1));
+        return table;
+    }
+
+    void CompletePlacement(std::initializer_list<uint32_t> existing = {}) {
+        std::vector<PartitionAssign> batch;
+        for (uint32_t id = 0; id < cvm::kPartitionCount; ++id) {
+            if (std::find(existing.begin(), existing.end(), id) != existing.end())
+                continue;
+            batch.push_back(Assign(id, kLeaderId, 1));
+            if (batch.size() == 32) {
+                ASSERT_EQ(EtcdViewStore::CreatePartitionAssignments(ns_, batch, fence_),
+                          ErrorCode::OK);
+                batch.clear();
+            }
+        }
+        if (!batch.empty()) {
+            ASSERT_EQ(EtcdViewStore::CreatePartitionAssignments(ns_, batch, fence_),
+                      ErrorCode::OK);
+        }
+    }
+
+    void SeedPublishedLayout() {
+        ASSERT_NO_FATAL_FAILURE(CompletePlacement());
+        ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, CompleteRoute(), {}, true, fence_),
+                  ErrorCode::OK);
+    }
+
     std::optional<PartitionAssign> LoadAssign(uint32_t partition_id) {
         PartitionAssign assign;
         ViewVersionId version = 0;
@@ -369,48 +400,77 @@ class RoutePublishEtcdTest : public ::testing::Test {
 };
 
 // ---------------------------------------------------------------------------
-// RP1: creating an assignment publishes the aggregated route table in the same
-// etcd transaction.
-
-TEST_F(RoutePublishEtcdTest, RP1_AssignmentAndRouteTableShareOneTransaction) {
+// A partial initial placement publishes its fence atomically, but has no route.
+TEST_F(RoutePublishEtcdTest, RP1_InitialAssignmentAndFenceShareOneTransaction) {
     ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(
                   ns_, Assign(kPartitionId, kLeaderId, 1), fence_),
               ErrorCode::OK);
-
     const auto assignment = ReadKey(AssignmentKey());
-    const auto route = ReadKey(RouteKey());
-    ASSERT_TRUE(assignment.has_value());
-    ASSERT_TRUE(route.has_value());
-    // One transaction, one mod_revision for every key it wrote.
-    EXPECT_GT(assignment->mod_revision, 0);
-    EXPECT_EQ(assignment->mod_revision, route->mod_revision);
-
-    const auto stored = LoadAssign(kPartitionId);
-    ASSERT_TRUE(stored.has_value());
-    EXPECT_EQ(stored->partition_id, kPartitionId);
-    EXPECT_EQ(stored->primary_id, kLeaderId);
-    EXPECT_EQ(stored->epoch, 1u);
-    EXPECT_EQ(stored->state, kStable);
-    EXPECT_EQ(stored->mod_revision, assignment->mod_revision);
-
-    RouteTable table;
-    std::string raw;
-    ASSERT_EQ(EtcdViewStore::LoadRouteTable(ns_, table, raw), ErrorCode::OK);
-    EXPECT_EQ(raw, route->value);
-    EXPECT_TRUE(table.fixed_partitions());
-    EXPECT_EQ(table.schema_version, cvm::kPartitionLayoutVersion);
-    EXPECT_EQ(table.partition_count, cvm::kPartitionCount);
-    // The table is sparse: it holds exactly the partitions that have an
-    // assignment, each with its owner address inlined.
-    ASSERT_EQ(table.entries.size(), 1u);
-    EXPECT_EQ(table.entries.front(),
-              Entry(kPartitionId, kLeaderId, kLeaderAddress, 1));
-
-    // The oplog fence is part of the same transaction.
     const auto fence = ReadKey(cvm::PartitionOpLogFenceKey(ns_, kPartitionId));
+    ASSERT_TRUE(assignment.has_value());
     ASSERT_TRUE(fence.has_value());
+    EXPECT_EQ(assignment->mod_revision, fence->mod_revision);
     EXPECT_EQ(fence->value, cvm::PartitionOpLogFenceValue(kLeaderId, 1));
-    EXPECT_EQ(fence->mod_revision, assignment->mod_revision);
+    EXPECT_FALSE(ReadKey(RouteKey()).has_value());
+    EXPECT_EQ(EtcdViewStore::ValidateFixedNamespace(ns_), ErrorCode::OK);
+}
+
+TEST_F(RoutePublishEtcdTest, FixedNamespaceRejectsOrphanedLogAndConflictingFence) {
+    auto key = BuildDurablePrefixKey(ns_, PartitionOpLogSourceId(kPartitionId));
+    const auto prefix = EncodeDurablePrefix({1, 1});
+    ASSERT_EQ(EtcdHelper::Put(key.data(), key.size(), prefix.data(), prefix.size()),
+              ErrorCode::OK);
+    EXPECT_EQ(EtcdViewStore::ValidateFixedNamespace(ns_), ErrorCode::INVALID_VERSION);
+
+    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(
+                  ns_, Assign(kPartitionId, kLeaderId, 1), fence_),
+              ErrorCode::OK);
+    EXPECT_EQ(EtcdViewStore::ValidateFixedNamespace(ns_), ErrorCode::OK);
+
+    key = cvm::PartitionOpLogFenceKey(ns_, kPartitionId);
+    const auto wrong = cvm::PartitionOpLogFenceValue(kPeerId, 2);
+    ASSERT_EQ(EtcdHelper::Put(key.data(), key.size(), wrong.data(), wrong.size()),
+              ErrorCode::OK);
+    EXPECT_EQ(EtcdViewStore::ValidateFixedNamespace(ns_), ErrorCode::INVALID_VERSION);
+    ASSERT_TRUE(ReadKey(key).has_value());
+    EXPECT_EQ(ReadKey(key)->value, wrong);
+
+    const auto oplog = "/oplog/" + ns_ + "/";
+    const auto end = cvm::PrefixEnd(oplog);
+    EXPECT_EQ(EtcdHelper::DeleteRange(oplog.data(), oplog.size(), end.data(),
+                                      end.size()), ErrorCode::OK);
+}
+
+TEST_F(RoutePublishEtcdTest, PrefixScansDecodeOnlyMatchingLeaves) {
+    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(
+                  ns_, Assign(kPartitionId, kLeaderId, 1), fence_),
+              ErrorCode::OK);
+    const auto put = [](const std::string& key, const std::string& value) {
+        return EtcdHelper::Put(key.data(), key.size(), value.data(), value.size());
+    };
+    ASSERT_EQ(put(cvm::PartitionReplayWorkerKey(ns_, kLeaderId), "123"),
+              ErrorCode::OK);
+    ASSERT_EQ(put(cvm::PartitionReadyKey(ns_, kPartitionId), "ready"),
+              ErrorCode::OK);
+    ASSERT_EQ(put(cvm::PartitionSnapshotByteTriggerKey(ns_, kPartitionId), "5"),
+              ErrorCode::OK);
+
+    ViewVersionId revision = 0;
+    std::vector<cvm::MasterRegistration> members;
+    ASSERT_EQ(EtcdViewStore::LoadAllMasters(ns_, members, revision), ErrorCode::OK);
+    EXPECT_EQ(members.size(), 2u);
+    std::vector<PartitionAssign> assignments;
+    ASSERT_EQ(EtcdViewStore::LoadAllPartitionAssigns(ns_, assignments, revision),
+              ErrorCode::OK);
+    ASSERT_EQ(assignments.size(), 1u);
+    EXPECT_EQ(assignments.front().partition_id, kPartitionId);
+    std::map<uint32_t, std::string> readiness;
+    ASSERT_EQ(EtcdViewStore::LoadPartitionReadiness(ns_, readiness), ErrorCode::OK);
+    EXPECT_EQ(readiness.at(kPartitionId), "ready");
+    std::map<uint32_t, cvm::PartitionSnapshotTrigger> triggers;
+    ASSERT_EQ(EtcdViewStore::LoadPartitionSnapshotTriggers(ns_, triggers),
+              ErrorCode::OK);
+    EXPECT_EQ(triggers.at(kPartitionId).byte_threshold_batch, 5u);
 }
 
 // ---------------------------------------------------------------------------
@@ -420,9 +480,7 @@ TEST_F(RoutePublishEtcdTest, RP1_AssignmentAndRouteTableShareOneTransaction) {
 
 TEST_F(RoutePublishEtcdTest,
        RP2_OwnerSwitchAdvancesBothKeysAndALostCasWritesNothing) {
-    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(
-                  ns_, Assign(kPartitionId, kLeaderId, 1), fence_),
-              ErrorCode::OK);
+    ASSERT_NO_FATAL_FAILURE(SeedPublishedLayout());
     const auto first = LoadAssign(kPartitionId);
     ASSERT_TRUE(first.has_value());
     ASSERT_GT(first->mod_revision, 0);
@@ -449,8 +507,9 @@ TEST_F(RoutePublishEtcdTest,
     RouteTable table;
     std::string raw;
     ASSERT_EQ(EtcdViewStore::LoadRouteTable(ns_, table, raw), ErrorCode::OK);
-    ASSERT_EQ(table.entries.size(), 1u);
-    EXPECT_EQ(table.entries.front(),
+    ASSERT_EQ(table.entries.size(), cvm::kPartitionCount);
+    ASSERT_NE(FindEntry(table, kPartitionId), nullptr);
+    EXPECT_EQ(*FindEntry(table, kPartitionId),
               Entry(kPartitionId, kPeerId, kPeerAddress, 2));
     const auto fence = ReadKey(cvm::PartitionOpLogFenceKey(ns_, kPartitionId));
     ASSERT_TRUE(fence.has_value());
@@ -496,9 +555,7 @@ TEST_F(RoutePublishEtcdTest,
 // no-op switch starts republishing the table.
 
 TEST_F(RoutePublishEtcdTest, RP3_ASwitchThatChangesNothingKeepsTheTable) {
-    ASSERT_EQ(EtcdViewStore::CreatePartitionAssign(
-                  ns_, Assign(kPartitionId, kLeaderId, 1), fence_),
-              ErrorCode::OK);
+    ASSERT_NO_FATAL_FAILURE(SeedPublishedLayout());
     const auto route_before = ReadKey(RouteKey());
     const auto assignment_before = ReadKey(AssignmentKey());
     ASSERT_TRUE(route_before.has_value());
@@ -529,9 +586,7 @@ TEST_F(RoutePublishEtcdTest, RP3_ASwitchThatChangesNothingKeepsTheTable) {
 // the published table exactly as it was.
 
 TEST_F(RoutePublishEtcdTest, RP4_PublishRouteTableCompareMatrix) {
-    RouteTable first;
-    first.version = 1;
-    first.entries = {Entry(kPartitionId, kLeaderId, kLeaderAddress, 1)};
+    RouteTable first = CompleteRoute();
     std::string first_raw;
     ASSERT_EQ(EtcdViewStore::SerializeRouteTable(first, first_raw),
               ErrorCode::OK);
@@ -547,8 +602,7 @@ TEST_F(RoutePublishEtcdTest, RP4_PublishRouteTableCompareMatrix) {
 
     RouteTable second = first;
     second.version = 2;
-    second.entries = {Entry(kPartitionId, kPeerId, kPeerAddress, 2),
-                      Entry(9, kLeaderId, kLeaderAddress, 1)};
+    second.entries[kPartitionId] = Entry(kPartitionId, kPeerId, kPeerAddress, 2);
     std::string second_raw;
     ASSERT_EQ(EtcdViewStore::SerializeRouteTable(second, second_raw),
               ErrorCode::OK);
@@ -674,10 +728,13 @@ TEST_F(RoutePublishEtcdTest,
     std::vector<cvm::MasterRegistration> members;
     ASSERT_EQ(EtcdViewStore::LoadAllMasters(ns_, members, version),
               ErrorCode::OK);
-    cvm::PartitionLayout layout;
-    ASSERT_EQ(EtcdViewStore::LoadClusterMeta(ns_, layout, version),
+    auto partial = cvm::BuildRouteTable(stored, members);
+    EXPECT_EQ(EtcdViewStore::PublishRouteTable(ns_, partial, {}, true, fence_),
+              ErrorCode::INVALID_PARAMS);
+    ASSERT_NO_FATAL_FAILURE(CompletePlacement({1u, 5u, 9u}));
+    ASSERT_EQ(EtcdViewStore::LoadAllPartitionAssigns(ns_, stored, version),
               ErrorCode::OK);
-    auto next = cvm::BuildRouteTable(stored, members, layout);
+    auto next = cvm::BuildRouteTable(stored, members);
     next.version = 1;
     ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, next, /*expected_raw=*/"",
                                                /*expect_absent=*/true, fence_),
@@ -686,7 +743,7 @@ TEST_F(RoutePublishEtcdTest,
     ASSERT_EQ(EtcdViewStore::LoadRouteTable(ns_, table, raw), ErrorCode::OK);
     EXPECT_EQ(table.version, 1u);
     EXPECT_EQ(table.partition_count, cvm::kPartitionCount);
-    ASSERT_EQ(table.entries.size(), 3u);
+    ASSERT_EQ(table.entries.size(), cvm::kPartitionCount);
     for (const auto& assign : batch) {
         const auto* entry = FindEntry(table, assign.partition_id);
         ASSERT_NE(entry, nullptr) << "partition " << assign.partition_id;
@@ -714,9 +771,7 @@ TEST_F(RoutePublishEtcdTest,
 // enough to install the new routing.
 
 TEST_F(RoutePublishEtcdTest, RP6_WatchEventsCarryTheWholeTable) {
-    RouteTable first;
-    first.version = 1;
-    first.entries = {Entry(kPartitionId, kLeaderId, kLeaderAddress, 1)};
+    RouteTable first = CompleteRoute();
     ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, first, /*expected_raw=*/"",
                                                /*expect_absent=*/true, fence_),
               ErrorCode::OK);
@@ -730,11 +785,10 @@ TEST_F(RoutePublishEtcdTest, RP6_WatchEventsCarryTheWholeTable) {
                                              &collector, OnRouteWatchEvent),
               ErrorCode::OK);
 
-    RouteTable second;
+    auto second = first;
     second.version = 2;
-    second.entries = {
-        Entry(kPartitionId, kPeerId, kPeerAddress, 2),
-        Entry(9, kLeaderId, kLeaderAddress, 1, kStable, kPeerAddress)};
+    second.entries[kPartitionId] = Entry(kPartitionId, kPeerId, kPeerAddress, 2);
+    second.entries[9] = Entry(9, kLeaderId, kLeaderAddress, 1, kStable, kPeerAddress);
     std::string second_raw;
     ASSERT_EQ(EtcdViewStore::SerializeRouteTable(second, second_raw),
               ErrorCode::OK);

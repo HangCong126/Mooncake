@@ -72,6 +72,7 @@ class PartitionOwnerHeartbeat {
     // Recomputes the owned partition_id set and drives the PartitionMigrator
     // diff/hooks once. Idempotent; safe to call from the heartbeat thread or
     // externally.
+    // Runs one reconcile if none is in progress. Active callers use Kick.
     ErrorCode PublishOnce();
 
     // 立即触发下一轮 PublishOnce（短路 heartbeat_interval 等待）。线程安全：
@@ -95,7 +96,8 @@ class PartitionOwnerHeartbeat {
     // Kick 置位标志（与 stop_cv_ 共用 stop_mutex_，notify/kick 双方都覆盖）。
     bool kick_pending_ = false;
     std::thread thread_;
-    // 上一轮 reconcile 是否失败（仅 RunLoop 心跳线程访问，无需加锁）：
+    std::atomic<bool> publishing_{false};
+    // Accessed only while PublishOnce holds the publication guard.
     // 失败→成功的转变点打一条 INFO（reconcile incomplete 长期刷屏后恢复
     // 的明确观测点），稳态成功静默。
     bool last_publish_failed_ = false;

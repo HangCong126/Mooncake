@@ -35,6 +35,10 @@ class PartitionOpLogReplica {
     bool caught_up() const { return caught_up_; }
     bool history_lost() const { return history_lost_; }
     bool waiting_for_suffix() const { return waiting_for_suffix_; }
+    bool can_retry_poll() const { return can_retry_poll_; }
+    // An independent copy for a snapshot worker. Capture on the replay
+    // thread so metadata, VSegments and the cursor refer to one baseline.
+    std::unique_ptr<PartitionOpLogReplica> CaptureForSnapshot() const;
     bool stream_present() const { return stream_present_; }
     DurablePrefix cursor() const { return cursor_; }
     uint64_t applied_batch_id() const {
@@ -73,9 +77,12 @@ class PartitionOpLogReplica {
     std::unordered_map<std::string, vsegment::PartitionVSegmentSnapshot>
         vsegments_;
     DurablePrefix cursor_{};
+    std::string history_generation_;
+    std::string cold_history_;
     std::optional<std::chrono::steady_clock::time_point> suffix_wait_since_;
     bool caught_up_{false};
     bool waiting_for_suffix_{false};
+    bool can_retry_poll_{false};
     bool history_lost_{false};
     bool stream_present_{false};
 };

@@ -109,7 +109,13 @@ void ApplyFlagEnvIfExplicitlySet(const char* flag_name, const char* env_name,
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
+namespace st {
+struct SubmasterRouteWatchAccess;
+}
+
 class Client {
+    friend struct st::SubmasterRouteWatchAccess;
+
    public:
     virtual ~Client();
 
@@ -1495,7 +1501,7 @@ class Client {
     // load; reused by the periodic routing refresh loop.
     std::string cluster_id_;
     // CVM multi-submaster mode: set when the client bootstraps from the
-    // /cvm/<ns>/masters/ registry (no single-leader master_view in etcd).
+    // /cvm/<ns>/submaster_route_table (no single-leader master_view in etcd).
     // Empty in single-leader HA mode and direct mode. Also drives the
     // ping-failure re-discovery path.
     std::string cvm_cluster_namespace_;
@@ -1562,9 +1568,8 @@ class Client {
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     // CVM multi-submaster bootstrap/failover: connect the etcd store client,
-    // discover the cluster namespace from /cvm/<ns>/masters/, and connect to
-    // the first live primary submaster (first-registered first, matching the
-    // CvmController ranking). On success sets cvm_cluster_namespace_.
+    // discover namespaces from registration leaves or the route key, and
+    // connect using a complete published table. Sets cvm_cluster_namespace_.
     ErrorCode ConnectToCvmSubmasters(const std::string& etcd_endpoints);
     void LoadPartitionRouting();
     void TryLoadRoutingOnce();
@@ -1627,7 +1632,7 @@ class Client {
     void HeartbeatAllSubmasters(const std::string& covered_address_if_success);
     // 兼容包装：按前台地址去重（MC_STORE_HEARTBEAT_TARGET_AWARE=false 时使用）。
     void HeartbeatAllSubmasters();
-    // CVM 多 submaster：重新扫描 /cvm/<ns>/masters/ 注册表，更新已发现的
+    // CVM 多 submaster：重新扫描 /cvm/<ns>/submasters/ 注册表，更新已发现的
     // primary 地址列表；对新增的 submaster 全量 mount 所有本地 segment，使
     // 新加入的 submaster 也具备给本 client 分配副本的能力。由路由刷新线程
     // 周期调用。

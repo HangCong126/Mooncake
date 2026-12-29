@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "cvm/cvm_types.h"
@@ -73,7 +74,7 @@ class CvmController {
         int64_t registration_lease_ttl_sec = 2;
 
         // CvmHttpServer（外部 HTTP 接口）配置；http_port == 0 表示不启动。
-        std::string http_host = "0.0.0.0";
+        std::string http_host = "127.0.0.1";
         uint16_t http_port = 0;
 
         // 集群中允许同时 serving 的 submaster 上限（名额协调，先到先得）。
@@ -91,6 +92,7 @@ class CvmController {
         uint64_t etcd_backend_quota_bytes = 2ULL * 1024 * 1024 * 1024;
         uint32_t snapshot_max_inflight = 2;
         bool enable_partition_oplog = false;
+        bool allow_partition_cold_start = false;
 
         // 成员协调（ReconcileRole）的调度周期。slot 归属为本地确定性推导，
         // 不再周期性回写视图快照。
@@ -106,6 +108,7 @@ class CvmController {
     void SetDelegate(CvmServiceDelegate* delegate);
     // Called outside cache locks; clearing waits for an in-flight callback.
     void SetPartitionsChangedCallback(std::function<void()> callback);
+    void SetReplayAssignmentsChangedCallback(std::function<void()> callback);
 
     // 当前角色（随名额协调动态变化）。
     MasterRole GetCurrentRole() const { return current_role_.load(); }
@@ -160,14 +163,21 @@ class CvmController {
         const std::vector<MasterRegistration>& members);
     ErrorCode ReportPartitionReady(uint32_t partition_id, uint64_t epoch,
                                    bool history_lost = false);
+    ErrorCode ReportPartitionReady(
+        uint32_t partition_id, uint64_t epoch, bool history_lost,
+        EtcdRevisionId expected_assignment, EtcdRevisionId expected_registration);
     ErrorCode ReportAdoptedPartitionsReady(
         std::span<const PartitionAssign> assignments);
+    ErrorCode ReportAdoptedPartitionsReady(
+        std::span<const PartitionAssign> assignments,
+        EtcdRevisionId expected_registration);
     void NotifyRebalanceControlChanged();
 
     // etcd lease id backing this master's registration. Callers may reuse it
     // for their own records (segment mounts) so they share the same lifecycle
     // and are auto-removed on master death. 0 until Start() succeeds.
     EtcdLeaseId GetLeaseId() const { return lease_id_.load(); }
+    std::pair<EtcdLeaseId, EtcdRevisionId> GetRegistrationLease();
 
    private:
     struct WatchState {
@@ -175,12 +185,15 @@ class CvmController {
         std::condition_variable cv;
         bool dirty = false;
         bool broken = false;
+        bool reload = true;
+        EtcdRevisionId cursor = 0;
     };
 
     Config config_;
     void NotifyPartitionsChanged();
     std::mutex partitions_changed_mutex_;
     std::function<void()> partitions_changed_callback_;
+    std::function<void()> replay_assignments_changed_callback_;
     CvmServiceDelegate* delegate_ = nullptr;
     // Selected in Start before any control-plane or data-plane work begins.
 
@@ -189,6 +202,9 @@ class CvmController {
 
     // 当前角色（随名额协调动态变化）；初始为启动配置的 role。
     std::atomic<MasterRole> current_role_{MasterRole::kPrimary};
+    std::mutex role_reconcile_mutex_;
+    EtcdRevisionId role_published_revision_{0};
+    MasterRole published_role_{MasterRole::kPrimary};
 
     // 上次观测到的成员集（master_id 排序去重后），MastersWatchLoop 据此探测
     // 成员增删并打 membership change 日志（joined/left + 当前 primaries）。
@@ -228,7 +244,13 @@ class CvmController {
         std::chrono::steady_clock::time_point last_observed;
     };
     std::map<std::string, ReplayWorkerObservation> replay_workers_;
-    std::map<uint32_t, std::string> reported_partition_ready_;
+    std::map<std::tuple<uint32_t, std::string, EtcdRevisionId, uint64_t>,
+             std::chrono::steady_clock::time_point> standby_missing_progress_;
+    struct ReadyPublication {
+        std::string value;
+        std::chrono::steady_clock::time_point check_after;
+    };
+    std::map<uint32_t, ReadyPublication> reported_partition_ready_;
     std::mutex partition_ready_mutex_;
     std::unique_ptr<WatchState> partition_watch_state_;
     std::thread partition_watch_thread_;
@@ -260,16 +282,21 @@ class CvmController {
              std::chrono::steady_clock::time_point>
         member_first_seen_;
     bool rebalance_requested_{false};
-    bool oplog_fences_initialized_{false};
+    std::chrono::steady_clock::time_point next_rebalance_attempt_{};
+    bool bootstrap_layout_validated_{false};
+    bool checkpoint_generation_ready_{false};
     std::atomic<uint64_t> leader_inputs_generation_{1};
     uint64_t applied_leader_inputs_generation_{0};
     std::chrono::steady_clock::time_point next_leader_inputs_refresh_{};
+    std::chrono::steady_clock::time_point last_leader_inputs_success_{};
+    uint64_t leader_inputs_failures_{0};
     std::vector<ReshardIntent> leader_intents_;
     std::map<uint32_t, std::string> leader_readiness_;
     RebalanceControl leader_control_;
     std::string leader_control_raw_;
     bool leader_control_absent_{true};
-    bool route_table_checked_{false};
+    std::atomic<bool> route_table_checked_{false};
+    std::chrono::steady_clock::time_point next_route_table_check_;
     std::chrono::steady_clock::time_point next_store_lease_scan_{};
     // C50: bounded, resumable store reconcile pass over segments/.
     std::string store_reconcile_cursor_;          // next segments/ key to read
@@ -283,7 +310,11 @@ class CvmController {
     int64_t snapshot_pressure_started_ms_{0};
     bool etcd_no_space_{false};
     bool etcd_near_quota_{false};
+    uint64_t last_complete_backend_bytes_{0};
+    std::chrono::steady_clock::time_point last_complete_backend_sample_{};
     std::map<uint32_t, std::chrono::steady_clock::time_point> snapshot_retry_at_;
+    std::map<std::tuple<uint32_t, uint64_t, std::string>,
+             std::chrono::steady_clock::time_point> snapshot_executor_cooldown_;
     struct ObservedSnapshot {
         uint64_t batch{0};
         ViewVersionId revision{0};
@@ -312,8 +343,13 @@ class CvmController {
         bool overdue{false};
     };
     std::map<uint32_t, PendingHandoff> pending_handoffs_;
-    std::map<uint32_t, std::chrono::steady_clock::time_point>
-        next_cold_start_warning_;
+    struct ColdStartBlock {
+        uint64_t epoch{0};
+        std::chrono::steady_clock::time_point since{};
+        std::chrono::steady_clock::time_point next_warning{};
+    };
+    std::map<uint32_t, ColdStartBlock> cold_start_blocks_;
+    std::map<uint32_t, std::chrono::steady_clock::time_point> last_cold_reset_;
     std::chrono::steady_clock::time_point next_assignment_warning_;
     RebalancePreview GetRebalancePreview();
     void SetRebalancePreview(EtcdRevisionId term, const char* status,
@@ -325,6 +361,7 @@ class CvmController {
     void PruneLoop();
     void HealthLoop();
     bool HasValidRegistration() const;
+    int64_t RegistrationSafetyWindowMs() const;
     bool RefreshLeadership(const MasterRegistration* leader,
                            EtcdRevisionId key_revision);
     void LeaderTick(const std::vector<MasterRegistration>& members);
@@ -337,6 +374,9 @@ class CvmController {
         const PartitionAssign& assignment,
         const std::vector<MasterRegistration>& members,
         const std::string& target_id, bool force, std::string& detail);
+    static void MasterRegistrationWatchCallback(
+        void* ctx, const char* key, size_t key_size, const char* value,
+        size_t value_size, int event_type, int64_t revision);
     static void PartitionAssignmentWatchCallback(
         void* ctx, const char* key, size_t key_size, const char* value,
         size_t value_size, int event_type, int64_t mod_revision);

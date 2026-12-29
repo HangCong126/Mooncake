@@ -1313,36 +1313,13 @@ TEST(CvmRouteCodecEdgeTest, RouteTableDeserializationRejectsBadRecords) {
 TEST(CvmRouteCodecEdgeTest, AssignmentKeyParserHandlesOtherPrefixes) {
     uint32_t id = 99;
 
-    // Padded reshard intent keys share the parser.
-    const auto intent_prefix = cvm::ReshardIntentPrefix("ns");
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        cvm::ReshardIntentKey("ns", 7), intent_prefix, id));
-    EXPECT_EQ(id, 7u);
+    const auto record_prefix = cvm::AssignmentPrefix("ns");
+    std::string_view leaf;
+    ASSERT_TRUE(cvm::ParsePartitionRecordKey(
+        cvm::ReshardIntentKey("ns", 7), record_prefix, id, leaf));
+    EXPECT_EQ(leaf, "reshard_intent");
     EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
-        cvm::ReshardIntentKey("ns", cvm::kPartitionCount), intent_prefix, id));
-    EXPECT_EQ(id, 7u);
-
-    // Unpadded oplog fence keys are parsed in the legacy range.
-    const auto fence_prefix = cvm::PartitionOpLogFencePrefix("ns");
-    const uint32_t last_legacy_id = cvm::kLegacyHashPartitionCount - 1;
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        cvm::PartitionOpLogFenceKey("ns", last_legacy_id), fence_prefix, id,
-        false));
-    EXPECT_EQ(id, last_legacy_id);
-    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
-        cvm::PartitionOpLogFenceKey("ns", cvm::kLegacyHashPartitionCount),
-        fence_prefix, id, false));
-    EXPECT_EQ(id, last_legacy_id);
-
-    // Unpadded readiness keys are parsed in the fixed range.
-    const auto ready_prefix = cvm::PartitionReadyPrefix("ns");
-    const uint32_t last_fixed_id = cvm::kPartitionCount - 1;
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        cvm::PartitionReadyKey("ns", last_fixed_id), ready_prefix, id));
-    EXPECT_EQ(id, last_fixed_id);
-    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
-        cvm::PartitionReadyKey("ns", cvm::kPartitionCount), ready_prefix, id));
-    EXPECT_EQ(id, last_fixed_id);
+        cvm::ReshardIntentKey("ns", 7), record_prefix, id));
 
     // The padded assignment keys round trip in both layouts.
     const uint32_t fixed_ids[] = {0u, 1u, cvm::kPartitionCount - 1};

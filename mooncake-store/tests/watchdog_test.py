@@ -131,7 +131,7 @@ class EtcdClientTest(unittest.TestCase):
             io.BytesIO(b"not JSON"),
         ]
         with self.assertRaisesRegex(OSError, "quorum read unavailable"):
-            self.etcd.members("/cvm/cluster/masters/")
+            self.etcd.members("/cvm/cluster/submasters/")
         self.assertEqual(self.etcd.opener.open.call_count, 2)
 
 
@@ -150,18 +150,18 @@ class HealthProtocolTest(unittest.TestCase):
 
     def test_accepts_fragmented_health_reply_for_its_request(self):
         payload = monitor.json_value(
-            {"version": 1, "nonce": "request-nonce", "pid": os.getpid()}
+            reply(version=1, nonce="request-nonce", pid=os.getpid(), running=True)
         ).encode()
         header = struct.pack("!I", len(payload))
-        reply = self.probe_reply([header[:2], header[2:], payload[:3], payload[3:]])
-        self.assertEqual(reply["nonce"], "request-nonce")
-        self.assertEqual(reply["pid"], os.getpid())
+        result = self.probe_reply([header[:2], header[2:], payload[:3], payload[3:]])
+        self.assertEqual(result["nonce"], "request-nonce")
+        self.assertEqual(result["pid"], os.getpid())
 
     def test_rejects_mismatched_nonce_and_bad_frames(self):
         payload = monitor.json_value(
             {"version": 1, "nonce": "different-nonce", "pid": os.getpid()}
         ).encode()
-        with self.assertRaisesRegex(OSError, "reply identity mismatch"):
+        with self.assertRaisesRegex(ValueError, "reply identity mismatch"):
             self.probe_reply([struct.pack("!I", len(payload)), payload])
         with self.assertRaisesRegex(OSError, "invalid health frame"):
             self.probe_reply([struct.pack("!I", monitor.MAX_FRAME + 1)])
@@ -220,7 +220,7 @@ class AdmissionTest(unittest.TestCase):
         }.get
         self.etcd.members.return_value = [
             membership,
-            kv(admission.member_prefix + "same-host", {"host_id": "host-a"}, 21),
+            kv(admission.member_prefix + "same-host/registration", {"host_id": "host-a"}, 21),
         ]
         pending = {
             **active,
@@ -231,7 +231,7 @@ class AdmissionTest(unittest.TestCase):
         }
         self.assertEqual(admission.fence(pending, exited=False), "budget")
         self.etcd.txn.assert_not_called()
-        peer = admission.member_prefix + "b"
+        peer = admission.member_prefix + "b/registration"
         self.etcd.members.return_value.append(kv(peer, {"host_id": "host-b"}, 24))
         self.etcd.txn.return_value = True
         self.assertEqual(admission.fence(pending, exited=False), "confirmed")
@@ -288,10 +288,21 @@ class AdmissionTest(unittest.TestCase):
     def test_open_handoff_holds_same_id_until_owner_changes(self):
         record = {"state": "Fenced", "reason": "frozen"}
 
+        current_owner = "a"
+
         def rows(prefix):
             if prefix == self.admission.member_prefix:
-                return [{"key": monitor.b64(prefix + "b")}]
-            return [{"value": monitor.b64('{"primary_id":"a"}')}]
+                return [{"key": monitor.b64(prefix + "b/registration")}]
+            return [
+                {
+                    "key": monitor.b64(prefix + "0007/ready"),
+                    "value": monitor.b64("ready"),
+                },
+                {
+                    "key": monitor.b64(prefix + "0007/assignment"),
+                    "value": monitor.b64(monitor.json_value({"primary_id": current_owner})),
+                },
+            ]
 
         self.etcd.members.side_effect = rows
         self.assertTrue(self.admission.handoff_pending(record, 10))
@@ -299,8 +310,7 @@ class AdmissionTest(unittest.TestCase):
         self.etcd.members.reset_mock()
         self.assertTrue(self.admission.handoff_pending(record, 12))
         self.etcd.members.assert_not_called()
-        self.etcd.members.side_effect = None
-        self.etcd.members.return_value = [{"value": monitor.b64('{"primary_id":"b"}')}]
+        current_owner = "b"
         self.assertFalse(self.admission.handoff_pending(record, 15))
 
     def test_last_member_can_return_after_live_fencing(self):
@@ -460,7 +470,8 @@ class SupervisorTest(unittest.TestCase):
         )
         supervisor.isolate = Mock()
         supervisor.request_start = Mock()
-        record = {"pid": 123, "generation": 2}
+        record = {"pid": 123, "generation": 2, "launched": 0, "ticks": 1,
+                  "boot": monitor.BOOT_ID, "executable": "/unused"}
         monitor.atomic_write(supervisor.directory / "master.json", record)
         monitor.atomic_write(supervisor.directory / "pending-isolation.json", {})
         with (
@@ -482,7 +493,8 @@ class SupervisorTest(unittest.TestCase):
         supervisor.observation.failures = 3
         supervisor.isolate = Mock()
         supervisor.report = Mock()
-        record = {"pid": 123, "launched": 0}
+        record = {"pid": 123, "launched": 0, "ticks": 1,
+                  "boot": monitor.BOOT_ID, "executable": "/unused"}
         monitor.atomic_write(supervisor.directory / "master.json", record)
         with (
             patch.dict(os.environ, {"MOONCAKE_WATCHDOG_LOCK_FD": "42"}),

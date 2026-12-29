@@ -32,7 +32,7 @@ namespace cvm {
 //
 // Discovery is fully etcd-driven (loose coupling): a background thread
 // periodically reloads the master registration table
-// (/cvm/<ns>/masters/<master_id>) and maintains a master_id -> RPC address
+// (/cvm/<ns>/submasters/<master_id>/registration) and maintains a master_id -> RPC address
 // mapping. One coro_rpc client pool is cached per target address, so
 // repeated forwarding reuses established connections.
 //

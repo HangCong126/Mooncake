@@ -990,11 +990,16 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
                            << kInitialLeaderReadyTimeout.count() << " seconds";
                 return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             }
-            auto err =
-                ConnectToCvmSubmasters(ha_backend_spec.value()->connstring);
-            if (err != ErrorCode::OK) {
-                return err;
-            }
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  kInitialLeaderReadyTimeout;
+            auto err = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            do {
+                err = ConnectToCvmSubmasters(ha_backend_spec.value()->connstring);
+                if (err != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) break;
+                if (std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            } while (std::chrono::steady_clock::now() < deadline);
+            if (err != ErrorCode::OK) return err;
             direct_master_address_.clear();
             etcd_connstring_ = ha_backend_spec.value()->connstring;
             return ErrorCode::OK;
@@ -1051,10 +1056,6 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
 
     ErrorCode Client::ConnectToCvmSubmasters(
         const std::string& etcd_endpoints) {
-        if (master_client_.RoutingNamespace().empty()) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(randomUniform(0, 2000)));
-        }
         ErrorCode err = EtcdHelper::ConnectToEtcdStoreClient(etcd_endpoints);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "ConnectToCvmSubmasters: failed to connect etcd: "
@@ -1062,12 +1063,10 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             return err;
         }
 
-        // Discover cluster namespaces that have registered masters by scanning
-        // the /cvm/ key space for /cvm/<ns>/masters/<master_id> keys.
+        // Discover namespaces from actual registration leaves and the routing key.
+        // Other records under submasters/ do not establish a registry.
         const std::string cvm_root(std::string(mooncake::cvm::kCvmRootPrefix));
         const std::string cvm_root_end = mooncake::cvm::PrefixEnd(cvm_root);
-        const std::string masters_suffix("/masters/");
-        const std::string route_suffix("/route_table");
         std::set<std::string> namespaces;
         bool subscribed = false;
         {
@@ -1082,7 +1081,8 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             EtcdRevisionId revision = 0;
             err = EtcdHelper::GetRangeAsJson(
                 cvm_root.data(), cvm_root.size(), cvm_root_end.data(),
-                cvm_root_end.size(), 0, json, revision);
+                cvm_root_end.size(), 0, json, revision, /*serializable=*/false,
+                /*at_revision=*/0, /*keys_only=*/true);
             if (err != ErrorCode::OK) {
                 LOG(ERROR)
                     << "ConnectToCvmSubmasters: cannot discover namespaces: "
@@ -1108,23 +1108,19 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                 if (!key.starts_with(cvm_root)) {
                     continue;
                 }
-                const size_t ns_begin = cvm_root.size();
-                const size_t masters_pos = key.find(masters_suffix, ns_begin);
-                // Key layout: /cvm/<ns>/masters/<master_id>. Reject namespaces
-                // containing '/' (not a valid masters key).
-                const size_t route_pos = key.ends_with(route_suffix)
-                                             ? key.size() - route_suffix.size()
-                                             : std::string::npos;
-                const size_t end = std::min(masters_pos, route_pos);
-                if (end != std::string::npos &&
-                    key.find('/', ns_begin) == end) {
-                    namespaces.insert(key.substr(ns_begin, end - ns_begin));
+                const auto ns_end = key.find('/', cvm_root.size());
+                if (ns_end == std::string::npos || ns_end == cvm_root.size()) continue;
+                const auto ns = key.substr(cvm_root.size(), ns_end - cvm_root.size());
+                if (key == cvm::RouteTableKey(ns) ||
+                    !cvm::MasterIdFromRegistrationKey(
+                         key, cvm::MasterRegistrationPrefix(ns)).empty()) {
+                    namespaces.insert(ns);
                 }
             }
         }
         if (namespaces.empty()) {
-            LOG(ERROR) << "ConnectToCvmSubmasters: no /cvm/<ns>/masters/ "
-                          "registry found in etcd";
+            LOG(ERROR) << "ConnectToCvmSubmasters: no CVM registration or route "
+                          "table found in etcd";
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
         if (namespaces.size() > 1) {
@@ -1137,128 +1133,29 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                          << oss.str() << "); using the first one";
         }
 
-        // Try each namespace; within a namespace, prefer primaries ordered by
-        // registration time (first-registered first), matching the
-        // CvmController first-come-first-served ranking. Fall back to standbys
-        // only if no primary is reachable, so the client can still bootstrap.
         for (const auto& ns : namespaces) {
-            if (master_client_.LoadRoutingFromEtcd(etcd_endpoints, ns) ==
-                    ErrorCode::OK &&
-                master_client_.RouteRevision() > 0) {
-                auto addresses = master_client_.GetSubmasterAddresses();
-                for (const auto& address : addresses) {
-                    if (master_client_.Connect(address) != ErrorCode::OK) {
-                        continue;
-                    }
-                    cvm_cluster_namespace_ = ns;
-                    {
-                        std::lock_guard<std::mutex> lock(
-                            cvm_submaster_addresses_mutex_);
-                        cvm_submaster_addresses_ = addresses;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(leader_switch_mutex_);
-                        current_master_view_.reset();
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(routing_load_mutex_);
-                        cluster_id_ = ns;
-                    }
-                    last_ping_success_.store(true);
-                    return ErrorCode::OK;
+            (void)master_client_.LoadRoutingFromEtcd(etcd_endpoints, ns);
+            if (master_client_.RouteRevision() == 0) continue;
+            auto addresses = master_client_.GetSubmasterAddresses();
+            for (const auto& address : addresses) {
+                if (master_client_.Connect(address) != ErrorCode::OK) continue;
+                cvm_cluster_namespace_ = ns;
+                {
+                    std::lock_guard<std::mutex> lock(cvm_submaster_addresses_mutex_);
+                    cvm_submaster_addresses_ = addresses;
                 }
-                continue;
-            }
-            std::vector<cvm::MasterRegistration> masters;
-            ViewVersionId version = 0;
-            err = cvm::EtcdViewStore::LoadAllMasters(ns, masters, version);
-            if (err != ErrorCode::OK) {
-                LOG(WARNING) << "ConnectToCvmSubmasters: LoadAllMasters failed "
-                                "for namespace "
-                             << ns << ": " << err;
-                continue;
-            }
-            std::sort(masters.begin(), masters.end(),
-                      [](const cvm::MasterRegistration& a,
-                         const cvm::MasterRegistration& b) {
-                          if (a.registered_at_ms != b.registered_at_ms) {
-                              return a.registered_at_ms < b.registered_at_ms;
-                          }
-                          return a.master_id < b.master_id;
-                      });
-
-            auto try_connect_group = [&](bool primaries_only) {
-                for (const auto& reg : masters) {
-                    if (primaries_only &&
-                        reg.role !=
-                            static_cast<int32_t>(cvm::MasterRole::kPrimary)) {
-                        continue;
-                    }
-                    auto connect_err = master_client_.Connect(reg.address);
-                    if (connect_err != ErrorCode::OK) {
-                        LOG(WARNING) << "ConnectToCvmSubmasters: connect to "
-                                     << reg.master_id << " (" << reg.address
-                                     << ") failed: " << toString(connect_err);
-                        continue;
-                    }
-                    cvm_cluster_namespace_ = ns;
-                    // 收集该 namespace 下所有 primary 地址，用于 client 侧全量
-                    // mount 与多 submaster 心跳（同一 segment 挂到所有
-                    // submaster）。
-                    {
-                        std::lock_guard<std::mutex> lock(
-                            cvm_submaster_addresses_mutex_);
-                        cvm_submaster_addresses_.clear();
-                        // 去重：etcd 中可能存在指向同一 address 的重复 primary
-                        // 注册（如重启残留 lease），不去重会导致全量 mount
-                        // 对同一 submaster 重复调用、master 日志刷屏。
-                        std::set<std::string> seen;
-                        for (const auto& reg2 : masters) {
-                            if (reg2.role == static_cast<int32_t>(
-                                                 cvm::MasterRole::kPrimary) &&
-                                !reg2.address.empty() &&
-                                seen.insert(reg2.address).second) {
-                                cvm_submaster_addresses_.push_back(
-                                    reg2.address);
-                            }
-                        }
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(leader_switch_mutex_);
-                        current_master_view_.reset();
-                    }
-                    // Seed cluster_id_ with the CVM namespace so
-                    // TryLoadRoutingOnce skips fsdir-based discovery: GetFsdir
-                    // returns an empty string when the submaster has no storage
-                    // root configured, which would otherwise leave the
-                    // partition routing permanently unloaded.
-                    {
-                        std::lock_guard<std::mutex> lock(routing_load_mutex_);
-                        cluster_id_ = ns;
-                    }
-                    last_ping_success_.store(true);
-                    LOG(INFO)
-                        << "ConnectToCvmSubmasters: connected to submaster "
-                        << reg.master_id << " (" << reg.address
-                        << ", role=" << reg.role << ", namespace=" << ns << ")";
-                    return ErrorCode::OK;
+                {
+                    std::lock_guard<std::mutex> lock(leader_switch_mutex_);
+                    current_master_view_.reset();
                 }
-                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-            };
-
-            if (try_connect_group(true) == ErrorCode::OK) {
+                {
+                    std::lock_guard<std::mutex> lock(routing_load_mutex_);
+                    cluster_id_ = ns;
+                }
+                last_ping_success_.store(true);
                 return ErrorCode::OK;
             }
-            if (try_connect_group(false) == ErrorCode::OK) {
-                return ErrorCode::OK;
-            }
-            LOG(WARNING) << "ConnectToCvmSubmasters: no reachable master in "
-                            "namespace "
-                         << ns;
         }
-
-        LOG(ERROR) << "ConnectToCvmSubmasters: no reachable submaster in any "
-                      "CVM namespace";
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
@@ -1378,7 +1275,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             state.client.route_watch_cv_.notify_all();
         };
 
-        master_client_.ReloadRouteTable(true, state.cursor);
+        master_client_.ReloadRouteTable(false, state.cursor);
         auto next_reload = Clock::now() + seconds(randomUniform(0, 3600));
         int backoff_ms = 500;
         std::unique_lock<std::mutex> lock(route_watch_mutex_);
@@ -1408,7 +1305,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                     lock.unlock();
                     EtcdRevisionId read_revision = 0;
                     const auto err =
-                        master_client_.ReloadRouteTable(true, read_revision);
+                        master_client_.ReloadRouteTable(false, read_revision);
                     const auto current = master_client_.RouteRevision();
                     lock.lock();
                     if (err == ErrorCode::OK && current > before &&
@@ -1450,7 +1347,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                 lock.unlock();
                 EtcdRevisionId read_revision = 0;
                 const auto result =
-                    master_client_.ReloadRouteTable(true, read_revision);
+                    master_client_.ReloadRouteTable(false, read_revision);
                 lock.lock();
                 if ((result == ErrorCode::OK ||
                      result == ErrorCode::ETCD_KEY_NOT_EXIST) &&
@@ -1699,7 +1596,6 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             if (need_grant) (void)EtcdHelper::RevokeLease(lease);
             return err;
         }
-
         {
             std::lock_guard<std::mutex> lock(store_lease_mutex_);
             if (need_grant && store_lease_id_ == 0) {
@@ -2021,6 +1917,8 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                      it != store_registration_cleanup_pending_.end();) {
                     const auto key = cvm::StoreRegistrationKey(
                         store_lease_namespace_, *it);
+                    // Drop the endpoint's health key with its registration so
+                    // a released endpoint leaves no evidence behind.
                     const auto err = EtcdHelper::TxnCompareAndPut(
                         {{key, EtcdHelper::TxnCompareKind::kValueEquals,
                           UuidToString(client_id_)}},

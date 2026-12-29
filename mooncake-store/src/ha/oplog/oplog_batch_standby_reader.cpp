@@ -70,6 +70,7 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
     uint64_t floor = 0;
     ErrorCode err = storage_.ReadCompactionFloor(floor);
     if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+        result.floor_read_error = err;
         SetPollError(result, err, IsRetryableBackendError(err));
         return result;
     }
@@ -84,6 +85,7 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
     if (result.disposition == OpLogBatchStandbyPollDisposition::FATAL) {
         // Pruning may advance after the initial floor read. Classify missing
         // history against the current floor before declaring corruption.
+        const auto initial_error = result.error;
         uint64_t current_floor = 0;
         err = storage_.ReadCompactionFloor(current_floor);
         if (err == ErrorCode::OK && last_applied_batch_id_ < current_floor) {
@@ -99,8 +101,10 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
             result.applied_batches += applied_batches;
         } else if (err != ErrorCode::OK &&
                    err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            result.floor_recheck_error = err;
             SetPollError(result, err, IsRetryableBackendError(err));
         }
+        result.initial_fatal_error = initial_error;
     }
     return result;
 }

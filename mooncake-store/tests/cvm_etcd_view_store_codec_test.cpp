@@ -37,7 +37,7 @@ TEST(CvmEtcdViewStoreCodecTest, LeaderComparesFenceOnTheMemberAndTheLeaderKey) {
     fence.term = 42;
     const auto compares = EtcdViewStore::LeaderCompares(kNs, fence);
     ASSERT_EQ(compares.size(), 2u);
-    EXPECT_EQ(compares[0].key, "/cvm/ns/masters/m1");
+    EXPECT_EQ(compares[0].key, "/cvm/ns/submasters/m1/registration");
     EXPECT_EQ(compares[0].kind,
               EtcdHelper::TxnCompareKind::kCreateRevisionEquals);
     EXPECT_TRUE(compares[0].expected_value.empty());

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -246,6 +248,20 @@ struct RouteTable {
 YLT_REFL(RouteTable, version, partition_count, entries, schema_version,
          legacy_hash_partition_count);
 
+inline bool IsCompleteFixedRouteTable(const RouteTable& table) {
+    if (!table.fixed_partitions() || !table.valid_layout() ||
+        table.entries.size() != kPartitionCount) return false;
+    std::array<bool, kPartitionCount> seen{};
+    for (const auto& entry : table.entries) {
+        if (entry.partition_id >= kPartitionCount || seen[entry.partition_id] ||
+            entry.owner_id.empty() || entry.owner_address.empty() || entry.epoch == 0 ||
+            (entry.state != static_cast<int32_t>(PartitionState::kStable) &&
+             entry.state != static_cast<int32_t>(PartitionState::kMigrating))) return false;
+        seen[entry.partition_id] = true;
+    }
+    return true;
+}
+
 inline bool SameRouteContent(const RouteTable& a, const RouteTable& b) {
     return a.partition_count == b.partition_count &&
            a.legacy_hash_partition_count == b.legacy_hash_partition_count &&
@@ -299,6 +315,7 @@ struct ReshardIntent {
     uint32_t partition_id{0};      // 目标槽位组
     std::string source_primary_id; // 迁出方（快照仍由其持有，ack 前不删）
     std::string target_primary_id; // 迁入方（driver 持有者）
+    EtcdRevisionId mod_revision{0};  // Populated on read, excluded from JSON.
 };
 YLT_REFL(ReshardIntent, partition_id, source_primary_id, target_primary_id);
 

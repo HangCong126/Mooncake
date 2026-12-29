@@ -130,21 +130,16 @@ TEST(CvmTypesLayoutTest, EveryKeyBuilderStaysUnderTheNamespaceRoot) {
         cvm::AssignmentKey(kNs, 0, false),
         cvm::RouteTableKey(kNs),
         cvm::RebalanceControlKey(kNs),
-        cvm::ReshardIntentPrefix(kNs),
         cvm::ReshardIntentKey(kNs, 0),
-        cvm::PartitionOpLogFencePrefix(kNs),
         cvm::PartitionOpLogFenceKey(kNs, 0),
         cvm::PartitionStandbyProgressKey(kNs, 0, "m1"),
         cvm::PartitionStandbyStalledKey(kNs, 0, "m1"),
         cvm::PartitionReplayWorkerKey(kNs, "m1"),
-        cvm::PartitionSnapshotTriggerPrefix(kNs),
         cvm::PartitionSnapshotByteTriggerKey(kNs, 0),
         cvm::PartitionSnapshotGapKey(kNs, 0, "m1"),
-        cvm::PartitionSnapshotJobPrefix(kNs),
         cvm::PartitionSnapshotJobKey(kNs, 0),
         cvm::PartitionObjectEstimateKey(kNs, 0),
         cvm::PartitionObjectEstimateKey(kNs, 0, false),
-        cvm::PartitionReadyPrefix(kNs),
         cvm::PartitionReadyPrefix(kNs, false),
         cvm::PartitionReadyKey(kNs, 0),
         cvm::PartitionReadyKey(kNs, 0, false),
@@ -166,8 +161,7 @@ TEST(CvmTypesLayoutTest, EmptyAndExtremeIdentifiersAreKeptVerbatim) {
     EXPECT_EQ(cvm::CvmNamespaceRoot("a/b"), "/cvm/a/b/");
     EXPECT_EQ(cvm::CvmLeaderKey(""), "/cvm//leader");
     EXPECT_EQ(cvm::ClusterMetaKey(""), "/cvm//cluster_meta");
-    EXPECT_EQ(cvm::MasterRegistrationKey(kNs, ""),
-              cvm::MasterRegistrationPrefix(kNs));
+    EXPECT_EQ(cvm::MasterRegistrationKey(kNs, ""), "/cvm/ns/submasters//registration");
     EXPECT_EQ(cvm::SegmentNeutralEntityKey(kNs, ""),
               cvm::SegmentNeutralEntityPrefix(kNs));
     EXPECT_EQ(cvm::StoreRegistrationKey(kNs, ""),
@@ -178,13 +172,13 @@ TEST(CvmTypesLayoutTest, EmptyAndExtremeIdentifiersAreKeptVerbatim) {
     EXPECT_EQ(cvm::PartitionRouteKey(kNs, ""),
               cvm::PartitionRoutePrefix(kNs));
     EXPECT_EQ(cvm::PartitionReplayWorkerKey(kNs, ""),
-              "/cvm/ns/replay_workers/");
+              "/cvm/ns/submasters//replay_workers");
     EXPECT_EQ(cvm::PartitionSnapshotGapKey(kNs, 7, ""),
-              "/cvm/ns/snapshot_triggers/7/gap/");
+              "/cvm/ns/partitions/0007/snapshot/triggers/gap/");
     EXPECT_EQ(cvm::PartitionStandbyProgressKey(kNs, 7, ""),
-              "/cvm/ns/standby_progress/7/");
+              "/cvm/ns/partitions/0007/standby_progress/");
     EXPECT_EQ(cvm::PartitionStandbyStalledKey(kNs, 7, ""),
-              "/cvm/ns/standby_stalled/7/");
+              "/cvm/ns/partitions/0007/standby_stalled/");
 
     // The endpoint keeps every punctuation character.
     EXPECT_EQ(cvm::StoreRegistrationKey(kNs, "[::1]:9000"),
@@ -225,8 +219,10 @@ TEST(CvmTypesLayoutTest, FixedAndLegacyKeyShapesNeverCollide) {
         // Fixed keys pad to four digits, legacy keys to five; wider ids keep
         // their natural width and are never truncated.
         const std::string digits = std::to_string(id);
-        const std::string fixed_digits =
-            fixed.substr(cvm::AssignmentPrefix(kNs).size());
+        auto fixed_digits =
+            std::string_view(fixed).substr(cvm::AssignmentPrefix(kNs).size());
+        ASSERT_TRUE(fixed_digits.ends_with("/assignment"));
+        fixed_digits.remove_suffix(std::string_view("/assignment").size());
         const std::string legacy_digits =
             legacy.substr(cvm::AssignmentPrefix(kNs, false).size());
         EXPECT_EQ(fixed_digits.size(), std::max<size_t>(4, digits.size()));
@@ -237,15 +233,15 @@ TEST(CvmTypesLayoutTest, FixedAndLegacyKeyShapesNeverCollide) {
                   digits);
     }
 
-    EXPECT_EQ(cvm::AssignmentKey(kNs, 0), "/cvm/ns/partitions/0000");
+    EXPECT_EQ(cvm::AssignmentKey(kNs, 0), "/cvm/ns/partitions/0000/assignment");
     EXPECT_EQ(cvm::AssignmentKey(kNs, 0, false), "/cvm/ns/ring_slots/00000");
-    EXPECT_EQ(cvm::AssignmentKey(kNs, 1023), "/cvm/ns/partitions/1023");
+    EXPECT_EQ(cvm::AssignmentKey(kNs, 1023), "/cvm/ns/partitions/1023/assignment");
     EXPECT_EQ(cvm::AssignmentKey(kNs, 16383, false), "/cvm/ns/ring_slots/16383");
-    EXPECT_EQ(cvm::AssignmentKey(kNs, 12345), "/cvm/ns/partitions/12345");
+    EXPECT_EQ(cvm::AssignmentKey(kNs, 12345), "/cvm/ns/partitions/12345/assignment");
     EXPECT_EQ(cvm::AssignmentKey(kNs, 12345, false),
               "/cvm/ns/ring_slots/12345");
     EXPECT_EQ(cvm::AssignmentKey(kNs, 4294967295u),
-              "/cvm/ns/partitions/4294967295");
+              "/cvm/ns/partitions/4294967295/assignment");
     EXPECT_EQ(cvm::AssignmentKey(kNs, 4294967295u, false),
               "/cvm/ns/ring_slots/4294967295");
 
@@ -327,11 +323,11 @@ TEST(CvmTypesLayoutTest, AssignmentKeyParserBoundFollowsTheLayoutFlag) {
                                                  legacy_prefix, parsed, false));
     EXPECT_EQ(parsed, 1024u);
 
-    // Up to five digits are accepted in both layouts.
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/01023",
+    // Fixed assignment leaves always use four digits.
+    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/1023/assignment",
                                                  fixed_prefix, parsed));
     EXPECT_EQ(parsed, 1023u);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/00000",
+    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/partitions/0000/assignment",
                                                  fixed_prefix, parsed));
     EXPECT_EQ(parsed, 0u);
     EXPECT_TRUE(cvm::ParsePartitionAssignmentKey("/cvm/ns/ring_slots/00000",
@@ -386,93 +382,27 @@ TEST(CvmTypesLayoutTest, AssignmentKeyParserRejectsStructuralGarbage) {
     EXPECT_EQ(parsed, 777u);
 }
 
-TEST(CvmTypesLayoutTest, UnpaddedRecordKeysShareTheAssignmentParser) {
-    uint32_t parsed = 55;
-
-    // Oplog fences.
-    EXPECT_EQ(cvm::PartitionOpLogFenceKey(kNs, 7), "/cvm/ns/oplog_fence/7");
-    const std::string fence_key = cvm::PartitionOpLogFenceKey(kNs, 7);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        fence_key, cvm::PartitionOpLogFencePrefix(kNs), parsed));
-    EXPECT_EQ(parsed, 7u);
-
-    // Snapshot jobs.
-    const std::string job_key = cvm::PartitionSnapshotJobKey(kNs, 1023);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        job_key, cvm::PartitionSnapshotJobPrefix(kNs), parsed));
-    EXPECT_EQ(parsed, 1023u);
-
-    // Ready markers, in both layouts.
-    const std::string ready_key = cvm::PartitionReadyKey(kNs, 1023);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        ready_key, cvm::PartitionReadyPrefix(kNs), parsed));
-    EXPECT_EQ(parsed, 1023u);
-    const std::string rank_ready_key =
-        cvm::PartitionReadyKey(kNs, 16383, false);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        rank_ready_key, cvm::PartitionReadyPrefix(kNs, false), parsed, false));
-    EXPECT_EQ(parsed, 16383u);
-
-    // Object estimates, in both layouts.
-    const std::string estimate_key = cvm::PartitionObjectEstimateKey(kNs, 5);
-    EXPECT_TRUE(
-        cvm::ParsePartitionAssignmentKey(estimate_key, PrefixOf(estimate_key),
-                                         parsed));
-    EXPECT_EQ(parsed, 5u);
-    const std::string rank_estimate_key =
-        cvm::PartitionObjectEstimateKey(kNs, 5, false);
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        rank_estimate_key, PrefixOf(rank_estimate_key), parsed, false));
-    EXPECT_EQ(parsed, 5u);
-
-    // Keys whose last component is not an id do not parse.
-    parsed = 55;
-    for (const std::string& key :
-         {cvm::PartitionSnapshotByteTriggerKey(kNs, 7),
-          cvm::PartitionSnapshotGapKey(kNs, 7, "m1"),
-          cvm::PartitionStandbyProgressKey(kNs, 7, "m1"),
-          cvm::PartitionStandbyStalledKey(kNs, 7, "m1")}) {
-        SCOPED_TRACE(key);
-        EXPECT_FALSE(
-            cvm::ParsePartitionAssignmentKey(key, PrefixOf(key), parsed));
+TEST(CvmTypesLayoutTest, PartitionRecordsUseTypedLeaves) {
+    const auto prefix = cvm::AssignmentPrefix(kNs);
+    const std::pair<std::string, std::string_view> records[] = {
+        {cvm::PartitionOpLogFenceKey(kNs, 7), "oplog_fence"},
+        {cvm::PartitionReadyKey(kNs, 7), "ready"},
+        {cvm::ReshardIntentKey(kNs, 7), "reshard_intent"},
+        {cvm::PartitionSnapshotJobKey(kNs, 7), "snapshot/job"},
+        {cvm::PartitionSnapshotGapKey(kNs, 7, "m1"), "snapshot/triggers/gap/m1"},
+    };
+    for (const auto& [key, name] : records) {
+        uint32_t id = 0;
+        std::string_view leaf;
+        ASSERT_TRUE(cvm::ParsePartitionRecordKey(key, prefix, id, leaf));
+        EXPECT_EQ(id, 7u);
+        EXPECT_EQ(leaf, name);
+        EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(key, prefix, id));
     }
-
-    // Ids outside the fixed range are rejected even on unpadded keys.
-    EXPECT_EQ(cvm::PartitionOpLogFenceKey(kNs, 4294967295u),
-              "/cvm/ns/oplog_fence/4294967295");
-    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
-        cvm::PartitionOpLogFenceKey(kNs, 4294967295u),
-        cvm::PartitionOpLogFencePrefix(kNs), parsed));
-    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
-        cvm::PartitionOpLogFenceKey(kNs, 1024),
-        cvm::PartitionOpLogFencePrefix(kNs), parsed));
-    EXPECT_EQ(parsed, 55u);
-}
-
-TEST(CvmTypesLayoutTest, ReshardIntentKeysAreZeroPaddedToFiveDigits) {
-    EXPECT_EQ(cvm::ReshardIntentPrefix(kNs), "/cvm/ns/reshard_intent/");
-    EXPECT_EQ(cvm::ReshardIntentKey(kNs, 0), "/cvm/ns/reshard_intent/00000");
-    EXPECT_EQ(cvm::ReshardIntentKey(kNs, 7), "/cvm/ns/reshard_intent/00007");
-    EXPECT_EQ(cvm::ReshardIntentKey(kNs, 1023), "/cvm/ns/reshard_intent/01023");
-    EXPECT_EQ(cvm::ReshardIntentKey(kNs, 9999), "/cvm/ns/reshard_intent/09999");
-    EXPECT_EQ(cvm::ReshardIntentKey(kNs, 16383),
-              "/cvm/ns/reshard_intent/16383");
-    EXPECT_EQ(cvm::ReshardIntentKey(kNs, 99999),
-              "/cvm/ns/reshard_intent/99999");
-    EXPECT_EQ(cvm::ReshardIntentKey(kNs, 4294967295u),
-              "/cvm/ns/reshard_intent/4294967295");
-    // Intent keys are five digits wide, unlike the four digit assignments.
-    EXPECT_NE(cvm::ReshardIntentKey(kNs, 7), cvm::AssignmentKey(kNs, 7));
-
-    uint32_t parsed = 0;
-    EXPECT_TRUE(cvm::ParsePartitionAssignmentKey(
-        cvm::ReshardIntentKey(kNs, 1023), cvm::ReshardIntentPrefix(kNs),
-        parsed));
-    EXPECT_EQ(parsed, 1023u);
-    EXPECT_FALSE(cvm::ParsePartitionAssignmentKey(
-        cvm::ReshardIntentKey(kNs, 16383), cvm::ReshardIntentPrefix(kNs),
-        parsed));
-    EXPECT_EQ(parsed, 1023u);
+    uint32_t id = 0;
+    std::string_view leaf;
+    EXPECT_FALSE(cvm::ParsePartitionRecordKey(
+        cvm::ReshardIntentKey(kNs, cvm::kPartitionCount), prefix, id, leaf));
 }
 
 // ---------------------------------------------------------------------------
