@@ -982,8 +982,8 @@ TEST_F(SubmasterStoreFaultTest, S7_StallConvergesWithoutReleasingCapacity) {
 // S8: the isolation reaches every submaster through its isolation watch, not
 // only the leader, and it does so within seconds: the 600 s reconcile of
 // StoreIsolationWatchLoop is a safety net, the watch event is the path. The
-// case times the convergence of every master and records what the inter-master
-// remote allocation does with an isolated segment (P-4).
+// case times the convergence of every master and asserts that the inter-master
+// remote allocation refuses an isolated segment (C14).
 //
 // As in S4 one raw client per master writes keys that master owns; PutStart
 // only reserves a range. A master that still allocates on the isolated
@@ -1084,18 +1084,23 @@ TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
                   << outcome[i] << ")" << std::endl;
     }
 
-    // ③ (characterization, P-4): the remote allocation path does not consult
-    // the isolation set, so the write of a master that excluded the segment
-    // is still accepted: a peer allocates it on the isolated segment, the only
-    // one of the cluster. When the remote path consults the set, every outcome
-    // above becomes "refused"; flip this assertion then.
+    // ③ (C14): the inter-master allocation path applies the same exclusion as
+    // the local one, so a peer refuses to allocate on an isolated segment.
+    // Every outcome above must therefore be "refused", and no master may be
+    // served through a peer on the only segment of the cluster while it is
+    // isolated.
     std::cout << "S8: " << remote_count << " of " << master_count
               << " masters served their write through a peer on the isolated "
                  "segment"
               << std::endl;
-    EXPECT_GT(remote_count, 0u)
-        << "characterization: no master used the remote allocation path while "
-           "the only segment was isolated";
+    EXPECT_EQ(remote_count, 0u)
+        << "a peer allocated on the isolated segment through the inter-master "
+           "path";
+    for (uint32_t i = 0; i < master_count; ++i) {
+        EXPECT_EQ(outcome[i], "refused")
+            << "master " << i
+            << " did not refuse a write while the only segment was isolated";
+    }
 
     // ② The own incarnation is back: every master allocates locally again,
     // just as fast.

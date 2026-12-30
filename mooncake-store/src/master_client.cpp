@@ -3167,6 +3167,36 @@ tl::expected<PingResponse, ErrorCode> MasterClient::Ping() {
     return result;
 }
 
+tl::expected<MasterClient::PingOutcome, ErrorCode>
+MasterClient::PingWithTarget() {
+    ScopedVLogTimer timer(1, "MasterClient::PingWithTarget");
+    timer.LogRequest("client_id=", client_id_);
+
+    std::shared_ptr<RpcClientPool::ClientPool> ping_pool;
+    PingOutcome outcome;
+    {
+        MutexLocker lock(&connect_mutex_);
+        // Read the pool and the address it is bound to under the same lock:
+        // the fan-out must skip exactly the address this ping covered, so the
+        // two must not come from different moments.
+        outcome.used_control_pool =
+            ha_connection_policy_enabled_.load(std::memory_order_acquire);
+        outcome.actual_target = outcome.used_control_pool
+                                    ? ha_control_client_accessor_.GetAddress()
+                                    : client_accessor_.GetAddress();
+        ping_pool = outcome.used_control_pool
+                        ? ha_control_client_accessor_.GetClientPool()
+                        : client_accessor_.GetClientPool();
+    }
+    auto result =
+        invoke_rpc_with_client_pool<&WrappedMasterService::Ping, PingResponse>(
+            ping_pool, client_id_);
+    timer.LogResponseExpected(result);
+    if (!result) return tl::make_unexpected(result.error());
+    outcome.response = std::move(result.value());
+    return outcome;
+}
+
 std::string MasterClient::GetCurrentAddress() const {
     return client_accessor_.GetAddress();
 }

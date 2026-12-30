@@ -597,9 +597,27 @@ class MasterClient {
     [[nodiscard]] tl::expected<PingResponse, ErrorCode> Ping();
 
     /**
+     * @brief C42: what one main-loop ping actually did. `actual_target` is
+     * the address the pool was bound to when the RPC was issued, and
+     * `used_control_pool` says whether it went through the HA control pool or
+     * the foreground pool. The submaster fan-out skips only the address this
+     * ping really covered, because the control pool and the foreground
+     * accessor can point at different submasters.
+     */
+    struct PingOutcome {
+        PingResponse response;
+        std::string actual_target;
+        bool used_control_pool{false};
+    };
+    [[nodiscard]] tl::expected<PingOutcome, ErrorCode> PingWithTarget();
+
+    /**
      * @brief 返回 client_accessor_ 当前连接的 submaster 地址（IP:Port）。
      * 供后台心跳去重使用——HeartbeatAllSubmasters 跳过当前 active 地址，
      * 避免与主循环的 Ping() 对同一 submaster 重复 ping。
+     *
+     * 注意：Ping() 在 HA 连接策略下走控制池，其目标可能与此地址不同；
+     * 需要按 Ping 的真实目标去重时请用 PingWithTarget()。
      */
     std::string GetCurrentAddress() const;
 

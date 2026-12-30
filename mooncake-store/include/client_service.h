@@ -13,6 +13,7 @@
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 #include <chrono>
+#include <map>
 #include <set>
 #include <unordered_set>
 #include <utility>
@@ -1533,6 +1534,21 @@ class Client {
     std::string store_lease_namespace_;
     std::set<std::string> store_registered_endpoints_;
     std::set<std::string> store_registration_cleanup_pending_;
+    // C02: the ModRevision each registration was last observed at. It is the
+    // CAS token for a same-incarnation lease swap and the guard that keeps a
+    // late cleanup from deleting a key this incarnation has since rewritten.
+    std::map<std::string, EtcdRevisionId> store_registration_mods_;
+    // The ModRevision recorded when an endpoint was queued for cleanup, so the
+    // cleanup transaction only removes the exact version that was judged
+    // unused.
+    std::map<std::string, EtcdRevisionId> store_registration_cleanup_mods_;
+    // C02/C08: bumped whenever the lease or the claimed endpoint set changes,
+    // so an etcd result that came back after another change is discarded
+    // instead of applied.
+    uint64_t store_lease_generation_{0};
+    // Rounds until the next low-frequency ownership re-check of every claimed
+    // endpoint (C02 §3).
+    uint32_t store_lease_verify_countdown_{0};
     std::thread store_lease_thread_;
     std::atomic<bool> store_lease_running_{false};
     // Set by a new registration to ask the lease loop for a prompt UB health
@@ -1563,6 +1579,44 @@ class Client {
     ErrorCode EnsureStoreRegistration(const std::string& endpoint);
     void ReleaseStoreRegistrationIfUnused(const std::string& endpoint);
     void StoreLeaseThreadMain();
+    // C08: one lease cycle with every etcd call outside store_lease_mutex_.
+    // The lock is taken twice — once to snapshot the generation and the work
+    // list, once to apply the results — and a result from a superseded
+    // generation is dropped.
+    struct StoreLeaseSnapshot {
+        uint64_t generation{0};
+        EtcdLeaseId lease{0};
+        std::string ns;
+        std::string instance;
+        std::vector<std::pair<std::string, EtcdRevisionId>> cleanup;
+        std::vector<std::string> endpoints;
+        bool verify_ownership{false};
+    };
+    StoreLeaseSnapshot SnapshotStoreLeaseState();
+    void RunStoreLeaseCycle(std::chrono::steady_clock::time_point cycle_started);
+    // C02 §3: re-reads every claimed registration. A missing key is
+    // re-created, a key this incarnation still owns refreshes the local CAS
+    // token, and a key another incarnation owns is dropped from the claimed
+    // set so this process never fights over it.
+    void VerifyStoreRegistrations(const StoreLeaseSnapshot& snapshot);
+    // C47: mount targets whose outcome was unknown and the segment they were
+    // mounting, kept until a later verification proves the remote reference is
+    // gone. `release_local_memory` marks the entries that belong to a mount
+    // the caller was told had failed, so the transfer-engine registration is
+    // only dropped once every target of that segment is confirmed clean.
+    struct PendingMountCompensation {
+        std::string address;
+        Segment segment;
+        bool release_local_memory{false};
+        uint32_t attempts{0};
+    };
+    std::mutex pending_mount_compensation_mutex_;
+    std::vector<PendingMountCompensation> pending_mount_compensations_;
+    // Re-checks the pending compensations: a target that still holds the
+    // segment is unmounted so the reference is retired, and the local
+    // registration is released once no target of that segment can reference
+    // it any more. A target that is still unknown stays queued.
+    void CompensatePendingMounts();
     // Publishes one UB health key per registered endpoint. Copies its inputs
     // under store_lease_mutex_ and does the etcd writes outside it, so mount /
     // unmount are never blocked by health reporting. Lease thread only.
@@ -1570,6 +1624,13 @@ class Client {
     // CVM 多 submaster：向所有 primary submaster 定向 Ping（不切换当前连接），
     // 各 submaster 收到 ping 后会保活该 client；返回 NEED_REMOUNT 的 submaster
     // 会被重新 mount（重新注册 segment）。单 submaster 失败不影响其他。
+    //
+    // C42：`covered_address_if_success` 是本轮主 Ping 真正覆盖到的地址（主
+    // Ping 失败时传空串）。去重只跳过它——控制池与前台 accessor 可能指向
+    // 不同的 submaster，无条件跳过前台地址会让另一个 submaster 既收不到主
+    // Ping 也收不到补发。
+    void HeartbeatAllSubmasters(const std::string& covered_address_if_success);
+    // 兼容包装：按前台地址去重（MC_STORE_HEARTBEAT_TARGET_AWARE=false 时使用）。
     void HeartbeatAllSubmasters();
     // CVM 多 submaster：重新扫描 /cvm/<ns>/submasters/ 注册表，更新已发现的
     // primary 地址列表；对新增的 submaster 全量 mount 所有本地 segment，使
