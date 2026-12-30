@@ -2609,124 +2609,6 @@ tl::expected<SnapshotObjectSlice, ErrorCode> PartitionSnapshotRpcService::Read(
     return std::move(*read);
 }
 
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-WrappedMasterService::InterMasterAllocateReplicas(
-    const std::string& tenant_id, const std::string& key, uint64_t slice_length,
-    uint64_t replica_num, const std::vector<std::string>& preferred_segments,
-    uint64_t allocation_token) {
-    return InterMasterAllocateReplicasForEpoch(tenant_id, key, slice_length,
-                                               replica_num, preferred_segments,
-                                               allocation_token, 0);
-}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-WrappedMasterService::InterMasterAllocateReplicasForEpoch(
-    const std::string& tenant_id, const std::string& key, uint64_t slice_length,
-    uint64_t replica_num, const std::vector<std::string>& preferred_segments,
-    uint64_t allocation_token, uint64_t owner_epoch) {
-    return execute_rpc(
-        "InterMasterAllocateReplicas",
-        [&] {
-            return master_service_.InterMasterAllocateReplicas(
-                tenant_id, key, slice_length, replica_num, preferred_segments,
-                allocation_token, owner_epoch);
-        },
-        [&](auto& timer) {
-            timer.LogRequest("key=", key, ", slice_length=", slice_length,
-                             ", replica_num=", replica_num);
-        },
-        [] {}, [] {});
-}
-
-tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterFreeReplicas(
-    const std::string& tenant_id, const std::string& key,
-    uint64_t allocation_token) {
-    return execute_rpc(
-        "InterMasterFreeReplicas",
-        [&] {
-            return master_service_.InterMasterFreeReplicas(tenant_id, key,
-                                                           allocation_token);
-        },
-        [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
-}
-
-tl::expected<GetReplicaListResponse, ErrorCode>
-WrappedMasterService::InterMasterGetReplicaList(
-    const std::string& key, const std::string& tenant_id) {
-    return execute_rpc(
-        "InterMasterGetReplicaList",
-        [&] {
-            return master_service_.InterMasterGetReplicaList(key,
-                                                             tenant_id);
-        },
-        [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
-}
-
-std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-WrappedMasterService::InterMasterBatchGetReplicaList(
-    const std::vector<std::string>& keys, const std::string& tenant_id) {
-    ScopedVLogTimer timer(1, "InterMasterBatchGetReplicaList");
-    timer.LogRequest("keys_count=", keys.size());
-    // This master is the slot owner for `keys` (peer trust), so its
-    // vsegment service can resolve the layouts. The table rides on the
-    // first successful per-key response (a batch envelope would change the
-    // wire type).
-    auto results =
-        master_service_.InterMasterBatchGetReplicaList(keys, tenant_id);
-    std::vector<std::pair<std::string, std::string>> vsegments;
-    for (const auto& result : results) {
-        if (!result) continue;
-        for (const auto& replica : result->replicas) {
-            if (!replica.is_vsegment_replica()) continue;
-            const auto& descriptor = replica.get_vsegment_descriptor();
-            vsegments.emplace_back(descriptor.partition_id,
-                                   descriptor.vsegment_id);
-        }
-    }
-    if (!vsegments.empty()) {
-        auto layouts = master_service_.BuildVSegmentLayoutTable(vsegments);
-        AttachVSegmentLayoutTableToFirstSuccess(results,
-                                                std::move(layouts));
-    }
-    return results;
-}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-WrappedMasterService::InterMasterPutStart(
-    const UUID& client_id, const std::string& key,
-    const std::string& tenant_id, uint64_t slice_length,
-    const ReplicateConfig& config) {
-    return execute_rpc(
-        "InterMasterPutStart", PerfKey::MASTER_RPC_PUT_START,
-        [&] {
-            return master_service_.InterMasterPutStart(
-                client_id, key, tenant_id, slice_length, config);
-        },
-        [&](auto& timer) {
-            timer.LogRequest("client_id=", client_id, ", key=", key,
-                             ", slice_length=", slice_length);
-        },
-        [] {}, [] {});
-}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-WrappedMasterService::InterMasterUpsertStart(
-    const UUID& client_id, const std::string& key,
-    const std::string& tenant_id, uint64_t slice_length,
-    const ReplicateConfig& config) {
-    return execute_rpc(
-        "InterMasterUpsertStart", PerfKey::MASTER_RPC_UPSERT_START,
-        [&] {
-            return master_service_.InterMasterUpsertStart(
-                client_id, key, tenant_id, slice_length, config);
-        },
-        [&](auto& timer) {
-            timer.LogRequest("client_id=", client_id, ", key=", key,
-                             ", slice_length=", slice_length);
-        },
-        [] {}, [] {});
-}
-
 tl::expected<PartitionMetadataExport, ErrorCode>
 WrappedMasterService::InterMasterExportSlot(
     uint16_t partition_id, const std::string& requester_master_id) {
@@ -2842,19 +2724,12 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetOffloadEndpoints,
         &WrappedMasterService::InterMasterAckSlotImported,
         &WrappedMasterService::InterMasterAckSlotRangeImported,
-        &WrappedMasterService::InterMasterAllocateReplicas,
-        &WrappedMasterService::InterMasterAllocateReplicasForEpoch,
-        &WrappedMasterService::InterMasterBatchGetReplicaList,
         &WrappedMasterService::InterMasterExportSlot,
         &WrappedMasterService::InterMasterExportSlotBatch,
         &WrappedMasterService::InterMasterExportSlotBatchGated,
-        &WrappedMasterService::InterMasterFreeReplicas,
-        &WrappedMasterService::InterMasterGetReplicaList,
         &WrappedMasterService::InterMasterHandshake,
         &WrappedMasterService::InterMasterReadPartitionSnapshot,
         &WrappedMasterService::InterMasterEtcdOutage,
-        &WrappedMasterService::InterMasterPutStart,
-        &WrappedMasterService::InterMasterUpsertStart,
         &WrappedMasterService::RemoveObjectHeartbeat,
         &WrappedMasterService::ReportInvalidReplicaEndpoints,
         &WrappedMasterService::VSegmentPutEnd,

@@ -136,7 +136,7 @@ TEST(CvmHaPolicyTakeoverTest, RouteTableHonorsTheLayoutAssignmentCount) {
 }
 
 // ---------------------------------------------------------------------------
-// ShouldAcceptRouteRevision and IsColdAllocation
+// ShouldAcceptRouteRevision
 // ---------------------------------------------------------------------------
 
 TEST(CvmHaPolicyTakeoverTest,
@@ -149,18 +149,6 @@ TEST(CvmHaPolicyTakeoverTest,
     EXPECT_TRUE(cvm::ShouldAcceptRouteRevision(INT64_MAX - 1, INT64_MAX));
     EXPECT_FALSE(cvm::ShouldAcceptRouteRevision(INT64_MAX, INT64_MAX));
     EXPECT_FALSE(cvm::ShouldAcceptRouteRevision(INT64_MAX, INT64_MIN));
-}
-
-TEST(CvmHaPolicyTakeoverTest, ColdAllocationIgnoresAnUnsetColdEpoch) {
-    // No cold reset was ever recorded: nothing is cold, not even epoch zero.
-    EXPECT_FALSE(cvm::IsColdAllocation(0, 0));
-    EXPECT_FALSE(cvm::IsColdAllocation(1, 0));
-    EXPECT_FALSE(cvm::IsColdAllocation(UINT64_MAX, 0));
-    // Boundaries around the cold epoch.
-    EXPECT_TRUE(cvm::IsColdAllocation(1, 2));
-    EXPECT_FALSE(cvm::IsColdAllocation(2, 1));
-    EXPECT_TRUE(cvm::IsColdAllocation(UINT64_MAX - 1, UINT64_MAX));
-    EXPECT_FALSE(cvm::IsColdAllocation(UINT64_MAX, UINT64_MAX));
 }
 
 // ---------------------------------------------------------------------------

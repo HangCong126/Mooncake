@@ -16,8 +16,7 @@
 
 // ST cases of request routing in the multi-submaster layout: a key is served
 // by the primary of its partition, clients discover the primaries from etcd
-// and a master that receives a request for a partition it does not own
-// forwards it to the owner instead of answering SLOT_NOT_OWNED.
+// and a non-owner returns a routing error for requests sent to it.
 
 #include <algorithm>
 #include <atomic>
@@ -38,11 +37,9 @@
 #endif
 
 #include "cluster/test_port_allocator.h"
-#include "cluster/test_failpoint.h"
 #include "cvm/cvm_types.h"
 #include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
-#include "cvm/inter_master_rpc.h"
 #include "cvm/partition_hash.h"
 #include "etcd_helper.h"
 #include "ha/oplog/oplog_batch_codec.h"
@@ -66,6 +63,17 @@ class SubmasterVSegmentRoutingTest : public SubmasterTestBase {
 class SubmasterMutationRoutingTest : public SubmasterTestBase {
    protected:
     int GetTestCaseTimeoutSecs() const override { return 420; }
+
+    bool MountIndependentStores(std::vector<WriteStore>& stores,
+                                ReplicateConfig& config) {
+        for (uint32_t i = 0; i < cluster().MasterCount(); ++i) {
+            auto store = AddWriteStore("default", MasterId(i));
+            if (!store) return false;
+            config.preferred_segments.push_back(store->segment);
+            stores.push_back(std::move(*store));
+        }
+        return true;
+    }
 };
 
 class SubmasterTenantRoutingTest : public SubmasterMutationRoutingTest {
@@ -95,30 +103,6 @@ class SubmasterTenantRoutingTest : public SubmasterMutationRoutingTest {
 
     static constexpr char kSharedKey[] = "tenant-collision-key";
     std::string tenant_;
-};
-
-class SubmasterColdAllocationTest : public SubmasterMutationRoutingTest {
-   protected:
-    void ConfigureCluster(SubmasterClusterOptions& opts) override {
-        opts.masterFlags["put_start_discard_timeout_sec"] = "2";
-        opts.masterFlags["put_start_release_timeout_sec"] = "12";
-    }
-};
-
-class SubmasterAllocationWatchRecoveryTest : public SubmasterColdAllocationTest {
-   protected:
-    void ConfigureCluster(SubmasterClusterOptions& opts) override {
-        SubmasterColdAllocationTest::ConfigureCluster(opts);
-        opts.startClusterInSetUp = false;
-        opts.masterEnvs.resize(opts.numMasters);
-        opts.masterEnvs[0]["MOONCAKE_TEST_FAILPOINT_DIR"] = GetTestCaseDataDir();
-        fast_reconcile_ = std::make_unique<TestFailpoint>(
-            GetTestCaseDataDir(), "cvm_test_fast_assignment_reconcile");
-        ASSERT_TRUE(fast_reconcile_->Arm());
-    }
-
-   private:
-    std::unique_ptr<TestFailpoint> fast_reconcile_;
 };
 
 class SubmasterMemoryTransferTest : public SubmasterMutationRoutingTest {
@@ -194,55 +178,56 @@ TEST_F(SubmasterRoutingTest, ClientDiscoversEveryPrimaryFromEtcd) {
     EXPECT_EQ(client.RoutingNamespace(), cluster().ns());
 }
 
-// A MasterClient without a loaded routing table always talks to the master it
-// is connected to. Sent to a member that does not own the partition, the read
-// is forwarded to the owner on the first hop and answered with the replicas
-// of the object.
-TEST_F(SubmasterRoutingTest, NonOwnerForwardsReadsToTheOwner) {
+TEST_F(SubmasterRoutingTest, NonOwnerRejectsReadsAndWriteStarts) {
     ASSERT_TRUE(EnsureClient()) << clientError();
-    const std::string key = NewKey("forwarded");
-    const std::string value = "forward-me";
-    ASSERT_EQ(Put(key, value), ErrorCode::OK);
-
-    const int owner = PrimaryIndexOf(PartitionOf(key));
+    const auto key = NewKey("owned");
+    ASSERT_EQ(Put(key, "owner-value"), ErrorCode::OK);
+    const auto owner = PrimaryIndexOf(PartitionOf(key));
     ASSERT_GE(owner, 0);
-    const int other = (owner + 1) % static_cast<int>(cluster().MasterCount());
-    const auto assign = LoadPartition(PartitionOf(key));
-    ASSERT_TRUE(assign.has_value());
-    ASSERT_NE(assign->primary_id, cluster().master(other).id);
+    const auto other = (owner + 1) % cluster().MasterCount();
+    const auto layout = LoadPartitions();
+    const auto local = std::find_if(layout.begin(), layout.end(), [&](const auto& p) {
+        return p.primary_id == MasterId(other);
+    });
+    ASSERT_NE(local, layout.end());
+    const auto local_key = NewKeyOnPartition(local->partition_id);
+    const auto missing = NewKeyOnPartition(local->partition_id);
+    const auto new_key = NewKeyOnPartition(PartitionOf(key));
+    ASSERT_FALSE(local_key.empty() || missing.empty() || new_key.empty());
+    const auto local_store = AddWriteStore("default", MasterId(other));
+    ASSERT_TRUE(local_store) << clientError();
+    ASSERT_EQ(PutOnSegment(local_key, "local-value", local_store->segment),
+              ErrorCode::OK);
 
+    // A directly connected client sends requests to this member without
+    // installing the partition route table.
     MasterClient non_owner(generate_uuid());
-    ST_ASSERT_OK(non_owner.Connect(cluster().master(other).id));
-    EXPECT_EQ(non_owner.RouteRevision(), 0)
-        << "the routing table must stay unloaded, otherwise the client would "
-           "pick the owner itself and nothing would be forwarded";
+    ST_ASSERT_OK(non_owner.Connect(MasterId(other)));
+    ASSERT_EQ(non_owner.RouteRevision(), 0);
+    const auto read = non_owner.GetReplicaList(key);
+    ASSERT_FALSE(read);
+    EXPECT_EQ(read.error(), ErrorCode::PARTITION_NOT_OWNED);
+    const auto batch = non_owner.BatchGetReplicaList({key, local_key, missing, key});
+    ASSERT_EQ(batch.size(), 4u);
+    ASSERT_FALSE(batch[0]);
+    EXPECT_EQ(batch[0].error(), ErrorCode::PARTITION_NOT_OWNED);
+    ASSERT_TRUE(batch[1]);
+    EXPECT_FALSE(batch[1]->replicas.empty());
+    ASSERT_FALSE(batch[2]);
+    EXPECT_EQ(batch[2].error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_FALSE(batch[3]);
+    EXPECT_EQ(batch[3].error(), ErrorCode::PARTITION_NOT_OWNED);
+    const auto put = non_owner.PutStart(new_key, {11}, ReplicateConfig{});
+    ASSERT_FALSE(put);
+    EXPECT_EQ(put.error(), ErrorCode::PARTITION_NOT_OWNED);
+    const auto upsert = non_owner.UpsertStart(key, {11}, ReplicateConfig{});
+    ASSERT_FALSE(upsert);
+    EXPECT_EQ(upsert.error(), ErrorCode::PARTITION_NOT_OWNED);
 
-    const auto forwarded = non_owner.GetReplicaList(key);
-    ASSERT_TRUE(forwarded.has_value())
-        << "non-owner " << cluster().master(other).id << " answered "
-        << toString(forwarded.error());
-    EXPECT_FALSE(forwarded->replicas.empty());
-
-    // The answer is the one of the owner, not a local (empty) lookup.
-    MasterClient owner_client(generate_uuid());
-    ST_ASSERT_OK(owner_client.Connect(cluster().master(owner).id));
-    const auto owned = owner_client.GetReplicaList(key);
-    ASSERT_TRUE(owned.has_value()) << toString(owned.error());
-    const auto find_memory = [](const auto& replicas) {
-        return std::find_if(replicas.begin(), replicas.end(),
-                            [](const auto& r) { return r.is_memory_replica(); });
-    };
-    const auto from_owner = find_memory(owned->replicas);
-    const auto from_peer = find_memory(forwarded->replicas);
-    ASSERT_NE(from_owner, owned->replicas.end());
-    ASSERT_NE(from_peer, forwarded->replicas.end());
-    EXPECT_EQ(from_owner->id, from_peer->id);
-    EXPECT_EQ(from_owner->status, from_peer->status);
-    const auto& direct = from_owner->get_memory_descriptor().buffer_descriptor;
-    const auto& remote = from_peer->get_memory_descriptor().buffer_descriptor;
-    EXPECT_EQ(direct.buffer_address_, remote.buffer_address_);
-    EXPECT_EQ(direct.size_, remote.size_);
-    EXPECT_EQ(direct.transport_endpoint_, remote.transport_endpoint_);
+    EXPECT_TRUE(WaitGetEquals(key, "owner-value"));
+    EXPECT_EQ(Exists(new_key), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_EQ(Put(new_key, "correct-owner"), ErrorCode::OK);
+    EXPECT_TRUE(WaitGetEquals(new_key, "correct-owner"));
 }
 
 // TC-F02. A collision in the partition hash must not merge tenant metadata,
@@ -307,251 +292,32 @@ TEST_F(SubmasterTenantRoutingTest, SameNameInTwoTenantsSurvivesTakeover) {
         }, kDefaultWaitMs));
 }
 
-// TC-F05 and TC-F21's delayed token check. Send actual allocation RPCs to a
-// third member, keeping its allocator alive while the partition owner changes.
-TEST_F(SubmasterMutationRoutingTest, RemoteAllocationUsesCurrentEpochAndToken) {
-    const auto store = AddWriteStore();
-    ASSERT_TRUE(store) << clientError();
-    const auto key = NewKey();
-    const auto partition = PartitionOf(key);
-    const auto before = LoadPartition(partition);
-    ASSERT_TRUE(before);
-    ASSERT_FALSE(before->standby_ids.empty());
-    const auto target = before->standby_ids.front();
-    const auto members = LoadMasters();
-    const auto peer = std::find_if(members.begin(), members.end(),
-                                   [&](const auto& member) {
-        return member.master_id != before->primary_id && member.master_id != target;
-    });
-    ASSERT_NE(peer, members.end());
-    cvm::InterMasterRpcClient rpc;
-    rpc.UpdateMembers(members);
-    const auto allocate = [&](uint64_t token, uint64_t epoch) {
-        return rpc.AllocateReplicas(peer->master_id, "default", key, 4096, 1,
-                                    {store->segment}, token, epoch);
-    };
-    const auto initial = allocate(100, before->epoch);
-    ASSERT_TRUE(initial) << toString(initial.error());
-    ASSERT_EQ(initial->size(), 1u);
-    ASSERT_TRUE(initial->front().is_memory_replica());
-    const auto rejected = allocate(101, 0);
-    ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error(), ErrorCode::STALE_ROUTE);
-    const int victim = MasterIndexOf(before->primary_id);
-    ASSERT_GE(victim, 0);
-    cluster().KillMaster(victim);
-    ASSERT_TRUE(WaitPrimaryIs(partition, target)) << DescribePartition(partition);
-    const auto after = LoadPartition(partition);
-    ASSERT_TRUE(after);
-    EXPECT_EQ(after->epoch, before->epoch + 1);
-    EXPECT_EQ(after->cold_epoch, before->cold_epoch);
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] {
-            const auto old = allocate(102, before->epoch);
-            return !old && old.error() == ErrorCode::STALE_ROUTE;
-        }, kDefaultWaitMs));
-    const auto current = allocate(103, after->epoch);
-    ASSERT_TRUE(current) << toString(current.error());
-    const auto late_free = rpc.FreeReplicas(peer->master_id, "default", key, 100);
-    ASSERT_TRUE(late_free);
-    EXPECT_FALSE(*late_free);
-    const auto free = rpc.FreeReplicas(peer->master_id, "default", key, 103);
-    ASSERT_TRUE(free);
-    EXPECT_TRUE(*free);
-}
-
-// RT-09. The public write reaches the partition owner while the only mounted
-// segment belongs to another member. Removal must release the remote handle.
-TEST_F(SubmasterMutationRoutingTest, OrdinaryRemoveReleasesRemoteAllocation) {
+TEST_F(SubmasterMutationRoutingTest, OwnerRequiresLocalAllocationCapacity) {
     const auto layout = LoadPartitions();
-    const auto allocator = MasterId(0);
+    const auto peer = MasterId(0);
     const auto owner = std::find_if(layout.begin(), layout.end(), [&](const auto& p) {
-        return p.primary_id != allocator;
+        return p.primary_id != peer;
     });
     ASSERT_NE(owner, layout.end());
-    const auto partition = owner->partition_id;
-    const auto key = NewKeyOnPartition(partition);
+    const auto key = NewKeyOnPartition(owner->partition_id);
     ASSERT_FALSE(key.empty());
-    const auto store = AddWriteStore("default", allocator);
-    ASSERT_TRUE(store) << clientError();
+    const auto peer_store = AddWriteStore("default", peer);
+    ASSERT_TRUE(peer_store) << clientError();
     const auto writer = CreateClientWithStore("default", {}, false);
     ASSERT_TRUE(writer) << clientError();
     ReplicateConfig config;
-    config.preferred_segments = {store->segment};
-    const std::string payload = "remote-allocator-data";
-    ASSERT_EQ(writer->put(key, {payload.data(), payload.size()}, config), 0);
-    ASSERT_TRUE(WaitStandbyCaughtUp(partition));
-    const auto durable = DurableBatchId(partition);
-    ASSERT_TRUE(durable);
-
-    MasterClient metadata(generate_uuid());
-    ST_ASSERT_OK(metadata.Connect(owner->primary_id));
-    const auto replicas = metadata.GetReplicaList(key);
-    ASSERT_TRUE(replicas);
-    const auto memory = std::find_if(replicas->replicas.begin(), replicas->replicas.end(),
-                                     [](const auto& replica) { return replica.is_memory_replica(); });
-    ASSERT_NE(memory, replicas->replicas.end());
-    EXPECT_NE(memory->get_memory_descriptor().buffer_descriptor.buffer_address_, 0u);
-    EXPECT_EQ(ReadBytes(*store->client, key), payload);
-    const auto scoped_key = TenantId("default").MakeScopedKey(key);
-    EXPECT_TRUE(cluster().MasterLogContains(
-        0, "InterMasterAllocateReplicas: allocated 1 replica(s) for scoped_key=" + scoped_key));
-
-    const auto removed = metadata.Remove(key, true);
-    ASSERT_TRUE(removed) << toString(removed.error());
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] { return DurableBatchId(partition) > durable; }, kDefaultWaitMs));
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] {
-            return cluster().MasterLogContains(
-                0, "InterMasterFreeReplicas: freed 1 replica(s) for scoped_key=" + scoped_key);
-        }, kDefaultWaitMs));
+    config.preferred_segments = {peer_store->segment};
+    const std::string payload = "local-allocator-data";
+    const std::span<const char> data(payload.data(), payload.size());
+    EXPECT_EQ(writer->put(key, data, config),
+              static_cast<int>(ErrorCode::NO_AVAILABLE_HANDLE));
     EXPECT_EQ(writer->isExist(key), 0);
-}
 
-// TC-F17/TC-F21. Use the real cold-epoch CAS and observe reclamation on the
-// remote allocator. The old token must leave the new reservation intact.
-TEST_F(SubmasterColdAllocationTest, ColdAllocationReclaimsAfterGrace) {
-    ASSERT_TRUE(EnsureClient()) << clientError();
-    const auto key = NewKey("remote-allocation");
-    const auto partition = PartitionOf(key);
-    const auto control = NewKeyOnPartition(partition);
-    ASSERT_FALSE(control.empty());
-    ASSERT_EQ(Put(control, "before-cold-reset"), ErrorCode::OK);
-    ASSERT_TRUE(WaitStandbyCaughtUp(partition));
-    const auto before = LoadPartition(partition);
-    ASSERT_TRUE(before);
-    const int owner = MasterIndexOf(before->primary_id);
-    ASSERT_GE(owner, 0);
-    const uint32_t allocator = (owner + 1) % cluster().MasterCount();
-    const auto store = AddWriteStore("default", MasterId(allocator));
-    ASSERT_TRUE(store) << clientError();
-    cvm::InterMasterRpcClient rpc;
-    const auto members = LoadMasters();
-    ASSERT_EQ(members.size(), 3u);
-    rpc.UpdateMembers(members);
-    const auto allocate = [&](uint64_t token, uint64_t epoch) {
-        return rpc.AllocateReplicas(MasterId(allocator), "default", key, 4096, 1,
-                                    {store->segment}, token, epoch);
-    };
-    const auto old = allocate(100, before->epoch);
-    ASSERT_TRUE(old) << toString(old.error());
-    ASSERT_EQ(old->size(), 1u);
-    ASSERT_TRUE(old->front().is_memory_replica());
-    const auto old_address =
-        old->front().get_memory_descriptor().buffer_descriptor.buffer_address_;
-    const auto cursor = EtcdGet(BuildDurablePrefixKey(cluster().ns(),
-                                                  PartitionOpLogSourceId(partition)));
-    ASSERT_FALSE(cursor.empty());
-    const cvm::CvmWriteFence fence{members.front().master_id,
-                                   members.front().create_revision};
-    cvm::PartitionAssign reset;
-    const auto started = std::chrono::steady_clock::now();
-    ST_ASSERT_OK(cvm::EtcdViewStore::CASSwitchPartitionOwner(
-        cluster().ns(), *before, before->primary_id, cvm::PartitionState::kMigrating,
-        {}, reset, nullptr, fence, {}, true, &cursor));
-    ASSERT_EQ(reset.cold_epoch, before->epoch + 1);
-    const auto reclaim = "cold_cache_allocation_reclaim partition_id=" +
-                         std::to_string(partition) + " cold_epoch=" +
-                         std::to_string(reset.cold_epoch);
-    std::optional<uintptr_t> replacement_address;
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] {
-            const auto next = allocate(101, reset.epoch);
-            if (!next || next->size() != 1 || !next->front().is_memory_replica()) {
-                return false;
-            }
-            replacement_address =
-                next->front().get_memory_descriptor().buffer_descriptor.buffer_address_;
-            return true;
-        }, 10000));
-    EXPECT_NE(*replacement_address, old_address);
-    EXPECT_FALSE(cluster().MasterLogContains(allocator, reclaim));
-    const auto late = rpc.FreeReplicas(MasterId(allocator), "default", key, 100);
-    ASSERT_TRUE(late);
-    EXPECT_FALSE(*late);
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] { return cluster().MasterLogContains(allocator, reclaim); },
-        kDefaultWaitMs));
-    EXPECT_GE(std::chrono::steady_clock::now() - started,
-              std::chrono::seconds(12));
-    const auto live = rpc.FreeReplicas(MasterId(allocator), "default", key, 101);
-    ASSERT_TRUE(live);
-    EXPECT_TRUE(*live);
-    ASSERT_TRUE(WaitPrimaryIs(partition, before->primary_id));
-    EXPECT_EQ(Exists(control), ErrorCode::OBJECT_NOT_FOUND);
-}
-
-// TC-D06. Drop every assignment event at the allocator, without interrupting
-// its etcd lease. The periodic range refresh has to discover the cold epoch.
-TEST_F(SubmasterAllocationWatchRecoveryTest, MissedEventsStillReclaimOldGeneration) {
-#ifndef MOONCAKE_ENABLE_TEST_FAILPOINTS
-    GTEST_SKIP() << "requires MOONCAKE_ENABLE_TEST_FAILPOINTS";
-#else
-    // Register master 1 first so the allocator does not run the leader's
-    // assignment refresh in addition to its own periodic reconciliation.
-    ASSERT_TRUE(cluster().StartMaster(1)) << cluster().LastFailure();
-    ASSERT_TRUE(cluster().WaitMasterRegistered(1, 30));
-    ASSERT_TRUE(cluster().StartMaster(0)) << cluster().LastFailure();
-    ASSERT_TRUE(cluster().StartMaster(2)) << cluster().LastFailure();
-    ASSERT_TRUE(WaitAllPartitionsStable(120)) << cluster().LastFailure();
-    ASSERT_TRUE(EnsureClient()) << clientError();
-    const auto allocator = MasterId(0);
-    const auto assignments = LoadPartitions();
-    const auto owner = std::find_if(assignments.begin(), assignments.end(), [&](const auto& p) {
-        return p.primary_id != allocator && !p.standby_ids.empty();
-    });
-    ASSERT_NE(owner, assignments.end());
-    const auto partition = owner->partition_id;
-    const auto key = NewKeyOnPartition(partition);
-    const auto seed = NewKeyOnPartition(partition);
-    const auto control_partition = (partition + 1) % cvm::kPartitionCount;
-    const auto control_key = NewKeyOnPartition(control_partition);
-    ASSERT_FALSE(key.empty() || seed.empty() || control_key.empty());
-    const auto store = AddWriteStore("default", allocator);
-    ASSERT_TRUE(store) << clientError();
-    ASSERT_EQ(PutOnSegment(seed, "before-watch-loss", store->segment), ErrorCode::OK);
-    ASSERT_TRUE(WaitStandbyCaughtUp(partition));
-    const auto members = LoadMasters();
-    ASSERT_EQ(members.size(), 3u);
-    cvm::InterMasterRpcClient rpc;
-    rpc.UpdateMembers(members);
-    const auto before = LoadPartition(partition);
-    const auto control = LoadPartition(control_partition);
-    ASSERT_TRUE(before && control);
-    ASSERT_TRUE(rpc.AllocateReplicas(allocator, "default", key, 4096, 1,
-                                     {store->segment}, 100, before->epoch));
-    ASSERT_TRUE(rpc.AllocateReplicas(allocator, "default", control_key, 4096, 1,
-                                     {store->segment}, 200, control->epoch));
-    const auto cursor = EtcdGet(BuildDurablePrefixKey(cluster().ns(),
-                                                  PartitionOpLogSourceId(partition)));
-    ASSERT_FALSE(cursor.empty());
-
-    TestFailpoint drop(GetTestCaseDataDir(), "cvm_test_drop_assignment_events");
-    ASSERT_TRUE(drop.Arm());
-    const cvm::CvmWriteFence fence{members.front().master_id, members.front().create_revision};
-    cvm::PartitionAssign cold;
-    ST_ASSERT_OK(cvm::EtcdViewStore::CASSwitchPartitionOwner(
-        cluster().ns(), *before, before->primary_id, cvm::PartitionState::kMigrating,
-        {}, cold, nullptr, fence, {}, true, &cursor));
-    const auto dropped_event = "Test failpoint dropped assignment watch event, key=" +
-        cvm::AssignmentKey(cluster().ns(), partition, true) + ", revision=";
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] { return cluster().MasterLogContains(0, dropped_event); }, kDefaultWaitMs));
-    const auto reclaimed = "cold_cache_allocation_reclaim partition_id=" +
-        std::to_string(partition) + " cold_epoch=" + std::to_string(cold.cold_epoch);
-    // Neither an allocate nor a free for P is sent while waiting for repair.
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] { return cluster().MasterLogContains(0, reclaimed); }, kDefaultWaitMs));
-    EXPECT_TRUE(WaitPrimaryIs(partition, before->primary_id));
-    const auto rejected = rpc.AllocateReplicas(allocator, "default", key, 4096, 1,
-                                               {store->segment}, 101, before->epoch);
-    ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error(), ErrorCode::STALE_ROUTE);
-    const auto live = rpc.FreeReplicas(allocator, "default", control_key, 200);
-    ASSERT_TRUE(live);
-    EXPECT_TRUE(*live);
-#endif
+    const auto owner_store = AddWriteStore("default", owner->primary_id);
+    ASSERT_TRUE(owner_store) << clientError();
+    config.preferred_segments = {owner_store->segment};
+    ASSERT_EQ(writer->put(key, data, config), 0);
+    EXPECT_EQ(ReadBytes(*writer, key), payload);
 }
 
 // TC-F01. The reservation can succeed despite the transfer target being
@@ -573,7 +339,13 @@ TEST_F(SubmasterMemoryTransferTest, FailedTransferRevokesTheReservation) {
     unavailable.size = 16 * 1024 * 1024;
     unavailable.te_endpoint = "127.0.0.1:" + std::to_string(port);
     unavailable.protocol = "tcp";
-    MasterClient remote(generate_uuid());
+    const auto unreachable_store = generate_uuid();
+    EtcdLeaseId lease = 0;
+    ST_ASSERT_OK(EtcdHelper::GrantLease(120, lease));
+    ST_ASSERT_OK(cvm::EtcdViewStore::RegisterStoreWithLease(
+        cluster().ns(), unavailable.te_endpoint, UuidToString(unreachable_store),
+        lease));
+    MasterClient remote(unreachable_store);
     ST_ASSERT_OK(remote.Connect(MasterId(owner)));
     const auto mount = remote.MountSegment(unavailable);
     ASSERT_TRUE(mount) << toString(mount.error());
@@ -606,14 +378,16 @@ TEST_F(SubmasterMemoryTransferTest, FailedTransferRevokesTheReservation) {
                    ReadBytes(*writer, key) == payload;
         }, kDefaultWaitMs));
     EXPECT_TRUE(remote.UnmountSegment(unavailable.id));
+    EXPECT_EQ(EtcdHelper::RevokeLease(lease), ErrorCode::OK);
 }
 
 // RT-02. Check input order through the real grouped read and remove paths.
 TEST_F(SubmasterMutationRoutingTest, BatchOperationsPreserveInputOrderAcrossOwners) {
     // A single physical range must be managed by a single allocator when
     // different metadata owners write distinct payloads concurrently.
-    const auto store = AddWriteStore("default", MasterId(0));
-    ASSERT_TRUE(store) << clientError();
+    std::vector<WriteStore> stores;
+    ReplicateConfig config;
+    ASSERT_TRUE(MountIndependentStores(stores, config)) << clientError();
     const auto client = CreateClientWithStore("default", {}, false);
     ASSERT_TRUE(client) << clientError();
     const auto route = LoadRoute();
@@ -637,8 +411,6 @@ TEST_F(SubmasterMutationRoutingTest, BatchOperationsPreserveInputOrderAcrossOwne
     }
     std::vector<std::span<const char>> values;
     for (const auto& bytes : payloads) values.emplace_back(bytes.data(), bytes.size());
-    ReplicateConfig config;
-    config.preferred_segments = {store->segment};
     ASSERT_EQ(client->put_batch(first, values, config), 0);
     std::vector<std::string> keys{first[5], first[1], NewKey("absent"),
                                   first[0], first[3], first[1]};
@@ -673,12 +445,13 @@ TEST_F(SubmasterMutationRoutingTest, BatchOperationsPreserveInputOrderAcrossOwne
 // stale keys after its owner changes. Replaying a successful Remove would
 // return OBJECT_NOT_FOUND.
 TEST_F(SubmasterMutationRoutingTest, BatchRetriesStaleKeysAfterRejectingIncompleteRoute) {
-    const auto store = AddWriteStore("default", MasterId(0));
-    ASSERT_TRUE(store) << clientError();
-    const auto writer = CreateClientWithStore("default", {}, false);
-    ASSERT_TRUE(writer) << clientError();
-    ReplicateConfig config;
-    config.preferred_segments = {store->segment};
+    const auto pause = cluster().CvmPost(0, "/rebalance/pause");
+    ASSERT_EQ(pause.status, 200) << pause.body;
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            const auto control = LoadRebalanceControl();
+            return control && control->paused;
+        }, kDefaultWaitMs));
     auto route = LoadRoute();
     ASSERT_TRUE(route);
     std::set<std::string> owners;
@@ -695,6 +468,28 @@ TEST_F(SubmasterMutationRoutingTest, BatchRetriesStaleKeysAfterRejectingIncomple
     const int donor = MasterIndexOf(moving->primary_id);
     ASSERT_GE(donor, 0);
     const auto receiver = moving->standby_ids.front();
+
+    // Planned migration requires the receiver to have the donor's mounts.
+    // Only the donor writes to this shared range before cutover. The other
+    // owners use separate ranges so their allocations cannot overlap.
+    const auto shared = AddWriteStore();
+    ASSERT_TRUE(shared) << clientError();
+    std::map<uint32_t, std::string> segments{
+        {moving->partition_id, shared->segment}};
+    std::vector<WriteStore> stores;
+    ReplicateConfig config;
+    for (const auto partition : partitions) {
+        if (partition == moving->partition_id) continue;
+        auto store = AddWriteStore("default", route->entries[partition].owner_id);
+        ASSERT_TRUE(store) << clientError();
+        segments.emplace(partition, store->segment);
+        config.preferred_segments.push_back(store->segment);
+        stores.push_back(std::move(*store));
+    }
+    config.preferred_segments.push_back(shared->segment);
+    const auto writer = CreateClientWithStore("default", {}, false);
+    ASSERT_TRUE(writer) << clientError();
+
     MasterClient reader(generate_uuid());
     MasterClient allocator(generate_uuid());
     MasterClient remover(generate_uuid());
@@ -712,7 +507,10 @@ TEST_F(SubmasterMutationRoutingTest, BatchRetriesStaleKeysAfterRejectingIncomple
         new_keys.push_back(NewKeyOnPartition(partition));
         ASSERT_FALSE(keys.back().empty() || new_keys.back().empty());
         const auto& value = values.emplace_back(16 + keys.size(), 'a' + keys.size());
-        ASSERT_EQ(writer->put(keys.back(), {value.data(), value.size()}, config), 0);
+        ReplicateConfig placement;
+        placement.preferred_segments = {segments.at(partition)};
+        ASSERT_EQ(writer->put(keys.back(), {value.data(), value.size()}, placement),
+                  0);
     }
     for (size_t i = 0; i < keys.size(); ++i) {
         ASSERT_EQ(ReadBytes(*writer, keys[i]), values[i]) << i;
@@ -756,7 +554,9 @@ TEST_F(SubmasterMutationRoutingTest, BatchRetriesStaleKeysAfterRejectingIncomple
     const auto request = cluster().CvmPost(donor, "/reshard?partition_id=" +
         std::to_string(moving->partition_id) + "&target=" + receiver);
     ASSERT_EQ(request.status, 200) << request.body;
-    ASSERT_TRUE(WaitPrimaryIs(moving->partition_id, receiver))
+    constexpr int kPlannedMigrationTimeoutMs = 180000;
+    ASSERT_TRUE(WaitPrimaryIs(moving->partition_id, receiver,
+                             kPlannedMigrationTimeoutMs))
         << DescribePartition(moving->partition_id);
     ASSERT_TRUE(cluster().WaitForExpectedResult(
         [&] {
@@ -806,8 +606,9 @@ TEST_F(SubmasterMutationRoutingTest, BatchRetriesStaleKeysAfterRejectingIncomple
 
 // RT-01. Exercise every fixed partition through the public single-key path.
 TEST_F(SubmasterMutationRoutingTest, EveryFixedPartitionSupportsSingleKeyLifecycle) {
-    const auto store = AddWriteStore("default", MasterId(0));
-    ASSERT_TRUE(store) << clientError();
+    std::vector<WriteStore> stores;
+    ReplicateConfig config;
+    ASSERT_TRUE(MountIndependentStores(stores, config)) << clientError();
     const auto writer = CreateClientWithStore("default", {}, false);
     ASSERT_TRUE(writer) << clientError();
     MasterClient verifier(generate_uuid());
@@ -816,8 +617,6 @@ TEST_F(SubmasterMutationRoutingTest, EveryFixedPartitionSupportsSingleKeyLifecyc
     const auto route = LoadRoute();
     ASSERT_TRUE(route);
     ASSERT_EQ(route->entries.size(), cvm::kPartitionCount);
-    ReplicateConfig config;
-    config.preferred_segments = {store->segment};
     for (uint32_t i = 0; i < cvm::kPartitionCount; ++i) {
         SCOPED_TRACE(i);
         const auto key = NewKeyOnPartition(i);

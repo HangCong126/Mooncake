@@ -68,7 +68,6 @@ ErrorCode InterMasterRpcClient::Start(const std::string& cluster_namespace,
     self_master_id_ = self_master_id;
     running_.store(true);
     refresh_thread_ = std::thread([this] { RefreshLoop(); });
-    free_thread_ = std::thread([this] { FreeLoop(); });
     LOG(INFO) << "InterMasterRpcClient started: cluster_namespace="
               << cluster_namespace_ << ", self=" << self_master_id_
               << ", refresh_interval_ms=" << kRefreshIntervalMs;
@@ -83,15 +82,8 @@ void InterMasterRpcClient::Stop() {
         std::lock_guard<std::mutex> lock(cv_mutex_);
         cv_.notify_all();
     }
-    {
-        std::lock_guard<std::mutex> lock(free_queue_mutex_);
-        free_cv_.notify_all();
-    }
     if (refresh_thread_.joinable()) {
         refresh_thread_.join();
-    }
-    if (free_thread_.joinable()) {
-        free_thread_.join();
     }
     LOG(INFO) << "InterMasterRpcClient stopped";
 }
@@ -271,98 +263,6 @@ tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::InvokeSnapshotRpc(
     return std::move(result.value());
 }
 
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-InterMasterRpcClient::AllocateReplicas(
-    const std::string& master_id, const std::string& tenant_id,
-    const std::string& key, uint64_t slice_length, uint64_t replica_num,
-    const std::vector<std::string>& preferred_segments,
-    uint64_t allocation_token, uint64_t owner_epoch) {
-    auto address = ResolveAddress(master_id);
-    if (!address) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return invoke_rpc<
-        &WrappedMasterService::InterMasterAllocateReplicasForEpoch,
-        std::vector<Replica::Descriptor>>(
-        *address, tenant_id, key, slice_length, replica_num, preferred_segments,
-        allocation_token, owner_epoch);
-}
-
-tl::expected<bool, ErrorCode> InterMasterRpcClient::FreeReplicas(
-    const std::string& master_id, const std::string& tenant_id,
-    const std::string& key, uint64_t allocation_token) {
-    auto address = ResolveAddress(master_id);
-    if (!address) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return invoke_rpc<&WrappedMasterService::InterMasterFreeReplicas, bool>(
-        *address, tenant_id, key, allocation_token);
-}
-
-tl::expected<GetReplicaListResponse, ErrorCode>
-InterMasterRpcClient::GetReplicaList(const std::string& master_id,
-                                     const std::string& key,
-                                     const std::string& tenant_id) {
-    auto address = ResolveAddress(master_id);
-    if (!address) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return invoke_rpc<&WrappedMasterService::InterMasterGetReplicaList,
-                      GetReplicaListResponse>(*address, key, tenant_id);
-}
-
-std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-InterMasterRpcClient::BatchGetReplicaList(
-    const std::string& master_id, const std::vector<std::string>& keys,
-    const std::string& tenant_id) {
-    auto address = ResolveAddress(master_id);
-    if (!address) {
-        std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> errs(
-            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
-        return errs;
-    }
-    // RPC 返回值本身已是逐 key 的 expected 向量；外层只关心传输层失败。
-    auto result = invoke_rpc<
-        &WrappedMasterService::InterMasterBatchGetReplicaList,
-        std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>>(
-        *address, keys, tenant_id);
-    if (!result.has_value()) {
-        return std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>(
-            keys.size(), tl::make_unexpected(result.error()));
-    }
-    return std::move(result.value());
-}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-InterMasterRpcClient::PutStart(const std::string& master_id,
-                               const UUID& client_id, const std::string& key,
-                               const std::string& tenant_id,
-                               uint64_t slice_length,
-                               const ReplicateConfig& config) {
-    auto address = ResolveAddress(master_id);
-    if (!address) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return invoke_rpc<&WrappedMasterService::InterMasterPutStart,
-                      std::vector<Replica::Descriptor>>(
-        *address, client_id, key, tenant_id, slice_length, config);
-}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-InterMasterRpcClient::UpsertStart(const std::string& master_id,
-                                  const UUID& client_id, const std::string& key,
-                                  const std::string& tenant_id,
-                                  uint64_t slice_length,
-                                  const ReplicateConfig& config) {
-    auto address = ResolveAddress(master_id);
-    if (!address) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return invoke_rpc<&WrappedMasterService::InterMasterUpsertStart,
-                      std::vector<Replica::Descriptor>>(
-        *address, client_id, key, tenant_id, slice_length, config);
-}
-
 tl::expected<PartitionMetadataExport, ErrorCode>
 InterMasterRpcClient::ExportPartition(const std::string& master_id,
                                       uint16_t slot,
@@ -423,82 +323,6 @@ tl::expected<bool, ErrorCode> InterMasterRpcClient::AckPartitionRangeImported(
     return invoke_rpc<&WrappedMasterService::InterMasterAckSlotRangeImported,
                       bool>(*address, first_partition_id, last_partition_id,
                             importer_master_id);
-}
-
-void InterMasterRpcClient::EnqueueBroadcastFree(const std::string& tenant_id,
-                                                const std::string& key,
-                                                uint64_t allocation_token) {
-    if (!running_.load()) {
-        VLOG(1) << "InterMasterRpc: broadcast free dropped (not running): key="
-                << key;
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(free_queue_mutex_);
-        // Bound the queue so a free storm cannot grow it unboundedly; the
-        // entries cover handle reclamation, so dropping only leaks until the
-        // segment is unmounted.
-        if (free_queue_.size() >= kMaxBroadcastFreeQueueSize) {
-            LOG(WARNING) << "InterMasterRpc: broadcast free queue full ("
-                         << free_queue_.size() << "), dropping key=" << key;
-            return;
-        }
-        free_queue_.push_back(FreeTask{tenant_id, key, allocation_token, 0});
-    }
-    free_cv_.notify_one();
-}
-
-void InterMasterRpcClient::FreeLoop() {
-    constexpr int kMaxFreeAttempts = 20;  // ~10s when members not yet known
-    while (running_.load()) {
-        FreeTask task;
-        {
-            std::unique_lock<std::mutex> lock(free_queue_mutex_);
-            free_cv_.wait(lock, [this] {
-                return !running_.load() || !free_queue_.empty();
-            });
-            if (!running_.load()) {
-                return;
-            }
-            task = std::move(free_queue_.front());
-            free_queue_.pop_front();
-        }
-
-        auto members = GetMembers();
-        if (members.empty()) {
-            // Member table not populated yet (startup race): retry after a
-            // short delay, bounded by kMaxFreeAttempts.
-            if (++task.attempts < kMaxFreeAttempts) {
-                {
-                    std::lock_guard<std::mutex> lock(free_queue_mutex_);
-                    free_queue_.push_back(std::move(task));
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            } else {
-                LOG(WARNING)
-                    << "InterMasterRpc: broadcast free gave up (no members): "
-                    << "key=" << task.key;
-            }
-            continue;
-        }
-
-        for (const auto& member : members) {
-            if (member.master_id.empty() || member.master_id == self_master_id_) {
-                continue;
-            }
-            auto result = FreeReplicas(member.master_id, task.tenant_id,
-                                       task.key, task.allocation_token);
-            // Not-found (false) is the common case for non-owner peers.
-            if (result.has_value() && result.value()) {
-                LOG(INFO) << "InterMasterRpc: freed remote replicas on "
-                         << member.master_id << " for key=" << task.key;
-            } else if (!result.has_value()) {
-                VLOG(1) << "InterMasterRpc: free failed on "
-                        << member.master_id << " for key=" << task.key
-                        << " error=" << toString(result.error());
-            }
-        }
-    }
 }
 
 void InterMasterRpcClient::RefreshLoop() {
@@ -601,7 +425,7 @@ tl::expected<bool, ErrorCode> InterMasterRpcClient::ProbeEtcdOutage(
 }
 
 // Explicit instantiation is not required: invoke_rpc is only used within
-// this translation unit (Handshake). Future forwarding methods live here too.
+// this translation unit.
 
 }  // namespace cvm
 }  // namespace mooncake

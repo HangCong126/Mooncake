@@ -43,13 +43,6 @@
 //     StoreIsolationWatchLoop, which can still sit in a failed etcd call for
 //     seconds after a stall. The cases poll a write until it is refused (or
 //     accepted again) instead of sleeping.
-//   * the inter-master remote allocation (MasterService::
-//     InterMasterAllocateReplicas) does not consult the isolation / invalid
-//     endpoint sets, so with peers that mount the same segment a write is
-//     still served through a peer. The cases that assert "a write on the
-//     isolated segment is refused" therefore run on a single submaster; S4
-//     checks the per-master exclusion through the remote-allocation log line
-//     of each master instead.
 //   * a segment with no memory behind it may only be the target of a PutStart
 //     (a range reservation). It has to be unmounted, and its descriptor gone,
 //     before any real data write in the same cluster: a default-config PutOn
@@ -488,8 +481,6 @@ class SubmasterStoreFaultTest : public SubmasterTestBase {
     std::atomic<bool> lease_keeper_stop_{false};
 };
 
-// One submaster, so a refused allocation stays refused: there is no peer the
-// inter-master remote allocation could fall back to.
 class SubmasterStoreFaultSingleMasterTest : public SubmasterStoreFaultTest {
    protected:
     void ConfigureCluster(SubmasterClusterOptions& opts) override {
@@ -793,22 +784,14 @@ TEST_F(SubmasterStoreFaultTest, S3_GracefulExitLeavesNoIsolatedDescriptor) {
 }
 
 // ---------------------------------------------------------------------------
-// S4: every submaster converges on the isolation, not only the leader.
-//
-// The remote allocation path of a peer ignores the exclusion sets, so a write
-// succeeds either way. What tells the masters apart is where the owner
-// allocated: a master that excludes the segment has to ask a peer and logs
-// "remote replica(s) for key=...", a master that has not converged allocates
-// locally and logs nothing.
+// S4: every submaster converges on the isolation decision and refuses local
+// reservations on the isolated segment.
 
 TEST_F(SubmasterStoreFaultTest, S4_EverySubmasterExcludesTheIsolatedSegment) {
     const auto store = StartStore();
     ASSERT_TRUE(store.has_value()) << clientError();
     const auto& endpoint = store->descriptor.te_endpoint;
     const auto& instance = store->descriptor.store_instance_id;
-
-    OverrideRegistration(endpoint, kForeignIncarnation);
-    ASSERT_TRUE(WaitIsolated(endpoint, true, kLeaderScanTimeoutMs));
 
     // One raw client per master, each writing keys that master owns.
     // PutStart only reserves a range, no data is written.
@@ -823,19 +806,24 @@ TEST_F(SubmasterStoreFaultTest, S4_EverySubmasterExcludesTheIsolatedSegment) {
         config.replica_num = 1;
         return raw_clients[i]->PutStart(key, {1024}, config);
     };
-    const auto went_remote = [&](uint32_t i, const std::string& key) {
-        return cluster().MasterLogContains(i,
-                                           "remote replica(s) for key=" + key);
-    };
+    for (uint32_t i = 0; i < cluster().MasterCount(); ++i) {
+        ASSERT_TRUE(cluster().WaitForExpectedResult(
+            [&] {
+                const auto key = KeyOwnedBy(static_cast<int>(i));
+                return !key.empty() && put(i, key).has_value();
+            },
+            kBaselineTimeoutMs, 500)) << "master " << i;
+    }
+    OverrideRegistration(endpoint, kForeignIncarnation);
+    ASSERT_TRUE(WaitIsolated(endpoint, true, kLeaderScanTimeoutMs));
 
     for (uint32_t i = 0; i < cluster().MasterCount(); ++i) {
         const bool excluded = cluster().WaitForExpectedResult(
             [&] {
                 const std::string key = KeyOwnedBy(static_cast<int>(i));
                 if (key.empty()) return false;
-                // Refused outright is fine too; otherwise the owner must have
-                // asked a peer.
-                return !put(i, key).has_value() || went_remote(i, key);
+                const auto result = put(i, key);
+                return !result && result.error() == ErrorCode::NO_AVAILABLE_HANDLE;
             },
             kConvergenceTimeoutMs, 500);
         EXPECT_TRUE(excluded)
@@ -852,7 +840,7 @@ TEST_F(SubmasterStoreFaultTest, S4_EverySubmasterExcludesTheIsolatedSegment) {
             [&] {
                 const std::string key = KeyOwnedBy(static_cast<int>(i));
                 if (key.empty()) return false;
-                return put(i, key).has_value() && !went_remote(i, key);
+                return put(i, key).has_value();
             },
             kConvergenceTimeoutMs, 500);
         EXPECT_TRUE(local) << "master " << i << " still excludes the segment";
@@ -979,16 +967,8 @@ TEST_F(SubmasterStoreFaultTest, S7_StallConvergesWithoutReleasingCapacity) {
 }
 
 // ---------------------------------------------------------------------------
-// S8: the isolation reaches every submaster through its isolation watch, not
-// only the leader, and it does so within seconds: the 600 s reconcile of
-// StoreIsolationWatchLoop is a safety net, the watch event is the path. The
-// case times the convergence of every master and asserts that the inter-master
-// remote allocation refuses an isolated segment (C14).
-//
-// As in S4 one raw client per master writes keys that master owns; PutStart
-// only reserves a range. A master that still allocates on the isolated
-// segment itself has not converged; one that converged either refuses the
-// write or has to ask a peer.
+// S8: measure how quickly every owner refuses and then resumes local
+// reservations after Store isolation changes.
 
 TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
     const auto store = StartStore();
@@ -1008,10 +988,6 @@ TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
         config.replica_num = 1;
         return raw_clients[i]->PutStart(key, {1024}, config);
     };
-    const auto went_remote = [&](uint32_t i, const std::string& key) {
-        return cluster().MasterLogContains(i,
-                                           "remote replica(s) for key=" + key);
-    };
 
     // Baseline: every master allocates on its own copy of the segment, so a
     // later "not excluded" cannot be a failure that was there before. The
@@ -1022,8 +998,7 @@ TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
         const bool local = cluster().WaitForExpectedResult(
             [&] {
                 const std::string key = KeyOwnedBy(static_cast<int>(i));
-                return !key.empty() && put(i, key).has_value() &&
-                       !went_remote(i, key);
+                return !key.empty() && put(i, key).has_value();
             },
             kBaselineTimeoutMs, 500);
         ASSERT_TRUE(local) << "master " << i
@@ -1036,10 +1011,8 @@ TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
     const auto isolated_at = Clock::now();
 
     // ① Every master excludes the segment within seconds of the write. A
-    // master counts as converged when its write went to a peer, or when it
-    // was refused three times in a row (one refusal can be a transient).
+    // master counts as converged after three consecutive capacity refusals.
     std::vector<int64_t> converged_at(master_count, -1);
-    std::vector<std::string> outcome(master_count);
     std::vector<int> refusals(master_count, 0);
     const bool all_excluded = cluster().WaitForExpectedResult(
         [&] {
@@ -1051,59 +1024,30 @@ TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
                     done = false;
                     continue;
                 }
-                if (!put(i, key).has_value()) {
+                const auto result = put(i, key);
+                if (!result && result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
                     if (++refusals[i] >= 3) {
-                        outcome[i] = "refused";
                         converged_at[i] = ElapsedMs(isolated_at);
-                    } else {
-                        done = false;
+                        continue;
                     }
-                    continue;
-                }
-                refusals[i] = 0;
-                if (went_remote(i, key)) {
-                    outcome[i] = "remote";
-                    converged_at[i] = ElapsedMs(isolated_at);
                 } else {
-                    done = false;
+                    refusals[i] = 0;
                 }
+                done = false;
             }
             return done;
         },
         kIsolationPropagationTimeoutMs, 200);
-    size_t remote_count = 0;
+    EXPECT_TRUE(all_excluded);
     for (uint32_t i = 0; i < master_count; ++i) {
-        EXPECT_TRUE(all_excluded)
-            << "master " << i << " allocated on the isolated segment itself";
         EXPECT_GE(converged_at[i], 0) << "master " << i;
         EXPECT_LE(converged_at[i], kIsolationPropagationTimeoutMs)
             << "master " << i;
-        if (outcome[i] == "remote") ++remote_count;
-        std::cout << "S8: master " << i << " excluded the segment "
-                  << converged_at[i] << " ms after the isolation was written ("
-                  << outcome[i] << ")" << std::endl;
+        std::cout << "S8: master " << i << " refused local allocation "
+                  << converged_at[i] << " ms after isolation" << std::endl;
     }
 
-    // ③ (C14): the inter-master allocation path applies the same exclusion as
-    // the local one, so a peer refuses to allocate on an isolated segment.
-    // Every outcome above must therefore be "refused", and no master may be
-    // served through a peer on the only segment of the cluster while it is
-    // isolated.
-    std::cout << "S8: " << remote_count << " of " << master_count
-              << " masters served their write through a peer on the isolated "
-                 "segment"
-              << std::endl;
-    EXPECT_EQ(remote_count, 0u)
-        << "a peer allocated on the isolated segment through the inter-master "
-           "path";
-    for (uint32_t i = 0; i < master_count; ++i) {
-        EXPECT_EQ(outcome[i], "refused")
-            << "master " << i
-            << " did not refuse a write while the only segment was isolated";
-    }
-
-    // ② The own incarnation is back: every master allocates locally again,
-    // just as fast.
+    // Restore the original registration and measure local admission again.
     ASSERT_EQ(cvm::EtcdViewStore::RegisterStoreWithLease(
                   cluster().ns(), endpoint, instance, override_leases_.front()),
               ErrorCode::OK);
@@ -1116,8 +1060,7 @@ TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
             for (uint32_t i = 0; i < master_count; ++i) {
                 if (restored_at[i] >= 0) continue;
                 const std::string key = KeyOwnedBy(static_cast<int>(i));
-                if (key.empty() || !put(i, key).has_value() ||
-                    went_remote(i, key)) {
+                if (key.empty() || !put(i, key).has_value()) {
                     done = false;
                     continue;
                 }

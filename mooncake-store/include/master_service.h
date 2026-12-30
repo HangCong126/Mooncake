@@ -299,60 +299,6 @@ class MasterService {
         const TenantId& tenant_id, uint64_t slice_length,
         const ReplicateConfig& config);
 
-    // Inter-master allocation forwarding (CVM plan B phase 2). Called by
-    // WrappedMasterService when a slot-owning peer asks this submaster
-    // (segment owner) to allocate memory replicas. `preferred_segments`
-    // is honored strictly when non-empty. Real handles are kept alive in
-    // a keepalive registry until InterMasterFreeReplicas arrives.
-    tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-    InterMasterAllocateReplicas(
-        const std::string& tenant_id, const std::string& key,
-        uint64_t slice_length, uint64_t replica_num,
-        const std::vector<std::string>& preferred_segments,
-        uint64_t allocation_token, uint64_t owner_epoch = 0);
-
-    // Frees the keepalive entry (and the handles) for (tenant, key).
-    // A non-zero token frees only the allocation it names, so a late free
-    // cannot release a newer allocation for the same key; zero frees any.
-    // Idempotent: returns false when no matching entry exists.
-    tl::expected<bool, ErrorCode> InterMasterFreeReplicas(
-        const std::string& tenant_id, const std::string& key,
-        uint64_t allocation_token);
-
-    // Inter-master read forwarding (CVM plan B phase 2). Called by
-    // WrappedMasterService when a peer submaster forwards a GetReplicaList /
-    // BatchGetReplicaList request to this submaster (the slot owner). Unlike
-    // the client-facing GetReplicaList, these do NOT re-forward: they query
-    // the local metadata directly (peer trust), so an inconsistent view
-    // terminates the forward chain at the first hop instead of looping.
-    tl::expected<GetReplicaListResponse, ErrorCode> InterMasterGetReplicaList(
-        const std::string& key, const std::string& tenant_id);
-
-    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-    InterMasterBatchGetReplicaList(const std::vector<std::string>& keys,
-                                   const std::string& tenant_id);
-
-    // Inter-master write forwarding (model B). Called by WrappedMasterService
-    // when a peer submaster received a PutStart for a slot it does not own: it
-    // relays the FULL PutStart to this submaster (the slot owner), which
-    // executes the complete local alloc + metadata + keepalive and returns the
-    // descriptors for the caller to relay to the client. Because this is the
-    // slot owner, its OwnsPartition==true so the forward chain terminates here
-    // (peer trust, symmetric with InterMasterGetReplicaList).
-    tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-    InterMasterPutStart(const UUID& client_id, const std::string& key,
-                        const std::string& tenant_id, uint64_t slice_length,
-                        const ReplicateConfig& config);
-
-    // Upsert variant of InterMasterPutStart: the slot owner executes the FULL
-    // UpsertStart (preserving the "overwrite if exists" preemption semantics
-    // that PutStart lacks), and returns the descriptors for the caller to
-    // relay to the client.
-    tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-    InterMasterUpsertStart(const UUID& client_id, const std::string& key,
-                           const std::string& tenant_id, uint64_t slice_length,
-                           const ReplicateConfig& config);
-
     // Inter-master slot-metadata migration (确定性哈希方案 §15.7，RPC 直传，
     // 替代 etcd slot_meta 中转)。新 owner 通过墙向旧 owner 拉取 `slot` 的对象
     // 元数据导出；旧 owner 序列化并返回 PartitionMetadataExport，但直到收到
@@ -1821,15 +1767,10 @@ class MasterService {
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    // `remote_fallback_tenant`, when set, lets a failed local memory
-    // allocation fall back to a peer submaster (CVM). Only callers that
-    // allocate for a key holding no object may pass it: the erase of an
-    // object still under the key would free the new remote handles.
     auto AllocateReplicas(const std::string& key, uint64_t value_length,
                           const ReplicateConfig& config,
                           const std::string& writer_host_id,
-                          bool* dfs_allocation_failed = nullptr,
-                          const TenantId* remote_fallback_tenant = nullptr)
+                          bool* dfs_allocation_failed = nullptr)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
     class MetadataAccessorRW;
@@ -1890,25 +1831,8 @@ class MasterService {
                            const ReplicateConfig& config,
                            std::string_view action)
         -> tl::expected<WriteStartPlan, ErrorCode>;
-    auto PutStartImpl(const UUID& client_id, const std::string& key,
-                      const TenantId& tenant_id, uint64_t slice_length,
-                      const ReplicateConfig& config, bool allow_forward)
-        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
-    auto UpsertStartImpl(const UUID& client_id, const std::string& key,
-                         const TenantId& tenant_id, uint64_t slice_length,
-                         const ReplicateConfig& config, bool allow_forward)
-        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
-    // CVM slot ownership for PutStart / UpsertStart: nullopt when this master
-    // writes the key itself, otherwise the reply to return (the slot owner's,
-    // for a forwarded call, or SLOT_MIGRATING / SLOT_NOT_OWNED).
-    auto RouteWriteStartToPartitionOwner(const char* action, bool upsert,
-                                         const UUID& client_id,
-                                         const ObjectIdentity& object_id,
-                                         uint64_t slice_length,
-                                         const ReplicateConfig& config,
-                                         bool allow_forward)
-        -> std::optional<
-            tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>;
+    ErrorCode CheckWriteStartOwnership(const char* action,
+                                       const ObjectIdentity& object_id) const;
     // A write's first step under the key: drops the held object's stale
     // replica handles and, without the oplog, the object itself when none is
     // left. With the oplog the cleanup is only queued and the write is refused
@@ -2621,64 +2545,7 @@ class MasterService {
         recovered_vsegment_snapshots_;
     mutable std::mutex recovered_vsegment_snapshots_mutex_;
 
-    // ----- Inter-master allocation forwarding (CVM plan B phase 2) -----
-
-    // Segment-owner side: keepalive for replicas allocated on behalf of
-    // slot-owning peers, keyed by scoped key. The real handles stay alive
-    // here; the peer only holds dummy-allocator replicas. Freed by
-    // InterMasterFreeReplicas (broadcast by the slot owner on erase).
-    struct InterMasterAllocation {
-        uint64_t token{0};
-        std::vector<Replica> replicas;
-        uint32_t partition_id{0};
-        uint64_t owner_epoch{0};
-    };
-    std::mutex inter_master_keepalive_mutex_;
-    std::unordered_map<std::string, InterMasterAllocation>
-        inter_master_keepalive_;
-    struct RetiredInterMasterAllocation {
-        InterMasterAllocation allocation;
-        uint64_t cold_epoch;
-        std::chrono::steady_clock::time_point reclaim_after;
-    };
-    std::vector<RetiredInterMasterAllocation> retired_inter_master_allocations_;
     std::chrono::milliseconds ColdAllocationGrace() const;
-    void RetireColdAllocation(InterMasterAllocation allocation,
-                              uint64_t cold_epoch);
-    void ReclaimColdAllocations();
-    // Only the slot heartbeat advances the reclamation scan.
-    uint64_t last_cold_scan_generation_{0};
-    std::map<uint32_t, uint64_t> scanned_cold_epochs_;
-
-    // Slot-owner side: scoped keys whose handles live on a peer submaster
-    // (remote-allocated or migrated-in). Drives the broadcast-free on
-    // EraseMetadata; kHandoff (slot migration) keeps the handles alive and
-    // transfers the responsibility to the importing master. The value is
-    // the allocation token sent to the peer; zero (migrated-in keys, whose
-    // token is not carried over) frees whatever a peer holds for the key.
-    std::mutex remote_allocated_keys_mutex_;
-    std::unordered_map<std::string, uint64_t> remote_allocated_keys_;
-
-    // Slot-owner side: keeps the DummyBufferAllocator of remote replicas
-    // alive (the replicas hold only weak references), keyed by endpoint.
-    std::mutex remote_replica_allocator_keepalive_mutex_;
-    std::unordered_map<std::string, std::shared_ptr<DummyBufferAllocator>>
-        remote_replica_allocator_keepalive_;
-
-    // Slot-owner side: local allocation failed, try peers (segment owners)
-    // before giving up. Called OUTSIDE the local allocator lock to avoid
-    // distributed deadlock (both masters forwarding simultaneously).
-    tl::expected<std::vector<Replica>, ErrorCode> TryAllocateReplicasRemotely(
-        const std::string& key, const TenantId& tenant_id,
-        uint64_t value_length, size_t replica_num,
-        const std::vector<std::string>& preferred_segments);
-
-    // EraseMetadata hook: when the erased object's handles live on a peer,
-    // enqueue a broadcast free (skipped for kHandoff: the data bytes must
-    // survive the slot migration).
-    void EnqueueRemoteFreeIfTracked(const TenantId& tenant_id,
-                                    const std::string& key,
-                                    EraseMode quota_mode);
     // Lease id granted by the supervisor-owned CvmController. Reused by the
     // PartitionOwnerHeartbeat and segment owner records so they share the
     // master registration lifecycle (auto-removed on lease expiry). 0 until the
@@ -2687,11 +2554,7 @@ class MasterService {
     // supervisor 注入的同进程 CvmController（弱引用，supervisor 拥有）；
     // partition assignments 缓存读取（§16.15.5）。仅 serve phase 前设置一次。
     cvm::CvmController* cvm_controller_{nullptr};
-    // 幽灵写告警节流（§16.14.6 验证辅助）：「模型已启用（HasSeenRing
-    // SlotsModel）但当前缓存空 → 写判定走了旧环回退」是危险瞬态，
-    // 数据面 QPS 高，30s 一条防刷屏。mutable：const
-    // 判定路径（CheckPartitionWritable Writable /
-    // ResolvePartitionOwnerMasterId）打点。0 = 未打过。
+    // Throttle warnings about missing assignments on the request path.
     mutable std::atomic<int64_t> last_missing_partition_warn_ms_{0};
     // 两级 slot 状态（确定性哈希方案 §15.6）：
     //   expected_owned_ = ring 推导「应拥有」的 slot（by
@@ -2863,21 +2726,6 @@ class MasterService {
     ErrorCode CheckPartitionServiceability(uint16_t routing_partition) const;
     ErrorCode CheckVSegmentServiceability(
         const std::string& partition_id) const;
-    // 读路径转发：解析任意 slot 的 owner master_id（基于一致性哈希环与
-    // etcd 中的 primary master 列表）。解析失败返回 nullopt。供 GetReplicaList
-    // / BatchGetReplicaList 在 OwnsPartition 失败时向 slot owner 转发请求。
-    std::optional<std::string> ResolvePartitionOwnerMasterId(
-        uint16_t routing_partition) const;
-    // GetReplicaList 的本地查询核心：不含 slot 所有权校验与转发，供
-    // client-facing GetReplicaList 与 InterMasterGetReplicaList 复用。
-    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListLocal(
-        const ObjectIdentity& object_id);
-    // BatchGetReplicaList 的本地查询核心：不含 slot 所有权校验与转发，供
-    // client-facing BatchGetReplicaList 与 InterMasterBatchGetReplicaList
-    // 复用。
-    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-    BatchGetReplicaListLocal(const std::vector<std::string>& keys,
-                             const TenantId& tenant_id);
     // root filesystem directory for persistent storage
     const std::string root_fs_dir_;
     // storage backend eviction configuration

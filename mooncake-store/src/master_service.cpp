@@ -1890,7 +1890,6 @@ ErrorCode MasterService::StartPartitionOwnerHeartbeat() {
     // disjoint sets of routing partitions.
     hb_config.dynamic_partition_resolver = [this]() {
         auto routing_partitions = ResolveOwnedPartitionsForCvm();
-        ReclaimColdAllocations();
         {
             // Drain writes admitted under the previous owned-slot bitmap
             // before staging a released Partition's immutable export.
@@ -2653,405 +2652,6 @@ uint32_t MasterService::GetOwnedPartitionCount() const {
         std::count(ready_owned_.begin(), ready_owned_.end(), true));
 }
 
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-MasterService::InterMasterAllocateReplicas(
-    const std::string& tenant_id, const std::string& key, uint64_t slice_length,
-    uint64_t replica_num, const std::vector<std::string>& preferred_segments,
-    uint64_t allocation_token, uint64_t owner_epoch) {
-    if (cvm_controller_ && !cvm_controller_->CanServe()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    if (key.empty() || slice_length == 0 || replica_num == 0 ||
-        allocation_token == 0) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    ScopedAllocatorAccess allocator_access =
-        segment_manager_.getAllocatorAccess();
-    const auto& allocator_manager = allocator_access.getAllocatorManager();
-    const auto& local_names = allocator_manager.getNames();
-    if (local_names.empty()) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-
-    // Strict mode: when preferred segments are given, only allocate in them.
-    // Exclude every other local segment so the strategy's random fallback
-    // cannot leak the allocation into unrelated segments.
-    //
-    // C14: the caller's preference can only narrow the candidate set, never
-    // widen it past what isolation excluded. This entry point used to apply no
-    // exclusion at all, so a slot owner that ran out of local capacity could
-    // be handed an isolated segment by a peer.
-    const auto exclusions = BuildAllocationExclusions();
-    std::set<std::string> excluded = exclusions.names;
-    if (!preferred_segments.empty()) {
-        const std::unordered_set<std::string> preferred(
-            preferred_segments.begin(), preferred_segments.end());
-        bool any_preferred_local = false;
-        for (const auto& name : local_names) {
-            if (preferred.count(name) > 0) {
-                any_preferred_local = true;
-            } else {
-                excluded.insert(name);
-            }
-        }
-        if (!any_preferred_local) {
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
-    }
-
-    auto allocation = allocation_strategy_->Allocate(
-        allocator_manager, slice_length, replica_num, preferred_segments,
-        excluded, ReplicaType::MEMORY, exclusions.segment_ids);
-    if (!allocation.has_value()) {
-        return tl::make_unexpected(allocation.error());
-    }
-    // C14: re-check the isolation view before the reservation is published. A
-    // segment can be isolated between the exclusion snapshot above and this
-    // point; handing it out would defeat the isolation. Dropping a replica
-    // here releases its handle through its destructor.
-    std::erase_if(allocation.value(), [this](const Replica& replica) {
-        return !IsAllocatedReplicaStillValid(replica);
-    });
-    // Partial allocation is not forwarded: the slot owner requires the full
-    // replica count. Dropped here => destructors free the partial handles.
-    if (allocation->size() != replica_num) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-
-    std::vector<Replica::Descriptor> descriptors;
-    descriptors.reserve(allocation->size());
-    for (const auto& replica : allocation.value()) {
-        descriptors.push_back(replica.get_descriptor());
-    }
-    const TenantId tenant(tenant_id);
-    const auto scoped_key = tenant.MakeScopedKey(key);
-    {
-        std::lock_guard<std::mutex> lock(inter_master_keepalive_mutex_);
-        uint32_t partition_id = 0;
-        cvm::PartitionAssign assignment;
-        if (cvm_controller_) {
-            if (!tenant.IsValid() || owner_epoch == 0) {
-                return tl::make_unexpected(ErrorCode::STALE_ROUTE);
-            }
-            partition_id = AssignmentIdFor(KeyRoutingPartition(tenant, key));
-            if (!cvm_controller_->GetCachedPartitionAssign(partition_id,
-                                                           assignment) ||
-                assignment.epoch != owner_epoch) {
-                return tl::make_unexpected(ErrorCode::STALE_ROUTE);
-            }
-        }
-        const auto previous = inter_master_keepalive_.find(scoped_key);
-        if (previous != inter_master_keepalive_.end() &&
-            cvm::IsColdAllocation(previous->second.owner_epoch,
-                                  assignment.cold_epoch)) {
-            RetireColdAllocation(std::move(previous->second),
-                                 assignment.cold_epoch);
-        }
-        inter_master_keepalive_.insert_or_assign(
-            scoped_key, InterMasterAllocation{allocation_token,
-                                              std::move(allocation.value()),
-                                              partition_id, owner_epoch});
-    }
-    LOG(INFO) << "InterMasterAllocateReplicas: allocated " << descriptors.size()
-              << " replica(s) for scoped_key=" << scoped_key
-              << ", slice_length=" << slice_length
-              << ", preferred_segments=" << preferred_segments.size();
-    return descriptors;
-}
-
-tl::expected<bool, ErrorCode> MasterService::InterMasterFreeReplicas(
-    const std::string& tenant_id, const std::string& key,
-    uint64_t allocation_token) {
-    const std::string scoped_key = TenantId(tenant_id).MakeScopedKey(key);
-    std::vector<Replica> released;
-    {
-        std::lock_guard<std::mutex> lock(inter_master_keepalive_mutex_);
-        auto it = inter_master_keepalive_.find(scoped_key);
-        if (it == inter_master_keepalive_.end()) {
-            return false;  // not the owner of this key's handles
-        }
-        if (allocation_token != 0 && it->second.token != allocation_token) {
-            // A free queued for an earlier allocation of this key: the
-            // entry here is a newer allocation and must stay alive.
-            return false;
-        }
-        cvm::PartitionAssign assignment;
-        if (cvm_controller_ && it->second.owner_epoch != 0 &&
-            cvm_controller_->GetCachedPartitionAssign(it->second.partition_id,
-                                                      assignment) &&
-            cvm::IsColdAllocation(it->second.owner_epoch,
-                                  assignment.cold_epoch)) {
-            RetireColdAllocation(std::move(it->second), assignment.cold_epoch);
-            inter_master_keepalive_.erase(it);
-            return true;
-        }
-        released = std::move(it->second.replicas);
-        inter_master_keepalive_.erase(it);
-    }
-    // Replica destructors free the handles at this (segment owning) master.
-    LOG(INFO) << "InterMasterFreeReplicas: freed " << released.size()
-              << " replica(s) for scoped_key=" << scoped_key;
-    return true;
-}
-
-void MasterService::RetireColdAllocation(InterMasterAllocation allocation,
-                                         uint64_t cold_epoch) {
-    // Old clients may retain a read descriptor or a PutStart reservation.
-    // Start the grace period when this allocator observes the cold epoch.
-    retired_inter_master_allocations_.push_back(
-        {std::move(allocation), cold_epoch,
-         std::chrono::steady_clock::now() + ColdAllocationGrace()});
-}
-
-void MasterService::ReclaimColdAllocations() {
-    if (!cvm_controller_) {
-        return;
-    }
-    std::vector<RetiredInterMasterAllocation> due;
-    const auto now = std::chrono::steady_clock::now();
-    std::map<uint32_t, uint64_t> reset_epochs;
-    const auto generation = cvm_controller_->GetCachedAssignmentGeneration();
-    if (generation != last_cold_scan_generation_) {
-        const auto view = cvm_controller_->BuildPartitionAssignmentsView();
-        last_cold_scan_generation_ = generation;
-        for (const auto& assignment : view.assigns()) {
-            if (assignment.cold_epoch == 0) {
-                continue;
-            }
-            auto& scanned = scanned_cold_epochs_[assignment.partition_id];
-            if (assignment.cold_epoch > scanned) {
-                reset_epochs.emplace(assignment.partition_id,
-                                     assignment.cold_epoch);
-                scanned = assignment.cold_epoch;
-            }
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lock(inter_master_keepalive_mutex_);
-        if (!reset_epochs.empty()) {
-            for (auto it = inter_master_keepalive_.begin();
-                 it != inter_master_keepalive_.end();) {
-                auto& allocation = it->second;
-                const auto reset = reset_epochs.find(allocation.partition_id);
-                if (reset == reset_epochs.end() ||
-                    !cvm::IsColdAllocation(allocation.owner_epoch,
-                                           reset->second)) {
-                    ++it;
-                    continue;
-                }
-                RetireColdAllocation(std::move(allocation), reset->second);
-                it = inter_master_keepalive_.erase(it);
-            }
-        }
-        const auto ready = std::partition(
-            retired_inter_master_allocations_.begin(),
-            retired_inter_master_allocations_.end(),
-            [&](const auto& retired) { return retired.reclaim_after > now; });
-        std::move(ready, retired_inter_master_allocations_.end(),
-                  std::back_inserter(due));
-        retired_inter_master_allocations_.erase(
-            ready, retired_inter_master_allocations_.end());
-    }
-    struct ReclaimStats {
-        uint64_t observed_objects{0};
-        uint64_t reclaimed_bytes{0};
-    };
-    std::map<std::pair<uint32_t, uint64_t>, ReclaimStats> audit;
-    for (const auto& retired : due) {
-        auto& stats =
-            audit[{retired.allocation.partition_id, retired.cold_epoch}];
-        ++stats.observed_objects;
-        for (const auto& replica : retired.allocation.replicas) {
-            stats.reclaimed_bytes += replica.get_memory_buffer_size();
-        }
-    }
-    due.clear();  // Actual allocator releases happen before the audit.
-    for (const auto& [generation, stats] : audit) {
-        LOG(WARNING) << "cold_cache_allocation_reclaim"
-                     << " partition_id=" << generation.first
-                     << " cold_epoch=" << generation.second
-                     << " store=" << master_id_
-                     << " observed_old_objects=" << stats.observed_objects
-                     << " reclaimed_bytes=" << stats.reclaimed_bytes;
-    }
-}
-
-tl::expected<GetReplicaListResponse, ErrorCode>
-MasterService::InterMasterGetReplicaList(const std::string& key,
-                                         const std::string& tenant_id) {
-    const TenantId tenant(tenant_id);
-    const auto object_id = MakeObjectIdentityForRequest(key, tenant);
-    // The receiver validates ownership locally and never forwards again.
-    return GetReplicaListLocal(object_id);
-}
-
-std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-MasterService::InterMasterBatchGetReplicaList(
-    const std::vector<std::string>& keys, const std::string& tenant_id) {
-    return BatchGetReplicaListLocal(keys, TenantId(tenant_id));
-}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-MasterService::InterMasterPutStart(const UUID& client_id,
-                                   const std::string& key,
-                                   const std::string& tenant_id,
-                                   uint64_t slice_length,
-                                   const ReplicateConfig& config) {
-    return PutStartImpl(client_id, key, TenantId(tenant_id), slice_length,
-                        config, /*allow_forward=*/false);
-}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-MasterService::InterMasterUpsertStart(const UUID& client_id,
-                                      const std::string& key,
-                                      const std::string& tenant_id,
-                                      uint64_t slice_length,
-                                      const ReplicateConfig& config) {
-    return UpsertStartImpl(client_id, key, TenantId(tenant_id), slice_length,
-                           config, /*allow_forward=*/false);
-}
-
-tl::expected<std::vector<Replica>, ErrorCode>
-MasterService::TryAllocateReplicasRemotely(
-    const std::string& key, const TenantId& tenant_id, uint64_t value_length,
-    size_t replica_num, const std::vector<std::string>& preferred_segments) {
-#ifdef STORE_USE_ETCD
-    if (!inter_master_rpc_ || replica_num == 0) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-    const std::string tenant_str = tenant_id.value();
-    uint64_t owner_epoch = 0;
-    if (cvm_controller_) {
-        cvm::PartitionAssign assignment;
-        if (!cvm_controller_->GetCachedPartitionAssign(
-                AssignmentIdFor(KeyRoutingPartition(tenant_id, key)),
-                assignment) ||
-            assignment.primary_id != master_id_) {
-            return tl::make_unexpected(ErrorCode::STALE_ROUTE);
-        }
-        owner_epoch = assignment.epoch;
-    }
-    // Names this allocation at the peer; a free for an earlier allocation
-    // of the same key, still queued, then leaves it alone.
-    const uint64_t token =
-        randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max());
-    ErrorCode failure = ErrorCode::NO_AVAILABLE_HANDLE;
-    for (const auto& member : inter_master_rpc_->GetMembers()) {
-        if (member.master_id.empty() || member.master_id == master_id_) {
-            continue;
-        }
-        auto remote = inter_master_rpc_->AllocateReplicas(
-            member.master_id, tenant_str, key, value_length,
-            static_cast<uint64_t>(replica_num), preferred_segments, token,
-            owner_epoch);
-        if (!remote.has_value()) {
-            VLOG(1) << "Remote allocation on " << member.master_id
-                    << " failed for key=" << key << ": "
-                    << toString(remote.error());
-            if (remote.error() == ErrorCode::STALE_ROUTE) {
-                failure = ErrorCode::STALE_ROUTE;
-            }
-            continue;
-        }
-        if (remote->size() < replica_num) {
-            // Partial result: free it at the peer and keep probing.
-            inter_master_rpc_->FreeReplicas(member.master_id, tenant_str, key,
-                                            token);
-            continue;
-        }
-
-        // Materialize dummy-allocator replicas from the descriptors (same
-        // pattern as ImportPartitionMetadata). The real handles stay alive at
-        // the segment owner's keepalive registry.
-        std::vector<Replica> replicas;
-        replicas.reserve(remote->size());
-        for (const auto& desc : remote.value()) {
-            if (!desc.is_memory_replica()) {
-                continue;
-            }
-            const auto& mem_desc = desc.get_memory_descriptor();
-            const std::string& endpoint =
-                mem_desc.buffer_descriptor.transport_endpoint_;
-            std::shared_ptr<DummyBufferAllocator> alloc;
-            {
-                std::lock_guard<std::mutex> lock(
-                    remote_replica_allocator_keepalive_mutex_);
-                auto& slot = remote_replica_allocator_keepalive_[endpoint];
-                if (!slot) {
-                    slot = std::make_shared<DummyBufferAllocator>(endpoint,
-                                                                  endpoint);
-                }
-                alloc = slot;
-            }
-            replicas.emplace_back(std::make_unique<AllocatedBuffer>(
-                                      alloc, mem_desc.buffer_descriptor),
-                                  desc.status);
-        }
-        if (replicas.size() != replica_num) {
-            // Unexpected descriptor types: undo at the peer and fail.
-            inter_master_rpc_->FreeReplicas(member.master_id, tenant_str, key,
-                                            token);
-            continue;
-        }
-
-        std::optional<uint64_t> superseded;
-        {
-            std::lock_guard<std::mutex> lock(remote_allocated_keys_mutex_);
-            auto [it, inserted] = remote_allocated_keys_.try_emplace(
-                tenant_id.MakeScopedKey(key), token);
-            if (!inserted) {
-                // An earlier allocation was never erased (its write failed
-                // before publication); free it rather than leak it.
-                superseded = it->second;
-                it->second = token;
-            }
-        }
-        if (superseded) {
-            inter_master_rpc_->EnqueueBroadcastFree(tenant_str, key,
-                                                    *superseded);
-        }
-        LOG(INFO) << "Allocated " << replicas.size()
-                  << " remote replica(s) for key=" << key
-                  << " on segment owner " << member.master_id;
-        return replicas;
-    }
-    return tl::make_unexpected(failure);
-#else
-    (void)key;
-    (void)tenant_id;
-    (void)value_length;
-    (void)replica_num;
-    (void)preferred_segments;
-    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-#endif
-}
-
-void MasterService::EnqueueRemoteFreeIfTracked(const TenantId& tenant_id,
-                                               const std::string& key,
-                                               EraseMode quota_mode) {
-#ifdef STORE_USE_ETCD
-    uint64_t token = 0;
-    {
-        std::lock_guard<std::mutex> lock(remote_allocated_keys_mutex_);
-        auto it = remote_allocated_keys_.find(tenant_id.MakeScopedKey(key));
-        if (it == remote_allocated_keys_.end()) {
-            return;  // handles (if any) are local
-        }
-        token = it->second;
-        remote_allocated_keys_.erase(it);
-    }
-    if (quota_mode == EraseMode::kHandoff) {
-        // Slot migration: the data bytes live on. The importing master
-        // re-registers the key and owns the remote free from now on.
-        return;
-    }
-    if (inter_master_rpc_) {
-        inter_master_rpc_->EnqueueBroadcastFree(tenant_id.value(), key, token);
-    }
-#endif
-}
-
 tl::expected<PartitionMetadataExport, ErrorCode>
 MasterService::BuildPartitionMetadataExport(uint16_t routing_partition,
                                             bool require_not_owned) {
@@ -3799,12 +3399,6 @@ ErrorCode MasterService::InstallPartitionMetadataExport(
         accessor.GetState().is_processing = processing;
         SyncCacheTotalAccounting(metadata);
         PublishKvStored(user_key, metadata, tenant_id);
-        {
-            std::lock_guard<std::mutex> lock(remote_allocated_keys_mutex_);
-            // The peer's allocation token is not carried over: zero.
-            remote_allocated_keys_.insert_or_assign(
-                tenant_id.MakeScopedKey(user_key), 0);
-        }
     }
     client_lock.unlock();
     // Complete vsegment activation before ACK: a failed activation must leave
@@ -3840,52 +3434,6 @@ void MasterService::VSegmentInitThreadFunc() {}
 void MasterService::ConstructVSegmentService(
     vsegment::PartitionPhysicalQuotaSnapshot) {}
 uint32_t MasterService::GetOwnedPartitionCount() const { return 0; }
-tl::expected<std::vector<Replica>, ErrorCode>
-MasterService::TryAllocateReplicasRemotely(const std::string&, const TenantId&,
-                                           uint64_t, size_t,
-                                           const std::vector<std::string>&) {
-    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-}
-void MasterService::EnqueueRemoteFreeIfTracked(const TenantId&,
-                                               const std::string&, EraseMode) {}
-
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-MasterService::InterMasterAllocateReplicas(const std::string&,
-                                           const std::string&, uint64_t,
-                                           uint64_t,
-                                           const std::vector<std::string>&,
-                                           uint64_t, uint64_t) {
-    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-}
-tl::expected<bool, ErrorCode> MasterService::InterMasterFreeReplicas(
-    const std::string&, const std::string&, uint64_t) {
-    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-}
-tl::expected<GetReplicaListResponse, ErrorCode>
-MasterService::InterMasterGetReplicaList(const std::string&,
-                                         const std::string&) {
-    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-}
-std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-MasterService::InterMasterBatchGetReplicaList(
-    const std::vector<std::string>& keys, const std::string&) {
-    return std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>(
-        keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
-}
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-MasterService::InterMasterPutStart(const UUID&, const std::string&,
-                                   const std::string&, uint64_t,
-                                   const ReplicateConfig&) {
-    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-}
-tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-MasterService::InterMasterUpsertStart(const UUID&, const std::string&,
-                                      const std::string&, uint64_t,
-                                      const ReplicateConfig&) {
-    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-}
-
 tl::expected<PartitionMetadataExport, ErrorCode>
 MasterService::BuildPartitionMetadataExport(uint16_t /*slot*/,
                                             bool /*require_not_owned*/) {
@@ -4567,19 +4115,6 @@ std::vector<uint16_t> MasterService::ResolveOwnedPartitionsForCvm() {
     return owned;
 }
 
-std::optional<std::string> MasterService::ResolvePartitionOwnerMasterId(
-    uint16_t partition_id) const {
-    cvm::PartitionAssign assignment;
-    if (cvm_controller_ &&
-        cvm_controller_->GetCachedPartitionAssign(AssignmentIdFor(partition_id),
-                                                  assignment) &&
-        !assignment.primary_id.empty()) {
-        return assignment.primary_id;
-    }
-    MaybeWarnMissingPartitionAssignment("ResolvePartitionOwner", partition_id);
-    return std::nullopt;
-}
-
 #else
 ErrorCode MasterService::PublishSegmentOwnerForCvm(const Segment&,
                                                     const UUID&) {
@@ -4595,10 +4130,6 @@ std::vector<uint16_t> MasterService::ResolveOwnedPartitionsForCvm() {
 }
 void MasterService::MaybeWarnMissingPartitionAssignment(const char*,
                                                         uint16_t) const {}
-std::optional<std::string> MasterService::ResolvePartitionOwnerMasterId(
-    uint16_t /*slot*/) const {
-    return std::nullopt;
-}
 #endif
 
 void MasterService::UpdateExpectedPartitions(
@@ -6458,7 +5989,6 @@ ErrorCode MasterService::EraseMetadata(
         ReleaseLocalDiskUsage(metadata.GetAllReplicas());
         FreeDfsReplicas(key, metadata.GetAllReplicas());
     }
-    EnqueueRemoteFreeIfTracked(tenant_id, key, erase_mode);
     AccountCacheTotalRemoval(metadata);
     if (metadata.GetCommittedSoftPinTimeout()) {
         soft_pin_deadline_index_.Remove(tenant_id.MakeScopedKey(key));
@@ -9178,55 +8708,12 @@ auto MasterService::GetReplicaList(const std::string& key,
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
 
-    // CVM read-path slot ownership: when another master owns the key's slot,
-    // forward to it first, and answer SLOT_NOT_OWNED only if that fails so the
-    // client re-routes from its latest slot view.
-    const uint16_t routing_partition =
-        KeyRoutingPartition(object_id.tenant_id, object_id.user_key);
-    const ErrorCode svc = CheckPartitionServiceability(routing_partition);
-    if (svc == ErrorCode::PARTITION_MIGRATING) {
-        MC_LOG_SAMPLED(INFO)
-            << "GetReplicaList rejected with SLOT_MIGRATING: key=" << key
-            << " slot=" << routing_partition;
-        return tl::make_unexpected(ErrorCode::PARTITION_MIGRATING);
-    }
-    if (svc == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-        return tl::make_unexpected(svc);
-    }
-    if (svc == ErrorCode::PARTITION_NOT_OWNED) {
-#ifdef STORE_USE_ETCD
-        auto owner = ResolvePartitionOwnerMasterId(routing_partition);
-        if (owner && !owner->empty() && *owner != master_id_ &&
-            inter_master_rpc_) {
-            auto result = inter_master_rpc_->GetReplicaList(
-                *owner, key, object_id.tenant_id.value());
-            if (result.has_value()) {
-                return result;
-            }
-            MC_VLOG(1) << "GetReplicaList forward failed: key=" << key
-                       << " owner=" << *owner
-                       << " error=" << toString(result.error());
-        }
-#endif
-        LOG(WARNING) << "GetReplicaList: key=" << key
-                     << " slot=" << routing_partition
-                     << " not owned by this master and forwarding failed, "
-                        "rejecting with SLOT_NOT_OWNED";
-        return tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED);
-    }
-
-    return GetReplicaListLocal(object_id);
-}
-
-auto MasterService::GetReplicaListLocal(const ObjectIdentity& object_id)
-    -> tl::expected<GetReplicaListResponse, ErrorCode> {
     const auto service = CheckPartitionServiceability(
         KeyRoutingPartition(object_id.tenant_id, object_id.user_key));
     if (service != ErrorCode::OK) {
         return tl::make_unexpected(service);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    const std::string& key = object_id.user_key;
 
     ReadFollowUps follow_ups;
     auto resp = [&]() -> tl::expected<GetReplicaListResponse, ErrorCode> {
@@ -9237,14 +8724,14 @@ auto MasterService::GetReplicaListLocal(const ObjectIdentity& object_id)
             MC_VLOG(1) << "key=" << key << ", info=object_not_found";
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
-        return ReadReplicaList(object_id.tenant_id, key, accessor.Get(),
-                               follow_ups);
+        return ReadReplicaList(object_id.tenant_id, object_id.user_key,
+                               accessor.Get(), follow_ups);
     }();
     // RO accessor released. Safe to take a fresh RW accessor now.
     follow_ups.Run(*this);
     // VSegment replicas carry only their logical position; the reader needs
     // the stripe layout to reach the members. Built here, at the master that
-    // holds the views, so a forwarded read carries it back too.
+    // holds the partition views.
     if (resp) {
         EnrichVSegmentLayouts(&*resp);
     }
@@ -9385,108 +8872,6 @@ auto MasterService::ReadReplicaListForAdmin(const ObjectMetadata& metadata)
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                    const TenantId& tenant_id) {
-    assert(tenant_id.IsValid());
-
-    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> results(
-        keys.size(), tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
-    if (keys.empty()) {
-        return results;
-    }
-
-    const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
-
-    // A1 + 方案 B 第二阶段：先按 slot 所有权把 keys 拆成「本地组」与
-    // 「转发组（按 owner master_id 分组）」。本地组走本地批量查询，转发组
-    // 通过 InterMasterRpcClient 转发给对应 slot owner。
-    std::vector<size_t> local_indices;
-    std::map<std::string, std::vector<size_t>> forward_groups;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const uint16_t routing_partition =
-            KeyRoutingPartition(normalized_tenant, keys[i]);
-        const ErrorCode svc = CheckPartitionServiceability(routing_partition);
-        if (svc == ErrorCode::OK) {
-            local_indices.push_back(i);
-            continue;
-        }
-        if (svc != ErrorCode::PARTITION_NOT_OWNED) {
-            results[i] = tl::make_unexpected(svc);
-            continue;
-        }
-#ifdef STORE_USE_ETCD
-        auto owner = ResolvePartitionOwnerMasterId(routing_partition);
-        if (owner && !owner->empty() && *owner != master_id_ &&
-            inter_master_rpc_) {
-            forward_groups[*owner].push_back(i);
-            continue;
-        }
-#endif
-        LOG(WARNING) << "BatchGetReplicaList: key=" << keys[i]
-                     << " slot=" << routing_partition
-                     << " not owned by this master and no forward target, "
-                        "rejecting with SLOT_NOT_OWNED";
-        results[i] = tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED);
-    }
-
-    if (!local_indices.empty()) {
-        std::vector<std::string> local_keys;
-        local_keys.reserve(local_indices.size());
-        for (size_t idx : local_indices) {
-            local_keys.push_back(keys[idx]);
-        }
-        auto local_results =
-            BatchGetReplicaListLocal(local_keys, normalized_tenant);
-        for (size_t j = 0; j < local_indices.size(); ++j) {
-            results[local_indices[j]] = std::move(local_results[j]);
-        }
-    }
-
-    std::vector<VSegmentLayoutEntry> layouts;
-#ifdef STORE_USE_ETCD
-    for (const auto& [owner, indices] : forward_groups) {
-        std::vector<std::string> group_keys;
-        group_keys.reserve(indices.size());
-        for (size_t idx : indices) {
-            group_keys.push_back(keys[idx]);
-        }
-        auto group_result = inter_master_rpc_->BatchGetReplicaList(
-            owner, group_keys, normalized_tenant.value());
-        // Collect the owner-built table before moving the per-key results out.
-        MergeVSegmentLayoutTablesFromResults(group_result, layouts);
-        for (size_t j = 0; j < indices.size() && j < group_result.size(); ++j) {
-            results[indices[j]] = std::move(group_result[j]);
-        }
-    }
-#endif
-
-    // 本地组：视图只由本机 vsegment service 持有，故本机解析；转发组的表
-    // 已由 owner 在转发响应里带回（上面的 layouts）。两端按 vsegment_id 去重。
-    std::vector<std::pair<std::string, std::string>> local_vsegments;
-    for (size_t idx : local_indices) {
-        const auto& result = results[idx];
-        if (!result) continue;
-        for (const auto& replica : result->replicas) {
-            if (!replica.is_vsegment_replica()) continue;
-            const auto& descriptor = replica.get_vsegment_descriptor();
-            local_vsegments.emplace_back(descriptor.partition_id,
-                                         descriptor.vsegment_id);
-        }
-    }
-    if (!local_vsegments.empty()) {
-        SpDiag::PerfPoint pt(PerfKey::VSEGMENT_READ_LAYOUT_BUILD,
-                             SpDiag::PerfLevel::MODULE);
-        pt.Start();
-        auto local_layouts = BuildVSegmentLayoutTable(local_vsegments);
-        pt.End(local_layouts.empty() ? -1 : 0);
-        MergeVSegmentLayoutTable(layouts, local_layouts);
-    }
-    // 批量级别没有独立 envelope（类型码不允许），去重表挂到第一个成功项。
-    AttachVSegmentLayoutTableToFirstSuccess(results, std::move(layouts));
-    return results;
-}
-
-std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-MasterService::BatchGetReplicaListLocal(const std::vector<std::string>& keys,
-                                        const TenantId& tenant_id) {
     using GetResult = tl::expected<GetReplicaListResponse, ErrorCode>;
 
     assert(tenant_id.IsValid());
@@ -9498,25 +8883,45 @@ MasterService::BatchGetReplicaListLocal(const std::vector<std::string>& keys,
     }
 
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
-    ReadFollowUps follow_ups;
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const auto service = CheckPartitionServiceability(
-            KeyRoutingPartition(normalized_tenant, keys[i]));
-        if (service != ErrorCode::OK) {
-            results[i] = tl::make_unexpected(service);
-            continue;
+    {
+        ReadFollowUps follow_ups;
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto service = CheckPartitionServiceability(
+                KeyRoutingPartition(normalized_tenant, keys[i]));
+            if (service != ErrorCode::OK) {
+                results[i] = tl::make_unexpected(service);
+                continue;
+            }
+            MasterMetricManager::instance().inc_total_get_nums();
+            MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
+            if (!accessor.Exists()) {
+                VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
+                continue;
+            }
+            results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
+                                         follow_ups);
         }
-        MasterMetricManager::instance().inc_total_get_nums();
-        MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
-        if (!accessor.Exists()) {
-            VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
-            continue;
-        }
-        results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
-                                     follow_ups);
+        follow_ups.Run(*this);
     }
-    follow_ups.Run(*this);
+    std::vector<std::pair<std::string, std::string>> vsegments;
+    for (const auto& result : results) {
+        if (!result) continue;
+        for (const auto& replica : result->replicas) {
+            if (!replica.is_vsegment_replica()) continue;
+            const auto& descriptor = replica.get_vsegment_descriptor();
+            vsegments.emplace_back(descriptor.partition_id,
+                                   descriptor.vsegment_id);
+        }
+    }
+    if (!vsegments.empty()) {
+        SpDiag::PerfPoint pt(PerfKey::VSEGMENT_READ_LAYOUT_BUILD,
+                             SpDiag::PerfLevel::MODULE);
+        pt.Start();
+        auto layouts = BuildVSegmentLayoutTable(vsegments);
+        pt.End(layouts.empty() ? -1 : 0);
+        AttachVSegmentLayoutTableToFirstSuccess(results, std::move(layouts));
+    }
     return results;
 }
 
@@ -9547,26 +8952,11 @@ auto MasterService::AllocateReplicas(const std::string& key,
                                      uint64_t value_length,
                                      const ReplicateConfig& config,
                                      const std::string& writer_host_id,
-                                     bool* dfs_allocation_failed,
-                                     const TenantId* remote_fallback_tenant)
+                                     bool* dfs_allocation_failed)
     -> tl::expected<std::vector<Replica>, ErrorCode> {
     if (dfs_allocation_failed != nullptr) {
         *dfs_allocation_failed = false;
     }
-    // Remote memory replicas taken below are freed at the peer if a later
-    // tier fails and this allocation is dropped.
-    struct RemoteAllocationRelease {
-        MasterService* service;
-        const TenantId* tenant;
-        const std::string& key;
-        bool armed = false;
-        ~RemoteAllocationRelease() {
-            if (armed) {
-                service->EnqueueRemoteFreeIfTracked(*tenant, key,
-                                                    EraseMode::kFull);
-            }
-        }
-    } remote_release{this, remote_fallback_tenant, key};
     std::vector<Replica> replicas;
     const auto write_mode = DetermineReplicaWriteMode(config);
     size_t allocated_memory_replicas = 0;
@@ -9580,7 +8970,6 @@ auto MasterService::AllocateReplicas(const std::string& key,
     const std::set<std::string>& excluded_isolated_ids =
         exclusions.segment_ids;
 
-    ErrorCode replica_allocation_error = ErrorCode::NO_AVAILABLE_HANDLE;
     if (config.replica_num > 0) {
         std::vector<std::string> preferred_segments;
         auto append_preferred_segment = [&preferred_segments](
@@ -9640,22 +9029,6 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 config.replica_num;
         }
 
-        if (!allocation_result.has_value() &&
-            allocation_result.error() != ErrorCode::INVALID_PARAMS &&
-            remote_fallback_tenant != nullptr) {
-            // CVM multi-submaster: the segments this key needs may be
-            // mounted on a peer. Forwarded with no allocator lock held, so
-            // two masters forwarding to each other cannot deadlock.
-            auto remote_replicas = TryAllocateReplicasRemotely(
-                key, *remote_fallback_tenant, value_length, config.replica_num,
-                preferred_segments);
-            if (remote_replicas.has_value()) {
-                allocation_result = std::move(remote_replicas);
-                remote_release.armed = true;
-            } else if (remote_replicas.error() == ErrorCode::STALE_ROUTE) {
-                replica_allocation_error = ErrorCode::STALE_ROUTE;
-            }
-        }
         if (!allocation_result.has_value()) {
             VLOG(1) << "Failed to allocate replicas for key=" << key
                     << ", error: " << allocation_result.error();
@@ -9668,7 +9041,6 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 }
 #ifdef USE_NOF
                 if (cvm_controller_ && cvm_controller_->CanServe() &&
-                    replica_allocation_error == ErrorCode::NO_AVAILABLE_HANDLE &&
                     !strict_replica_allocation_ &&
                     config.AllowsNofSsdFallback()) {
                     auto ssd_config = config;
@@ -9689,7 +9061,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 }
 #endif
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
-                return tl::make_unexpected(replica_allocation_error);
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
         } else {
             allocated_memory_replicas = allocation_result->size();
@@ -9755,7 +9127,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 << ", allocated_memory_replicas=" << allocated_memory_replicas
                 << ", requested_nof_replicas=" << config.nof_replica_num
                 << ", allocated_nof_replicas=" << allocated_nof_replicas;
-        return tl::make_unexpected(replica_allocation_error);
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
     // Best-effort / flexible modes may pass the check above with fewer
@@ -9816,7 +9188,6 @@ auto MasterService::AllocateReplicas(const std::string& key,
         }
     }
 
-    remote_release.armed = false;
     return replicas;
 }
 
@@ -9917,10 +9288,9 @@ auto MasterService::AllocateAndInsertMetadata(
                               std::move(committed_soft_pin_timeout));
     }
 
-    // The key holds no object, so a remote fallback is safe here.
     auto allocation_result =
         AllocateReplicas(key, value_length, config, writer_host_id,
-                         dfs_allocation_failed, &accessor.GetTenantId());
+                         dfs_allocation_failed);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
@@ -10127,57 +9497,17 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     return result;
 }
 
-// CVM slot ownership for a write start. Returns nullopt when this master may
-// write the key here. Otherwise returns what the caller must answer: the slot
-// owner's own reply when the call was forwarded, or SLOT_MIGRATING /
-// SLOT_NOT_OWNED. A non-owner must not write the metadata locally: reads are
-// routed by slot ownership, so the object would be unreadable. The owner sees
-// its slot as writable and never forwards again, so the chain ends at the
-// first hop. Single-master deployments have no slot partition and always
-// write locally.
-auto MasterService::RouteWriteStartToPartitionOwner(
-    const char* action, bool upsert, const UUID& client_id,
-    const ObjectIdentity& object_id, uint64_t slice_length,
-    const ReplicateConfig& config, bool allow_forward)
-    -> std::optional<
-        tl::expected<std::vector<Replica::Descriptor>, ErrorCode>> {
-    const uint16_t routing_partition =
+ErrorCode MasterService::CheckWriteStartOwnership(
+    const char* action, const ObjectIdentity& object_id) const {
+    const uint16_t partition =
         KeyRoutingPartition(object_id.tenant_id, object_id.user_key);
-    // Writes go through CheckPartitionWritable: a slot migrating out is frozen
-    // for writes while it still serves reads.
-    const ErrorCode svc = CheckPartitionWritable(routing_partition);
-    if (svc == ErrorCode::OK) {
-        return std::nullopt;
+    const auto service = CheckPartitionWritable(partition);
+    if (service != ErrorCode::OK) {
+        MC_LOG_SAMPLED(INFO) << action << " rejected with " << toString(service)
+                             << ": key=" << object_id.user_key
+                             << " partition=" << partition;
     }
-    if (allow_forward && svc == ErrorCode::PARTITION_NOT_OWNED) {
-#ifdef STORE_USE_ETCD
-        auto owner = ResolvePartitionOwnerMasterId(routing_partition);
-        if (owner && !owner->empty() && *owner != master_id_ &&
-            inter_master_rpc_) {
-            LOG(INFO) << action << " forwarded: key=" << object_id.user_key
-                      << " slot=" << routing_partition
-                      << " -> owner=" << *owner;
-            // Upsert is forwarded as an upsert so the owner keeps its
-            // overwrite-if-exists semantics.
-            return upsert
-                       ? inter_master_rpc_->UpsertStart(
-                             *owner, client_id, object_id.user_key,
-                             object_id.tenant_id.value(), slice_length, config)
-                       : inter_master_rpc_->PutStart(
-                             *owner, client_id, object_id.user_key,
-                             object_id.tenant_id.value(), slice_length, config);
-        }
-#else
-        (void)upsert;
-        (void)client_id;
-        (void)slice_length;
-        (void)config;
-#endif
-    }
-    LOG(INFO) << action << " rejected with " << toString(svc)
-              << ": key=" << object_id.user_key
-              << " slot=" << routing_partition;
-    return tl::make_unexpected(svc);
+    return service;
 }
 
 auto MasterService::PutStart(const UUID& client_id, const std::string& key,
@@ -10185,25 +9515,15 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const uint64_t slice_length,
                              const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    return PutStartImpl(client_id, key, tenant_id, slice_length,
-                         config, /*allow_forward=*/true);
-}
-
-auto MasterService::PutStartImpl(const UUID& client_id, const std::string& key,
-                             const TenantId& tenant_id,
-                             const uint64_t slice_length,
-                             const ReplicateConfig& config, bool allow_forward)
-    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");
     if (!plan) {
         return tl::make_unexpected(plan.error());
     }
-    if (auto routed = RouteWriteStartToPartitionOwner(
-            "PutStart", /*upsert=*/false, client_id, object_id, slice_length,
-            config, allow_forward)) {
-        return std::move(*routed);
+    if (const auto service = CheckWriteStartOwnership("PutStart", object_id);
+        service != ErrorCode::OK) {
+        return tl::make_unexpected(service);
     }
     std::optional<std::unique_lock<std::mutex>> weight_group_operation_lock;
     if (!plan->group_id.empty() &&
@@ -10968,25 +10288,15 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    return UpsertStartImpl(client_id, key, tenant_id, slice_length,
-                         config, /*allow_forward=*/true);
-}
-
-auto MasterService::UpsertStartImpl(const UUID& client_id, const std::string& key,
-                                const TenantId& tenant_id,
-                                const uint64_t slice_length,
-                                const ReplicateConfig& config, bool allow_forward)
-    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "upsert_start");
     if (!plan) {
         return tl::make_unexpected(plan.error());
     }
-    if (auto routed = RouteWriteStartToPartitionOwner(
-            "UpsertStart", /*upsert=*/true, client_id, object_id, slice_length,
-            config, allow_forward)) {
-        return std::move(*routed);
+    if (const auto service = CheckWriteStartOwnership("UpsertStart", object_id);
+        service != ErrorCode::OK) {
+        return tl::make_unexpected(service);
     }
     std::optional<std::unique_lock<std::mutex>> weight_group_operation_lock;
     if (!plan->group_id.empty() &&

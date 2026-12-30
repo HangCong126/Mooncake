@@ -65,10 +65,10 @@ class SubmasterTestBase : public ClusterTest {
     ErrorCode Put(const std::string &key, const std::string &value,
                   const ReplicateConfig &config);
     struct WriteStore {
-        std::shared_ptr<RealClient> client;
+        std::shared_ptr<void> lifetime;
         std::string segment;
     };
-    // Supplies a separate backing range for writes by a different owner.
+    // Supplies a managed backing range. A specified owner is its only mount.
     std::optional<WriteStore> AddWriteStore(
         const std::string& tenant_id = "default",
         const std::string& master_address = {});

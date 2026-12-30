@@ -111,14 +111,5 @@ TEST(InterMasterRpcMembersTest, HandshakeAllSkipsSelfAndCountsNothing) {
     EXPECT_EQ(client.HandshakeAll("self"), 0u);
 }
 
-TEST(InterMasterRpcMembersTest, BroadcastFreeIsDroppedWhenNotRunning) {
-    InterMasterRpcClient client(false);
-    for (int i = 0; i < 10; ++i) {
-        client.EnqueueBroadcastFree("tenant", "key-" + std::to_string(i), i);
-    }
-    client.Stop();
-    client.Stop();
-}
-
 }  // namespace
 }  // namespace mooncake::cvm

@@ -60,10 +60,6 @@ inline bool ShouldAcceptRouteRevision(EtcdRevisionId current,
     return incoming > current;
 }
 
-inline bool IsColdAllocation(uint64_t allocation_epoch, uint64_t cold_epoch) {
-    return allocation_epoch != 0 && allocation_epoch < cold_epoch;
-}
-
 enum class TakeoverPath {
     kWaitForStandby,
     kWarmStandby,

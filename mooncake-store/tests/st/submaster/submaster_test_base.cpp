@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <fstream>
 #include <thread>
 #include <unistd.h>
@@ -45,6 +46,19 @@ namespace {
 
 constexpr size_t kClientSegmentSize = 64 * 1024 * 1024;
 constexpr size_t kClientBufferSize = 64 * 1024 * 1024;
+
+struct PinnedWriteStore {
+    std::shared_ptr<Client> client;
+    std::unique_ptr<void, decltype(&std::free)> buffer{nullptr, &std::free};
+    EtcdLeaseId lease{0};
+    bool mounted{false};
+
+    ~PinnedWriteStore() {
+        if (mounted) (void)client->UnmountSegment(buffer.get(), kClientSegmentSize);
+        client.reset();
+        if (lease != 0) (void)EtcdHelper::RevokeLease(lease);
+    }
+};
 
 std::optional<uint64_t> ParseUint(const std::string &text) {
     uint64_t value = 0;
@@ -132,13 +146,58 @@ ErrorCode SubmasterTestBase::Put(const std::string &key,
 
 std::optional<SubmasterTestBase::WriteStore> SubmasterTestBase::AddWriteStore(
     const std::string& tenant_id, const std::string& master_address) {
-    auto store = CreateClientWithStore(tenant_id, master_address);
-    if (!store) {
-        return std::nullopt;
+    std::string segment_name;
+    std::shared_ptr<void> lifetime;
+    if (master_address.empty()) {
+        auto store = CreateClientWithStore(tenant_id);
+        if (!store) return std::nullopt;
+        segment_name = store->get_hostname();
+        lifetime = std::move(store);
+    } else {
+        const int port = TestPortAllocator::Instance().Reserve("write_store_handshake");
+        if (port < 0) {
+            clientError_ = "cannot reserve a handshake port for the Store";
+            return std::nullopt;
+        }
+        segment_name = "127.0.0.1:" + std::to_string(port);
+        auto client = Client::Create(segment_name, "P2PHANDSHAKE", "tcp",
+                                     std::nullopt, master_address, nullptr,
+                                     {}, tenant_id);
+        if (!client) {
+            clientError_ = "cannot connect the test Store to " + master_address;
+            return std::nullopt;
+        }
+        auto store = std::make_shared<PinnedWriteStore>();
+        store->client = std::move(*client);
+        store->buffer.reset(std::aligned_alloc(4096, kClientSegmentSize));
+        if (!store->buffer) {
+            clientError_ = "cannot allocate memory for the test Store";
+            return std::nullopt;
+        }
+
+        // A directly connected client only mounts on its target. Supply a
+        // lease registration first, since it does not discover CVM itself.
+        auto status = EtcdHelper::GrantLease(900, store->lease);
+        if (status == ErrorCode::OK) {
+            status = cvm::EtcdViewStore::RegisterStoreWithLease(
+                cluster().ns(), store->client->GetSegmentEndpoint(),
+                UuidToString(store->client->getClientId()), store->lease);
+        }
+        if (status != ErrorCode::OK) {
+            clientError_ = "cannot register the pinned Store (" + toString(status) + ")";
+            return std::nullopt;
+        }
+        const auto mounted =
+            store->client->MountSegment(store->buffer.get(), kClientSegmentSize);
+        if (!mounted) {
+            clientError_ = "cannot mount the pinned Store (" +
+                           toString(mounted.error()) + ")";
+            return std::nullopt;
+        }
+        store->mounted = true;
+        lifetime = std::move(store);
     }
-    const std::string segment_name = store->get_hostname();
-    // Other Stores can lose their descriptors and republish them during
-    // recovery. Check publication for this client's uniquely named segment.
+
     if (!cluster().WaitForExpectedResult(
             [&] {
                 std::vector<cvm::SegmentDescriptor> mounted;
@@ -155,7 +214,7 @@ std::optional<SubmasterTestBase::WriteStore> SubmasterTestBase::AddWriteStore(
         clientError_ = "Store descriptor was not published for " + segment_name;
         return std::nullopt;
     }
-    return WriteStore{std::move(store), segment_name};
+    return WriteStore{std::move(lifetime), segment_name};
 }
 
 ErrorCode SubmasterTestBase::PutOnSegment(const std::string& key,

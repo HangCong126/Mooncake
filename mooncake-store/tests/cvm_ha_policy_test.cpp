@@ -99,13 +99,6 @@ TEST(CvmHaPolicyTest, RebalanceSkipsPinnedAndMigratingPartitions) {
     EXPECT_EQ(move->partition_id, 2u);
 }
 
-TEST(CvmHaPolicyTest, ColdReclamationKeepsUnknownAndCurrentGenerations) {
-    EXPECT_FALSE(cvm::IsColdAllocation(0, 12));
-    EXPECT_TRUE(cvm::IsColdAllocation(11, 12));
-    EXPECT_FALSE(cvm::IsColdAllocation(12, 12));
-    EXPECT_FALSE(cvm::IsColdAllocation(13, 12));
-}
-
 TEST(CvmHaPolicyTest, TakeoverDistinguishesWarmStandbyFromReplay) {
     using cvm::ChooseTakeoverPath;
     using cvm::TakeoverPath;

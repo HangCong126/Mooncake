@@ -635,9 +635,6 @@ class MasterServiceTestPeer {
     std::chrono::milliseconds ColdAllocationGraceForTesting() const {
         return service_.ColdAllocationGrace();
     }
-    void ReclaimColdAllocationsForTesting() {
-        service_.ReclaimColdAllocations();
-    }
     bool OwnsPartitionForTesting(uint16_t routing_partition) const {
         return service_.OwnsPartition(routing_partition);
     }

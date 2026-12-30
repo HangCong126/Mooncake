@@ -295,7 +295,7 @@ YLT_REFL(MoveStartResponse, source, target, vsegment_layouts);
 /**
  * @brief Response structure for InterMasterHandshake: identity + ownership
  * summary of a submaster, used by other submasters to verify the inter-master
- * RPC channel (CVM multi-submaster coordination, forwarding path).
+ * RPC channel for CVM multi-submaster coordination.
  */
 struct InterMasterHandshakeResponse {
     std::string master_id;

@@ -363,15 +363,6 @@ TEST_F(PartitionSnapshotRpcTest, DiscardsPartialReadsWhenThePeerChangesSnapshot)
     EXPECT_TRUE(bytes.empty());
 }
 
-TEST(InterMasterRpcEdgesTest, BroadcastFreeQueueIsSafeBeforeStart) {
-    InterMasterRpcClient client(false);
-    for (int i = 0; i < 200; ++i) {
-        client.EnqueueBroadcastFree("tenant", "key-" + std::to_string(i),
-                                    static_cast<uint64_t>(i));
-    }
-    client.Stop();
-}
-
 TEST(InterMasterRpcEdgesTest, ConcurrentUpdatesKeepTheTableConsistent) {
     InterMasterRpcClient client(false);
     std::vector<std::thread> workers;

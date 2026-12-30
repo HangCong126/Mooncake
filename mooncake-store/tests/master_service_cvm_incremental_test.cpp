@@ -123,31 +123,23 @@ TEST(MasterServiceCvmIncrementalTest, ResolveOwnedPartitionsWithFreshController)
 }
 
 TEST(MasterServiceCvmIncrementalTest, ColdAllocationGraceTracksLeaseAndRelease) {
-    MasterService service(MakeConfig());
-    MasterServiceTestPeer peer(service);
-    const auto grace = peer.ColdAllocationGraceForTesting();
-    EXPECT_GE(grace.count(), 0);
-    MasterService long_lease(MasterServiceConfig::builder()
-                                 .set_default_kv_lease_ttl(600000)
-                                 .build());
-    EXPECT_GE(MasterServiceTestPeer(long_lease).ColdAllocationGraceForTesting(),
-              grace);
-}
-
-TEST(MasterServiceCvmIncrementalTest, ReclaimColdAllocationsIsSafeWithoutController) {
-    MasterService service(MakeConfig());
-    MasterServiceTestPeer peer(service);
-    peer.ReclaimColdAllocationsForTesting();
-    peer.ReclaimColdAllocationsForTesting();
-}
-
-TEST(MasterServiceCvmIncrementalTest, ReclaimColdAllocationsIsSafeWithController) {
-    cvm::CvmController controller(MakeControllerConfig());
-    MasterService service(MakeConfig());
-    MasterServiceTestPeer peer(service);
-    service.SetCvmController(&controller);
-    peer.ReclaimColdAllocationsForTesting();
-    service.SetCvmController(nullptr);
+    struct Window {
+        int64_t lease_ms;
+        int64_t release_sec;
+        int64_t expected_ms;
+    };
+    for (const Window window : {Window{50, 600, 600000},
+                                Window{900000, 2, 900000},
+                                Window{2000, 2, 2000}}) {
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_enable_ha(false)
+                                  .set_default_kv_lease_ttl(window.lease_ms)
+                                  .set_put_start_discard_timeout_sec(1)
+                                  .set_put_start_release_timeout_sec(window.release_sec)
+                                  .build());
+        EXPECT_EQ(MasterServiceTestPeer(service).ColdAllocationGraceForTesting().count(),
+                  window.expected_ms);
+    }
 }
 
 TEST(MasterServiceCvmIncrementalTest, KickPartitionHeartbeatIsSafeWithoutHeartbeat) {
