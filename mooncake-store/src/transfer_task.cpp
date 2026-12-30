@@ -1652,6 +1652,14 @@ void TransferEngineOperationState::check_task_status() {
             case TransferStatusEnum::COMPLETED:
                 // This transfer is done successfully
                 break;
+            case TransferStatusEnum::TIMEOUT:
+                // TENT publishes a terminal timeout. The classic engine can
+                // also report a slice deadline while DMA is still in flight.
+                if (!tent_engine_) {
+                    all_terminated = false;
+                    break;
+                }
+                [[fallthrough]];
             case TransferStatusEnum::FAILED:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
@@ -2112,18 +2120,10 @@ std::optional<TransferFuture> TransferSubmitter::submit(
                 case TransferStrategy::LOCAL_MEMCPY:
                     future = submitMemcpyOperation(handle, slices, op_code);
                     break;
-                case TransferStrategy::TRANSFER_ENGINE: {
-                    // The writer must keep the payload immutable and the
-                    // destination exclusively reserved up to completion.
-                    // Default to replay only for direct, whole-replica
-                    // writes that are still in PROCESSING.
-                    static const bool replay =
-                        ParseBoolEnv("MC_STORE_UB_RETRY_TIMEOUT_WRITE", true);
+                case TransferStrategy::TRANSFER_ENGINE:
                     future = submitTransferEngineOperation(
-                        handle, slices, op_code, 0, intent,
-                        replay && replica.status == ReplicaStatus::PROCESSING);
+                        handle, slices, op_code, 0, intent, replica.status);
                     break;
-                }
                 default:
                     LOG(ERROR) << "Unknown transfer strategy: " << strategy;
                     return std::nullopt;
@@ -2178,8 +2178,8 @@ static bool OpenTransferSegment(TransferEngine& engine,
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitVSegment(
-    const vsegment::VSegmentTransferPlan& plan,
-    TransferRequest::OpCode op_code) {
+    const vsegment::VSegmentTransferPlan& plan, TransferRequest::OpCode op_code,
+    ReplicaStatus replica_status) {
     if (!plan || plan.requests.empty()) return std::nullopt;
     std::vector<TransferRequest> requests;
     requests.reserve(plan.requests.size());
@@ -2202,7 +2202,8 @@ std::optional<TransferFuture> TransferSubmitter::submitVSegment(
         requests.push_back(request);
         bytes += subrequest.transfer.length;
     }
-    auto future = submitTransfer(requests);
+    auto future =
+        submitTransfer(requests, TransferIntent::kUnspecified, replica_status);
     if (future) {
         std::vector<Slice> metric_slices{{nullptr, bytes}};
         updateTransferMetrics(metric_slices, op_code);
@@ -2935,9 +2936,9 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
 
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     std::vector<TransferRequest>& requests, TransferIntent intent,
-    int64_t open_segment_us, int64_t prepare_requests_us,
-    std::chrono::steady_clock::time_point path_start,
-    [[maybe_unused]] bool idempotent_write) {
+    [[maybe_unused]] ReplicaStatus replica_status, int64_t open_segment_us,
+    int64_t prepare_requests_us,
+    std::chrono::steady_clock::time_point path_start) {
     const auto submit_start = TransferTraceMinBytes() > 0
                                   ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
@@ -2993,6 +2994,12 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             tent_engine_->freeBatch(batch_id);
             return std::nullopt;
         }
+        // Whole-replica writers hold the source and destination until
+        // completion. Every stripe of a VSegment inherits that guarantee.
+        static const bool retry_timeout_write =
+            ParseBoolEnv("MC_STORE_UB_RETRY_TIMEOUT_WRITE", true);
+        const bool replay =
+            retry_timeout_write && replica_status == ReplicaStatus::PROCESSING;
         for (auto& r : requests) {
             auto tent_opcode = ToTentOpCode(r.opcode);
             if (!tent_opcode) {
@@ -3010,8 +3017,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             tr.transport_hint =
                 mooncake::tent::c_to_transport_hint(r.transport_hint);
             tr.intent_type = *tent_intent;
-            tr.idempotent_write =
-                idempotent_write && tr.opcode == tent::Request::WRITE;
+            tr.idempotent_write = replay && tr.opcode == tent::Request::WRITE;
             tent_reqs.push_back(tr);
         }
         end_phase(&TransferEngineTrace::build_requests_us);
@@ -3061,7 +3067,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
 std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code, uint64_t src_offset,
-    TransferIntent intent, bool idempotent_write) {
+    TransferIntent intent, ReplicaStatus replica_status) {
     if (handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Transport endpoint is empty for handle with address "
                    << handle.buffer_address_;
@@ -3121,8 +3127,8 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
         trace_open ? ElapsedUs(open_start, std::chrono::steady_clock::now()) -
                          open_segment_us
                    : 0;
-    return submitTransfer(requests, intent, open_segment_us,
-                          prepare_requests_us, open_start, idempotent_write);
+    return submitTransfer(requests, intent, replica_status, open_segment_us,
+                          prepare_requests_us, open_start);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(

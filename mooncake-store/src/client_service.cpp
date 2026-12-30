@@ -4721,7 +4721,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                             SpDiag::PerfLevel::MODULE);
                         pt_vsegment_submit.Start();
                         submit_result = transfer_submitter_->submitVSegment(
-                            plan, TransferRequest::WRITE);
+                            plan, TransferRequest::WRITE, replica.status);
                         pt_vsegment_submit.End(submit_result ? 0 : -1);
                     } else if (replica.is_nof_replica()) {
                         auto contiguous_range =
@@ -7656,7 +7656,8 @@ ErrorCode Client::TransferData(
             SpDiag::PerfLevel::MODULE);
         pt_submit.Start();
         pt_vsegment_submit.Start();
-        future = transfer_submitter_->submitVSegment(plan, op_code);
+        future = transfer_submitter_->submitVSegment(plan, op_code,
+                                                     replica_descriptor.status);
         pt_vsegment_submit.End(future ? 0 : -1);
         pt_submit.End(future ? 0 : -1);
     } else {

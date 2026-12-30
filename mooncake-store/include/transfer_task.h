@@ -1006,9 +1006,12 @@ class TransferSubmitter {
         TransferRequest::OpCode op_code,
         TransferIntent intent = TransferIntent::kUnspecified);
 
+    // Only pass PROCESSING for a whole replica whose source and reserved
+    // stripes remain owned by this write until the transfer completes.
     std::optional<TransferFuture> submitVSegment(
         const vsegment::VSegmentTransferPlan& plan,
-        TransferRequest::OpCode op_code);
+        TransferRequest::OpCode op_code,
+        ReplicaStatus replica_status = ReplicaStatus::UNDEFINED);
 
     std::optional<TransferFuture> submit_batch_get_offload_object(
         const std::string& transfer_engine_addr,
@@ -1106,7 +1109,7 @@ class TransferSubmitter {
         const std::vector<Slice>& slices, const TransferRequest::OpCode op_code,
         uint64_t src_offset = 0,
         TransferIntent intent = TransferIntent::kUnspecified,
-        bool idempotent_write = false);
+        ReplicaStatus replica_status = ReplicaStatus::UNDEFINED);
 
     std::optional<TransferFuture> submitMemoryReadOperation(
         const AllocatedBuffer::Descriptor& handle,
@@ -1131,9 +1134,9 @@ class TransferSubmitter {
     std::optional<TransferFuture> submitTransfer(
         std::vector<TransferRequest>& requests,
         TransferIntent intent = TransferIntent::kUnspecified,
+        ReplicaStatus replica_status = ReplicaStatus::UNDEFINED,
         int64_t open_segment_us = 0, int64_t prepare_requests_us = 0,
-        std::chrono::steady_clock::time_point path_start = {},
-        bool idempotent_write = false);
+        std::chrono::steady_clock::time_point path_start = {});
 };
 
 }  // namespace mooncake

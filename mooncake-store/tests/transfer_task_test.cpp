@@ -18,6 +18,11 @@
 
 #include "types.h"
 #include "pinned_buffer_pool.h"
+#ifdef USE_TENT
+#include "tent/runtime/transfer_engine_impl.h"
+#include "tent/runtime/transport.h"
+#include "tent/transfer_engine.h"
+#endif
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
 #include <cuda_runtime_api.h>
 #endif
@@ -245,6 +250,106 @@ TEST_F(TransferTaskTest, TransferScatterHandlesFragmentedCpuBuffers) {
 }
 
 #ifdef USE_TENT
+// Keep the real TCP transport alive for registration and teardown. Only
+// replace it while exercising the Store -> TENT request and polling paths.
+class TransferEngineImplTestPeer {
+   public:
+    TransferEngineImplTestPeer(tent::TransferEngine& engine,
+                               std::shared_ptr<tent::Transport> replacement)
+        : impl_(*engine.impl_), original_(impl_.transport_list_[tent::TCP]) {
+        impl_.swapTransportForTest(tent::TCP, std::move(replacement));
+    }
+    ~TransferEngineImplTestPeer() {
+        impl_.swapTransportForTest(tent::TCP, std::move(original_));
+    }
+
+   private:
+    tent::TransferEngineImpl& impl_;
+    std::shared_ptr<tent::Transport> original_;
+};
+
+namespace {
+class StripeTimeoutTransport : public tent::Transport {
+    struct Batch : SubBatch {
+        size_t count = 0;
+        size_t size() const override { return count; }
+    };
+
+   public:
+    StripeTimeoutTransport() { caps.dram_to_dram = true; }
+
+    tent::Status allocateSubBatch(SubBatchRef& batch, size_t) override {
+        batch = new Batch;
+        return tent::Status::OK();
+    }
+    tent::Status freeSubBatch(SubBatchRef& batch) override {
+        delete batch;
+        batch = nullptr;
+        return tent::Status::OK();
+    }
+    tent::Status submitTransferTasks(
+        SubBatchRef batch,
+        const std::vector<tent::Request>& requests) override {
+        static_cast<Batch*>(batch)->count += requests.size();
+        for (const auto& request : requests)
+            replay_flags.push_back(request.idempotent_write);
+        return tent::Status::OK();
+    }
+    tent::Status getTransferStatus(SubBatchRef, int task,
+                                   tent::TransferStatus& status) override {
+        status = {task == 0       ? tent::TIMEOUT
+                  : finish_second ? tent::COMPLETED
+                                  : tent::PENDING,
+                  0};
+        return tent::Status::OK();
+    }
+
+    std::vector<bool> replay_flags;
+    std::atomic<bool> finish_second{false};
+};
+}  // namespace
+
+TEST_F(TransferTaskTest, VSegmentWriteReplayAndTimeoutCompletion) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar retry("MC_STORE_UB_RETRY_TIMEOUT_WRITE", nullptr);
+    std::vector<char> data(256);
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_EQ(engine.registerLocalMemory(data.data(), data.size(), "cpu:0"), 0);
+    const auto endpoint = engine.getLocalIpAndPort();
+    auto transport = std::make_shared<StripeTimeoutTransport>();
+    TransferEngineImplTestPeer swap(*engine.getTentEngine(), transport);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, endpoint);
+    vsegment::VSegmentTransferPlan plan;
+    // Non-adjacent ranges keep both stripes observable after request merging.
+    for (size_t offset : {0, 64}) {
+        vsegment::TransferSubRequest stripe;
+        stripe.client_address =
+            reinterpret_cast<uintptr_t>(data.data() + offset);
+        stripe.physical_offset = stripe.client_address + 128;
+        stripe.length = 32;
+        plan.requests.push_back({stripe, endpoint});
+    }
+
+    auto check = [&](TransferRequest::OpCode op, ReplicaStatus status,
+                     bool replay) {
+        transport->replay_flags.clear();
+        transport->finish_second = false;
+        auto future = submitter.submitVSegment(plan, op, status);
+        ASSERT_TRUE(future);
+        EXPECT_EQ(transport->replay_flags, std::vector<bool>(2, replay));
+        // TIMEOUT is terminal, but the other stripe still owns its buffers.
+        EXPECT_FALSE(future->isReady());
+        transport->finish_second = true;
+        ASSERT_TRUE(future->isReady());
+        EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+    };
+    check(TransferRequest::WRITE, ReplicaStatus::PROCESSING, true);
+    check(TransferRequest::WRITE, ReplicaStatus::COMPLETE, false);
+    check(TransferRequest::READ, ReplicaStatus::PROCESSING, false);
+}
+
 TEST_F(TransferTaskTest, NativeScatterPreservesSharedRemoteSegment) {
     ScopedEnvVar use_tent("MC_USE_TENT", "1");
     ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
