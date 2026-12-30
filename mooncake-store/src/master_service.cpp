@@ -61,6 +61,7 @@
 #include "cvm/legacy_partition_layout.h"
 #include "cvm/ha_policy.h"
 #include "cvm/etcd_view_store.h"
+#include "cvm/store_appendix_c_flags.h"
 #ifdef STORE_USE_ETCD
 #include "ha/kv/etcd_ha_kv_backend.h"
 #endif
@@ -2676,7 +2677,13 @@ MasterService::InterMasterAllocateReplicas(
     // Strict mode: when preferred segments are given, only allocate in them.
     // Exclude every other local segment so the strategy's random fallback
     // cannot leak the allocation into unrelated segments.
-    std::set<std::string> excluded;
+    //
+    // C14: the caller's preference can only narrow the candidate set, never
+    // widen it past what isolation excluded. This entry point used to apply no
+    // exclusion at all, so a slot owner that ran out of local capacity could
+    // be handed an isolated segment by a peer.
+    const auto exclusions = BuildAllocationExclusions();
+    std::set<std::string> excluded = exclusions.names;
     if (!preferred_segments.empty()) {
         const std::unordered_set<std::string> preferred(
             preferred_segments.begin(), preferred_segments.end());
@@ -2695,10 +2702,17 @@ MasterService::InterMasterAllocateReplicas(
 
     auto allocation = allocation_strategy_->Allocate(
         allocator_manager, slice_length, replica_num, preferred_segments,
-        excluded, ReplicaType::MEMORY);
+        excluded, ReplicaType::MEMORY, exclusions.segment_ids);
     if (!allocation.has_value()) {
         return tl::make_unexpected(allocation.error());
     }
+    // C14: re-check the isolation view before the reservation is published. A
+    // segment can be isolated between the exclusion snapshot above and this
+    // point; handing it out would defeat the isolation. Dropping a replica
+    // here releases its handle through its destructor.
+    std::erase_if(allocation.value(), [this](const Replica& replica) {
+        return !IsAllocatedReplicaStillValid(replica);
+    });
     // Partial allocation is not forwarded: the slot owner requires the full
     // replica count. Dropped here => destructors free the partial handles.
     if (allocation->size() != replica_num) {
@@ -3957,10 +3971,11 @@ void MasterService::ReshardDriverLoop() {}
 #endif
 
 #ifdef STORE_USE_ETCD
-void MasterService::PublishSegmentOwnerForCvm(const Segment& segment) {
+ErrorCode MasterService::PublishSegmentOwnerForCvm(
+    const Segment& segment, const UUID& mounting_client_id) {
     if (!enable_ha_ || ha_backend_type_ != "etcd" || master_id_.empty() ||
         cluster_id_.empty()) {
-        return;
+        return ErrorCode::OK;
     }
     const std::string seg_id = UuidToString(segment.id);
 
@@ -3996,16 +4011,58 @@ void MasterService::PublishSegmentOwnerForCvm(const Segment& segment) {
         segment.host_id.empty() ? desc.segment_id : segment.host_id;
     desc.used_bytes = used_bytes;
     desc.vsegment_exclusive = cvm_segments_vsegment_exclusive_;
+    // C03: the registration is read with its ModRevision, and the identity it
+    // carries is compared with the client that asked for this mount. A read
+    // failure is an observation failure, not "unmanaged": degrading here is
+    // what lets a segment become permanently unmanaged yet allocatable.
+    EtcdRevisionId expected_store_mod = 0;
     if (!desc.te_endpoint.empty()) {
-        const auto store_key =
-            cvm::StoreRegistrationKey(cluster_id_, desc.te_endpoint);
         std::string store_id;
-        EtcdRevisionId revision = 0;
-        desc.store_lease_managed =
-            EtcdHelper::Get(store_key.data(), store_key.size(), store_id,
-                            revision) == ErrorCode::OK &&
-            !store_id.empty();
-        if (desc.store_lease_managed) desc.store_instance_id = store_id;
+        const auto registration =
+            cvm::EtcdViewStore::GetStoreRegistration(
+                cluster_id_, desc.te_endpoint, store_id, expected_store_mod);
+        if (registration == ErrorCode::OK) {
+            if (store_id.empty()) {
+                if (!cvm::StoreAllowUnmanagedMount()) {
+                    LOG(ERROR) << "PublishSegmentOwnerForCvm: endpoint "
+                                  "registration has no instance: segment="
+                               << seg_id << " endpoint=" << desc.te_endpoint;
+                    return ErrorCode::INVALID_VERSION;
+                }
+                desc.store_lease_managed = false;
+            } else if (store_id != UuidToString(mounting_client_id)) {
+                // A different Store incarnation owns the endpoint. Refuse to
+                // bind this segment to it rather than silently downgrading.
+                LOG(ERROR) << "PublishSegmentOwnerForCvm: endpoint owned by "
+                              "another incarnation: segment="
+                           << seg_id << " endpoint=" << desc.te_endpoint
+                           << " registered=" << store_id
+                           << " mounting=" << UuidToString(mounting_client_id);
+                return ErrorCode::INVALID_VERSION;
+            } else {
+                desc.store_lease_managed = true;
+                desc.store_instance_id = store_id;
+            }
+        } else if (registration == ErrorCode::ETCD_KEY_NOT_EXIST) {
+            if (!cvm::StoreAllowUnmanagedMount()) {
+                LOG(ERROR) << "PublishSegmentOwnerForCvm: no endpoint "
+                              "registration: segment="
+                           << seg_id << " endpoint=" << desc.te_endpoint;
+                return ErrorCode::INVALID_VERSION;
+            }
+            // Compatibility for pre-lease clients: the segment stays
+            // unmanaged and the leader's reconcile loop skips it.
+            desc.store_lease_managed = false;
+        } else {
+            // Timeout or transport failure: do not publish a descriptor whose
+            // management state is unknown. The caller keeps the segment
+            // unallocatable and a later remount can retry.
+            LOG(ERROR) << "PublishSegmentOwnerForCvm: registration read "
+                          "failed: segment="
+                       << seg_id << " endpoint=" << desc.te_endpoint
+                       << " err=" << registration;
+            return registration;
+        }
     }
     // vsegment/psegment 术语的注册可见性日志（存量日志不动，仅此新增行）。
     // numa_node 从 medium "cpu:N" 解析（N 为 NUMA 节点号，非核号）；
@@ -4036,12 +4093,13 @@ void MasterService::PublishSegmentOwnerForCvm(const Segment& segment) {
                   << ", failure_domain=" << desc.failure_domain
                   << ", mounted_on=" << master_id_;
     }
-    ErrorCode err =
-        cvm::EtcdViewStore::SaveSegmentDescriptor(cluster_id_, desc);
+    ErrorCode err = cvm::EtcdViewStore::SaveSegmentDescriptor(
+        cluster_id_, desc, expected_store_mod);
     if (err != ErrorCode::OK) {
-        LOG(WARNING) << "PublishSegmentOwnerForCvm SaveSegmentDescriptor "
-                        "failed: segment="
-                     << seg_id << " err=" << err;
+        LOG(ERROR) << "PublishSegmentOwnerForCvm SaveSegmentDescriptor "
+                      "failed: segment="
+                   << seg_id << " err=" << err;
+        return err;
     }
 
     // 2. Write per-master MountEntry to
@@ -4067,13 +4125,15 @@ void MasterService::PublishSegmentOwnerForCvm(const Segment& segment) {
             EtcdHelper::Put(key.data(), key.size(), value.data(), value.size());
     }
     if (err != ErrorCode::OK) {
-        LOG(WARNING) << "PublishSegmentOwnerForCvm SaveMountEntryWithLease "
-                        "failed: segment="
-                     << seg_id << " master=" << master_id_ << " err=" << err;
+        LOG(ERROR) << "PublishSegmentOwnerForCvm SaveMountEntryWithLease "
+                      "failed: segment="
+                   << seg_id << " master=" << master_id_ << " err=" << err;
+        return err;
     } else {
         LOG(INFO) << "PublishSegmentOwnerForCvm done: segment=" << seg_id
                   << " master=" << master_id_;
     }
+    return ErrorCode::OK;
 }
 
 void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id) {
@@ -4124,7 +4184,25 @@ void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id) {
     // 顺序为 描述符→挂载记录，卸载为 挂载记录→扫描→描述符），极端交错下可能
     // 误删描述符；影响仅限 HTTP /segment_view 的描述符字段，可被后续 mount
     // 幂等重写自愈，故此处容忍该窗口，不做 key 布局/事务原子化。
-    err = cvm::EtcdViewStore::DeleteSegmentDescriptor(cluster_id_, id);
+    // C33: the descriptor delete is guarded by the ModRevision we judged
+    // "last mounter" against, so a concurrent recreate of the same key
+    // survives a late delete. The delete itself is exact, never a prefix
+    // range (see EtcdViewStore::DeleteExactKey).
+    const auto descriptor_key = cvm::SegmentNeutralEntityKey(cluster_id_, id);
+    std::string descriptor_raw;
+    EtcdRevisionId descriptor_mod = 0, descriptor_read = 0;
+    const auto descriptor_read_err = EtcdHelper::GetRevisioned(
+        descriptor_key, false, descriptor_raw, descriptor_mod, descriptor_read);
+    if (cvm::StoreExactDeleteEnabled() &&
+        descriptor_read_err == ErrorCode::OK) {
+        err = cvm::EtcdViewStore::DeleteExactKeyIfMod(descriptor_key,
+                                                      descriptor_mod);
+    } else if (descriptor_read_err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        // Already gone: nothing to delete.
+        return;
+    } else {
+        err = cvm::EtcdViewStore::DeleteSegmentDescriptor(cluster_id_, id);
+    }
     if (err != ErrorCode::OK) {
         LOG(WARNING) << "RemoveSegmentOwnerForCvm DeleteSegmentDescriptor "
                         "failed: segment="
@@ -4503,7 +4581,10 @@ std::optional<std::string> MasterService::ResolvePartitionOwnerMasterId(
 }
 
 #else
-void MasterService::PublishSegmentOwnerForCvm(const Segment&) {}
+ErrorCode MasterService::PublishSegmentOwnerForCvm(const Segment&,
+                                                    const UUID&) {
+    return ErrorCode::OK;
+}
 void MasterService::RemoveSegmentOwnerForCvm(const UUID&) {}
 void MasterService::EvictStaleGenerationForHost(const Segment&, const UUID&) {}
 void MasterService::EnqueueStaleGenerationEvict(const Segment&, const UUID&) {}
@@ -4972,7 +5053,41 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
         // vsegment 物理分配过滤按 quota.segment_id=UUID 匹配排除集。
         invalid_replica_endpoints_.erase(UuidToString(segment.id));
     }
-    PublishSegmentOwnerForCvm(segment);
+    // C03: a segment this call created stays out of the allocation pool until
+    // its CVM publication confirms the Store incarnation that owns the
+    // endpoint. An idempotent remount does not add a registration, so a
+    // failure there must not take an already-serving segment out of service —
+    // but a success still reopens a segment an earlier publication left
+    // closed, which is how that state converges.
+    const bool gate_publication = cvm::StorePublishGateEnabled();
+    const bool newly_mounted = mount_result == ErrorCode::OK;
+    if (gate_publication && newly_mounted) {
+        ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+        (void)segment_access.SetSegmentAllocatable(segment.id, false);
+    }
+    const auto publish_error =
+        PublishSegmentOwnerForCvm(segment, client_id);
+    if (gate_publication) {
+        if (publish_error == ErrorCode::OK) {
+            ScopedSegmentAccess segment_access =
+                segment_manager_.getSegmentAccess();
+            (void)segment_access.SetSegmentAllocatable(segment.id, true);
+        } else if (newly_mounted) {
+            LOG(ERROR) << "client_id=" << client_id
+                       << ", action=mount_segment_publish_failed"
+                       << ", segment_name=" << segment.name
+                       << ", segment_id=" << UuidToString(segment.id)
+                       << ", error=" << publish_error
+                       << ", action=not_allocatable_until_remount";
+        } else {
+            LOG(WARNING) << "client_id=" << client_id
+                         << ", action=remount_publish_failed"
+                         << ", segment_name=" << segment.name
+                         << ", segment_id=" << UuidToString(segment.id)
+                         << ", error=" << publish_error
+                         << ", action=keep_current_allocatable_state";
+        }
+    }
     const auto t_publish = std::chrono::steady_clock::now();
     // P2-8-2：补登该 client 的 LOCAL_DISK segment_name（首次内存段挂载
     // 时记录），供代际驱逐做 name 级 co-tenant 过滤。LOCAL_DISK-only
@@ -5017,18 +5132,25 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
     std::string store_id;
+    EtcdRevisionId expected_store_mod = 0;
 #ifdef STORE_USE_ETCD
     if (submaster_ha_) {
-        const auto store_key =
-            cvm::StoreRegistrationKey(cluster_id_, segment.te_endpoint);
-        EtcdRevisionId revision = 0;
-        const auto registration = EtcdHelper::Get(
-            store_key.data(), store_key.size(), store_id, revision);
+        // C03: read the registration with its ModRevision (a plain Get only
+        // returns the CreateRevision, which an in-place replacement leaves
+        // unchanged) and check the identity against the mounting client.
+        const auto registration = cvm::EtcdViewStore::GetStoreRegistration(
+            cluster_id_, segment.te_endpoint, store_id, expected_store_mod);
         if (registration != ErrorCode::OK || store_id.empty()) {
             LOG(ERROR) << "NoF Store lease missing: " << segment.te_endpoint;
             return tl::make_unexpected(
                 registration == ErrorCode::OK ? ErrorCode::INVALID_PARAMS
                                               : registration);
+        }
+        if (store_id != UuidToString(client_id)) {
+            LOG(ERROR) << "NoF Store endpoint owned by another incarnation: "
+                       << segment.te_endpoint << " registered=" << store_id
+                       << " mounting=" << UuidToString(client_id);
+            return tl::make_unexpected(ErrorCode::INVALID_VERSION);
         }
     }
 #endif
@@ -5057,10 +5179,24 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
         descriptor.store_lease_managed = true;
         descriptor.store_instance_id = store_id;
         const auto published = cvm::EtcdViewStore::SaveSegmentDescriptor(
-            cluster_id_, descriptor);
+            cluster_id_, descriptor, expected_store_mod);
         if (published != ErrorCode::OK) {
             LOG(ERROR) << "NoF Store descriptor publication failed: "
                        << published;
+            // C03: re-check the registration before rolling back. If the
+            // endpoint changed incarnation while the mount was in flight, the
+            // segment may already belong to the new generation and unmounting
+            // it here would delete a live record.
+            std::string holder;
+            EtcdRevisionId holder_mod = 0;
+            const auto recheck = cvm::EtcdViewStore::GetStoreRegistration(
+                cluster_id_, segment.te_endpoint, holder, holder_mod);
+            if (recheck == ErrorCode::OK && holder != store_id) {
+                LOG(ERROR) << "NoF Store endpoint changed incarnation during "
+                              "mount; keeping the segment: "
+                           << segment.te_endpoint;
+                return tl::make_unexpected(published);
+            }
             size_t discarded_capacity = 0;
             (void)nof_segment_access.PrepareUnmountSegment(
                 segment.id, discarded_capacity);
@@ -5480,7 +5616,22 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     NotifyPolicyCapacityChanged();
 
     for (const auto& seg : segments) {
-        PublishSegmentOwnerForCvm(seg);
+        // A remount is also the compensation path for a publication that
+        // failed earlier (C03): a segment left unallocatable is reopened only
+        // once its descriptor is confirmed, never on the strength of the
+        // remount itself.
+        const auto publish_error = PublishSegmentOwnerForCvm(seg, client_id);
+        if (!cvm::StorePublishGateEnabled()) continue;
+        ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+        (void)segment_access.SetSegmentAllocatable(
+            seg.id, publish_error == ErrorCode::OK);
+        if (publish_error != ErrorCode::OK) {
+            LOG(ERROR) << "client_id=" << client_id
+                       << ", action=remount_segment_publish_failed"
+                       << ", segment_name=" << seg.name
+                       << ", segment_id=" << UuidToString(seg.id)
+                       << ", error=" << publish_error;
+        }
     }
 
     // vsegment auto-plan 加速触发点（同 MountSegment 尾部；submaster 重启后
@@ -8859,15 +9010,55 @@ auto MasterService::BatchReplicaClear(
     return cleared_keys;
 }
 
+MasterService::AllocationExclusions MasterService::BuildAllocationExclusions()
+    const {
+    AllocationExclusions exclusions;
+    // allocator 锁 → invalid 锁（shared）与 MountSegment 自愈 erase 的锁序
+    // 一致。
+    std::shared_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
+    exclusions.names.insert(invalid_replica_endpoints_.begin(),
+                            invalid_replica_endpoints_.end());
+    exclusions.names.insert(store_isolated_endpoints_.begin(),
+                            store_isolated_endpoints_.end());
+    if (cvm::StoreIsolationByIdEnabled()) {
+        // C09: one segment name maps to several generations, so a name can
+        // only express "this whole worker is gone". The isolated generation
+        // itself is excluded by id.
+        for (const auto& [segment_id, _] : store_isolated_segments_) {
+            exclusions.segment_ids.insert(segment_id);
+        }
+    }
+    return exclusions;
+}
+
+bool MasterService::IsAllocatedReplicaStillValid(const Replica& replica) const {
+    if (!cvm::StoreIsolationByIdEnabled()) return true;
+    const auto segment_id = replica.segment_id();
+    if (!segment_id || segment_id->empty()) return true;
+    std::shared_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
+    return store_isolated_segments_.find(*segment_id) ==
+           store_isolated_segments_.end();
+}
+
 bool MasterService::IsAwaitingRemount(const Replica& replica) const {
-    // The set is empty outside the window between a standby restore and the
-    // owners' remounts, so the endpoint is looked up only inside it. Runtime
-    // reports and mounts also write it without master_state_mutex_, so the
-    // read takes the set's own lock.
+    // The sets are empty outside the window between a standby restore and the
+    // owners' remounts, so the lookups only happen inside it. Runtime reports
+    // and mounts also write them without master_state_mutex_, so the read
+    // takes their own lock.
     std::shared_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
     if (invalid_replica_endpoints_.empty() &&
-        store_isolated_endpoints_.empty()) {
+        store_isolated_endpoints_.empty() && store_isolated_segments_.empty()) {
         return false;
+    }
+    if (cvm::StoreIsolationByIdEnabled()) {
+        // C09: the replica's own segment id decides. Looking the replica up by
+        // its current endpoint would let an isolated generation back in as
+        // soon as a healthy replacement Store reuses that endpoint.
+        const auto segment_id = replica.segment_id();
+        if (segment_id && !segment_id->empty() &&
+            store_isolated_segments_.contains(*segment_id)) {
+            return true;
+        }
     }
     const auto endpoint = replica.transport_endpoint();
     return endpoint && (invalid_replica_endpoints_.contains(*endpoint) ||
@@ -9382,16 +9573,12 @@ auto MasterService::AllocateReplicas(const std::string& key,
     size_t allocated_nof_replicas = 0;
     bool has_enough_memory_segments = false;
     // 方案二被动层：分配排除集 = 被动上报的坏端点快照（transport_endpoint
-    // 与 segment_name 双形式，见 ReportInvalidReplicaEndpoints）。allocator
-    // 锁 → invalid 锁（shared）与 MountSegment 自愈 erase 的锁序一致。
-    std::set<std::string> excluded_invalid_segments;
-    {
-        std::shared_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
-        excluded_invalid_segments.insert(invalid_replica_endpoints_.begin(),
-                                         invalid_replica_endpoints_.end());
-        excluded_invalid_segments.insert(store_isolated_endpoints_.begin(),
-                                         store_isolated_endpoints_.end());
-    }
+    // 与 segment_name 双形式，见 ReportInvalidReplicaEndpoints）+ 隔离视图。
+    // C09：单段隔离按 segment_id 排除，同名多代时健康新代不受影响。
+    const auto exclusions = BuildAllocationExclusions();
+    const std::set<std::string>& excluded_invalid_segments = exclusions.names;
+    const std::set<std::string>& excluded_isolated_ids =
+        exclusions.segment_ids;
 
     ErrorCode replica_allocation_error = ErrorCode::NO_AVAILABLE_HANDLE;
     if (config.replica_num > 0) {
@@ -9440,7 +9627,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
         auto allocation_result = allocation_strategy_->Allocate(
             allocator_snapshot, value_length, config.replica_num,
             preferred_segments, excluded_invalid_segments,
-            ReplicaType::MEMORY);
+            ReplicaType::MEMORY, excluded_isolated_ids);
 
         // Only failed or short allocations need this eviction hint. Count on
         // the retained snapshot after releasing the segment read lock.
@@ -9523,7 +9710,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
         auto allocation_result = allocation_strategy_->Allocate(
             allocator_manager, value_length, config.nof_replica_num,
             preferred_segments, excluded_invalid_segments,
-            ReplicaType::NOF_SSD);
+            ReplicaType::NOF_SSD, excluded_isolated_ids);
 
         if (!allocation_result.has_value()) {
             VLOG(1) << "Failed to allocate nof replicas for key=" << key
@@ -15776,15 +15963,28 @@ void MasterService::StoreIsolationWatchLoop() {
             continue;
         }
         std::unordered_set<std::string> isolated;
+        std::unordered_map<std::string, IsolatedSegment> isolated_segments;
         std::unordered_set<std::string> recovered_endpoints;
         for (const auto& descriptor : descriptors) {
             if (!descriptor.isolated && descriptor.store_lease_managed)
                 recovered_endpoints.insert(descriptor.te_endpoint);
         }
+        const bool by_id = cvm::StoreIsolationByIdEnabled();
         for (const auto& descriptor : descriptors) {
             if (!descriptor.isolated) continue;
-            if (!descriptor.segment_id.empty())
+            if (!descriptor.segment_id.empty()) {
                 isolated.insert(descriptor.segment_id);
+                if (by_id) {
+                    // C09: the segment's own id and the incarnation it was
+                    // bound to are recorded whatever the endpoint looks like.
+                    // A replacement Store reuses the transport endpoint, so
+                    // letting the endpoint decide would put the isolated
+                    // generation back into service as soon as a healthy one
+                    // appears next to it.
+                    isolated_segments[descriptor.segment_id] = {
+                        descriptor.segment_id, descriptor.store_instance_id};
+                }
+            }
             // A replacement Store uses a new segment ID but may reuse its
             // transport endpoint. Do not exclude that healthy incarnation.
             if (!recovered_endpoints.count(descriptor.te_endpoint)) {
@@ -15812,6 +16012,19 @@ void MasterService::StoreIsolationWatchLoop() {
                 }
             }
             store_isolated_endpoints_ = std::move(isolated);
+            if (by_id) {
+                store_isolated_segments_ = std::move(isolated_segments);
+            }
+        }
+        if (!added.empty() || !removed.empty()) {
+            // Edge log: entries are segment ids / endpoints / segment names as
+            // the exclusion set holds them, printed as-is for troubleshooting.
+            LOG(WARNING) << "event=store_isolation_view_changed added="
+                         << added.size() << " removed=" << removed.size()
+                         << " added_list="
+                         << FormatIsolationDiff(std::move(added))
+                         << " removed_list="
+                         << FormatIsolationDiff(std::move(removed));
         }
         if (!added.empty() || !removed.empty()) {
             // Edge log: entries are segment ids / endpoints / segment names as
@@ -17950,11 +18163,42 @@ ErrorCode MasterService::MaterializeCvmPartition(
         if (descriptor_error != ErrorCode::OK) return descriptor_error;
         segment_descriptors = &loaded_descriptors;
     }
+    // C09: a shared snapshot taken before this partition is materialized can
+    // already be stale — the endpoint's Store may have been replaced in
+    // between. Re-read the isolation view here so the first external access
+    // after takeover already refuses the old generation. Without this the
+    // materialized state would serve an isolated segment until the watch loop
+    // caught up.
+    std::unordered_map<std::string, IsolatedSegment> isolated_now;
+    if (cvm::StoreIsolationByIdEnabled()) {
+        std::vector<cvm::SegmentDescriptor> fresh;
+        ViewVersionId fresh_revision = 0;
+        if (cvm::EtcdViewStore::LoadAllSegmentDescriptors(
+                cluster_id_, fresh, fresh_revision) != ErrorCode::OK) {
+            // An observation failure must not open a partition on a stale
+            // view: retry on the next takeover pass instead.
+            return ErrorCode::ETCD_OPERATION_ERROR;
+        }
+        for (const auto& descriptor : fresh) {
+            if (!descriptor.isolated || descriptor.segment_id.empty()) continue;
+            isolated_now[descriptor.segment_id] = {descriptor.segment_id,
+                                                   descriptor.store_instance_id};
+        }
+        std::unique_lock<std::shared_mutex> invalid_lock(
+            invalid_endpoints_mutex_);
+        store_isolated_segments_ = isolated_now;
+    }
     // These descriptors are published by the registered-memory mount paths.
     // The medium is a placement tag, including wildcard and device locations.
     std::vector<StandbySegmentInfo> segments;
     segments.reserve(segment_descriptors->size());
     for (const auto& descriptor : *segment_descriptors) {
+        if (cvm::StoreIsolationByIdEnabled() &&
+            isolated_now.contains(descriptor.segment_id)) {
+            // Never materialize an isolated segment: it must not become
+            // readable or allocatable through this partition.
+            continue;
+        }
         segments.push_back({descriptor.segment_name, descriptor.te_endpoint,
                             descriptor.capacity, true, {}});
     }
