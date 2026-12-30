@@ -2727,7 +2727,11 @@ class MasterService {
     // segments/<seg_id> + 每 master 挂载记录 snapshot/<master_id>/segments/
     // <seg_id> 同步到 etcd，CvmHttpServer 据此聚合出 segment 视图。仅在 etcd
     // HA backend 下生效，其余场景为空操作。
-    void PublishSegmentOwnerForCvm(const Segment& segment);
+    //
+    // 返回 ErrorCode：发布失败（注册读失败 / 端点被其它代持有 / 描述符事务
+    // 被版本拒绝）时调用方不得开放该 segment 的分配（C03）。
+    ErrorCode PublishSegmentOwnerForCvm(const Segment& segment,
+                                        const UUID& mounting_client_id);
     void RemoveSegmentOwnerForCvm(const UUID& segment_id);
     // 方案一 A（代际替换）：worker 每次进程启动都以新 client_id 重挂段。
     // stale_evict_thread_ drain 时调用本方法（MountSegment 尾部经
@@ -3284,11 +3288,35 @@ class MasterService {
     // Client has successfully remounted them.
     std::unordered_set<std::string> invalid_replica_endpoints_;
     std::unordered_set<std::string> store_isolated_endpoints_;
+    // C09: the leader's isolation decisions, keyed by segment id. The flat set
+    // above can only express "this whole endpoint / name is gone", which is
+    // wrong as soon as a replacement Store reuses the endpoint: the healthy
+    // new generation would be excluded and the isolated old generation would
+    // be let back in. A single isolated segment is therefore always judged by
+    // its own id here, and the flat set keeps only the "no healthy managed
+    // segment left on this endpoint" fast path.
+    struct IsolatedSegment {
+        std::string segment_id;
+        std::string store_instance_id;
+    };
+    std::unordered_map<std::string, IsolatedSegment> store_isolated_segments_;
     // Guards invalid_replica_endpoints_. The read path (IsReplicaReadable, on
     // GetReplicaList) runs on many threads without snapshot_mutex_, while the
     // set is written during standby restore / remount / mount. A shared_mutex
     // lets concurrent readers proceed and serializes writers.
     mutable std::shared_mutex invalid_endpoints_mutex_;
+
+    // Builds the allocation exclusion context from the isolation / invalid
+    // views. Shared by the local and the inter-master allocation paths so a
+    // forwarded request can never widen what isolation excluded (C14).
+    struct AllocationExclusions {
+        std::set<std::string> names;
+        std::set<std::string> segment_ids;
+    };
+    AllocationExclusions BuildAllocationExclusions() const;
+    // Re-checks a freshly allocated replica against the isolation view. True
+    // while the replica may still be handed out.
+    bool IsAllocatedReplicaStillValid(const Replica& replica) const;
 
     // Keep DummyBufferAllocator alive after standby restore.
     // Key: transport_endpoint, Value: allocator.
@@ -3300,7 +3328,8 @@ class MasterService {
     ErrorCode ValidateStandbyRemountSegment(const Segment& segment) const;
 
     // True while the replica sits on an endpoint in
-    // invalid_replica_endpoints_. The read path asks only this, never the set.
+    // invalid_replica_endpoints_, or on a segment the leader isolated. The
+    // read path asks only this, never the sets.
     bool IsAwaitingRemount(const Replica& replica) const;
     bool TryGetReadableReplicaDescriptor(const Replica& replica,
                                          Replica::Descriptor& descriptor) const;

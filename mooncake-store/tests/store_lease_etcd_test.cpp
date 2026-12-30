@@ -205,6 +205,22 @@ class StoreLeaseEtcdTest : public ::testing::Test {
         fence_.master_id = kLeaderId;
         fence_.term = found->create_revision;
         fence_.fixed_partitions = true;
+
+        // C81: LeaderCompares also fences on the published leader key, so the
+        // fixture must publish one exactly as CvmController does. Without it
+        // every isolation transaction would be rejected as a stale leader.
+        const auto leader_key = cvm::CvmLeaderKey(ns_);
+        const auto leader_value =
+            cvm::CvmLeaderValue(kLeaderId, found->create_revision);
+        ASSERT_EQ(EtcdHelper::Put(leader_key.data(), leader_key.size(),
+                                  leader_value.data(), leader_value.size()),
+                  ErrorCode::OK);
+        std::string leader_raw;
+        EtcdRevisionId leader_mod = 0, leader_read = 0;
+        ASSERT_EQ(EtcdHelper::GetRevisioned(leader_key, false, leader_raw,
+                                            leader_mod, leader_read),
+                  ErrorCode::OK);
+        fence_.leader_revision = leader_mod;
     }
 
     void TearDown() override {
@@ -1010,6 +1026,181 @@ TEST_F(StoreLeaseEtcdTest, E18_RecoveryRefusesAllDownEvidence) {
     const auto after = LoadDescriptor(kSegment);
     ASSERT_TRUE(after.has_value());
     EXPECT_TRUE(after->isolated);
+}
+
+// ---------------------------------------------------------------------------
+// E19 (C02): a create-only registration never overwrites the current holder,
+// so revoking the late writer's lease cannot take the holder's key with it.
+
+TEST_F(StoreLeaseEtcdTest, E19_CreateOnlyRegistrationNeverOverwritesTheHolder) {
+    const auto holder_lease = GrantLease(60);
+    const auto late_lease = GrantLease(60);
+
+    EtcdRevisionId holder_mod = 0;
+    ASSERT_EQ(EtcdViewStore::CreateStoreRegistration(
+                  ns_, kEndpoint, kInstance, holder_lease, &holder_mod),
+              ErrorCode::OK);
+    ASSERT_GT(holder_mod, 0);
+
+    // A late registration from another incarnation is refused outright.
+    EXPECT_EQ(EtcdViewStore::CreateStoreRegistration(ns_, kEndpoint, kForeign,
+                                                     late_lease),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+
+    // The holder reads its own registration back, which is how a lost response
+    // is recognized as idempotent success rather than a conflict.
+    std::string holder;
+    EtcdRevisionId mod = 0;
+    ASSERT_EQ(
+        EtcdViewStore::GetStoreRegistration(ns_, kEndpoint, holder, mod),
+        ErrorCode::OK);
+    EXPECT_EQ(holder, kInstance);
+    EXPECT_EQ(mod, holder_mod);
+
+    // Revoking the late writer's lease leaves the holder's key in place.
+    ASSERT_EQ(EtcdHelper::RevokeLease(late_lease), ErrorCode::OK);
+    EXPECT_EQ(Registrations().count(kEndpoint), 1u);
+    EXPECT_EQ(Registrations().at(kEndpoint), kInstance);
+}
+
+// ---------------------------------------------------------------------------
+// E20 (C02 / C08): a lease swap is a CAS on the version the caller read, so a
+// late swap from a superseded generation cannot double-write the key.
+
+TEST_F(StoreLeaseEtcdTest, E20_LeaseSwapIsCasGuarded) {
+    const auto first_lease = GrantLease(60);
+    const auto second_lease = GrantLease(60);
+
+    EtcdRevisionId mod = 0;
+    ASSERT_EQ(EtcdViewStore::CreateStoreRegistration(
+                  ns_, kEndpoint, kInstance, first_lease, &mod),
+              ErrorCode::OK);
+    ASSERT_GT(mod, 0);
+
+    // The first swap wins and moves the key forward.
+    EtcdRevisionId swapped_mod = 0;
+    ASSERT_EQ(EtcdViewStore::CasStoreRegistrationLease(
+                  ns_, kEndpoint, kInstance, mod, second_lease, &swapped_mod),
+              ErrorCode::OK);
+    ASSERT_GT(swapped_mod, mod);
+
+    // A second swap carrying the stale version is rejected.
+    EXPECT_EQ(EtcdViewStore::CasStoreRegistrationLease(
+                  ns_, kEndpoint, kInstance, mod, first_lease),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+
+    // A swap that names another incarnation is rejected even at the current
+    // version.
+    EXPECT_EQ(EtcdViewStore::CasStoreRegistrationLease(
+                  ns_, kEndpoint, kForeign, swapped_mod, first_lease),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+
+    std::string holder;
+    EtcdRevisionId current = 0;
+    ASSERT_EQ(
+        EtcdViewStore::GetStoreRegistration(ns_, kEndpoint, holder, current),
+        ErrorCode::OK);
+    EXPECT_EQ(holder, kInstance);
+    EXPECT_EQ(current, swapped_mod);
+}
+
+// ---------------------------------------------------------------------------
+// E21 (C33): segment ids are variable-length strings, so "1-2" is a prefix of
+// "1-20" and "1-21". An exact delete removes only the target.
+
+TEST_F(StoreLeaseEtcdTest, E21_ExactDeleteKeepsNeighbouringSegmentIds) {
+    for (const char* id : {"1-2", "1-20", "1-21"}) {
+        ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                      ns_, ManagedDescriptor(id, kInstance)),
+                  ErrorCode::OK);
+    }
+    ASSERT_TRUE(LoadDescriptor("1-2").has_value());
+    ASSERT_TRUE(LoadDescriptor("1-20").has_value());
+    ASSERT_TRUE(LoadDescriptor("1-21").has_value());
+
+    ASSERT_EQ(EtcdViewStore::DeleteSegmentDescriptor(ns_, "1-2"), ErrorCode::OK);
+    EXPECT_FALSE(LoadDescriptor("1-2").has_value());
+    EXPECT_TRUE(LoadDescriptor("1-20").has_value());
+    EXPECT_TRUE(LoadDescriptor("1-21").has_value());
+}
+
+// ---------------------------------------------------------------------------
+// E22 (C33): a delete guarded by the ModRevision the caller judged is rejected
+// once the same key has been recreated.
+
+TEST_F(StoreLeaseEtcdTest, E22_LateDeleteIsRejectedAfterRecreate) {
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                  ns_, ManagedDescriptor(kSegment, kInstance)),
+              ErrorCode::OK);
+    const auto stale_mod = DescriptorRevision(kSegment);
+    ASSERT_GT(stale_mod, 0);
+
+    // The key is recreated (a remount rewrites it, bumping its ModRevision).
+    auto recreated = ManagedDescriptor(kSegment, kInstance);
+    recreated.used_bytes = 4096;
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(ns_, recreated),
+              ErrorCode::OK);
+    const auto fresh_mod = DescriptorRevision(kSegment);
+    ASSERT_GT(fresh_mod, stale_mod);
+
+    const auto key = cvm::SegmentNeutralEntityKey(ns_, kSegment);
+    EXPECT_EQ(EtcdViewStore::DeleteExactKeyIfMod(key, stale_mod),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+    EXPECT_TRUE(LoadDescriptor(kSegment).has_value());
+
+    EXPECT_EQ(EtcdViewStore::DeleteExactKeyIfMod(key, fresh_mod),
+              ErrorCode::OK);
+    EXPECT_FALSE(LoadDescriptor(kSegment).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// E23 (C81): a leader that lost the leader key cannot replay an isolation
+// flip, even while its member registration is still alive.
+
+TEST_F(StoreLeaseEtcdTest, E23_StaleLeaderCannotReplayIsolation) {
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(
+                  ns_, ManagedDescriptor(kSegment, kInstance)),
+              ErrorCode::OK);
+
+    // The registration is gone, so nothing but leadership stands between the
+    // stale leader and the write.
+    ASSERT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, true, fence_),
+              ErrorCode::OK);
+
+    // A new leader takes the key: the member registration of the old leader is
+    // untouched, only the leader key moved.
+    const auto leader_key = cvm::CvmLeaderKey(ns_);
+    const auto new_value = cvm::CvmLeaderValue("leader-2", fence_.term + 1);
+    ASSERT_EQ(EtcdHelper::Put(leader_key.data(), leader_key.size(),
+                              new_value.data(), new_value.size()),
+              ErrorCode::OK);
+
+    // The old leader replays both directions: both must fail.
+    EXPECT_EQ(EtcdViewStore::SetSegmentIsolation(ns_, kSegment, false, fence_),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+    auto after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_TRUE(after->isolated);
+
+    // A leader key that matches the fence again restores the write.
+    const auto restored = cvm::CvmLeaderValue(fence_.master_id, fence_.term);
+    ASSERT_EQ(EtcdHelper::Put(leader_key.data(), leader_key.size(),
+                              restored.data(), restored.size()),
+              ErrorCode::OK);
+    std::string leader_raw;
+    EtcdRevisionId leader_mod = 0, leader_read = 0;
+    ASSERT_EQ(EtcdHelper::GetRevisioned(leader_key, false, leader_raw,
+                                        leader_mod, leader_read),
+              ErrorCode::OK);
+    auto refreshed = fence_;
+    refreshed.leader_revision = leader_mod;
+    ASSERT_EQ(Register(kInstance, GrantLease(60)), ErrorCode::OK);
+    EXPECT_EQ(
+        EtcdViewStore::SetSegmentIsolation(ns_, kSegment, false, refreshed),
+        ErrorCode::OK);
+    after = LoadDescriptor(kSegment);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->isolated);
 }
 
 }  // namespace

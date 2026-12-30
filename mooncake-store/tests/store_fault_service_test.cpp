@@ -685,7 +685,17 @@ struct NamespaceGuard {
     }
 };
 
-TEST_F(StoreFaultServiceTest, U9_ClientStateNeverTouchesEtcd) {
+// U9 (C91): the *server-side* mount / ping / offboarding flow writes control
+// plane state only, and never publishes the client's session or liveness
+// state into etcd.
+//
+// Scope note: this case drives MasterService directly through a server-side
+// fixture, so it says nothing about what a real Client writes. A real Client
+// does register its transfer endpoint under stores/<endpoint> with its own
+// instance id as the value (Client::EnsureStoreRegistration) — that is the
+// intended identity binding, not a leak of liveness state. The etcd-level
+// contract of that key is covered by store_lease_etcd_test (E9, E19, E20).
+TEST_F(StoreFaultServiceTest, U9_ServerSideClientLivenessNeverTouchesEtcd) {
     static std::atomic<uint64_t> namespace_seq{0};
     const std::string ns = "store_fault_u9_" + std::to_string(::getpid()) +
                            "_" + std::to_string(namespace_seq.fetch_add(1));
@@ -705,6 +715,9 @@ TEST_F(StoreFaultServiceTest, U9_ClientStateNeverTouchesEtcd) {
 
     const UUID client_id = generate_uuid();
     const std::string client = UuidToString(client_id);
+    // The server-side flow must not publish the client's session / liveness
+    // state: no key or value carries the client UUID, and every key belongs to
+    // a control-plane family.
     const auto expect_no_client_state =
         [&](const std::vector<EtcdEntry>& entries, const char* when) {
             for (const auto& entry : entries) {
