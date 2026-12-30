@@ -249,14 +249,14 @@ ErrorCode PartitionOpLogReplica::Restore(
     if (stream_present_ && LoadCheckpoint(master_id, durable, min_checkpoint)) {
         return install_baseline(cursor_, "checkpoint");
     }
-    // A temporary remote error remains retryable without another baseline.
+    if (cold_error == ErrorCode::OK && cold_cursor.batch_id >= floor) {
+        return install_baseline(cold_cursor, "cold_start");
+    }
+    // A temporary remote error remains retryable without a trusted baseline.
     if (snapshot_error != ErrorCode::OK &&
         snapshot_error != ErrorCode::INCOMPLETE_OPLOG_CATCH_UP &&
         snapshot_error != ErrorCode::DESERIALIZE_FAIL) {
         return snapshot_error;
-    }
-    if (cold_error == ErrorCode::OK && cold_cursor.batch_id >= floor) {
-        return install_baseline(cold_cursor, "cold_start");
     }
     if (floor != 0) {
         history_lost_ = true;

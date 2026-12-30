@@ -49,9 +49,16 @@ constexpr auto kPartitionAssignmentsReconcileInterval =
 
 constexpr auto kPartitionHandoffWarningDelay = std::chrono::seconds(30);
 constexpr auto kLeaderProbeInterval = std::chrono::milliseconds(500);
+constexpr auto kRecoveryProbeInterval = std::chrono::milliseconds(100);
+constexpr auto kFastRecoveryWindow = std::chrono::seconds(2);
+constexpr size_t kStandbyRepairsPerTick = 28;
 constexpr auto kOwnerAbsenceConfirmation = std::chrono::seconds(1);
 constexpr auto kReadyPublicationRecheck = std::chrono::seconds(5);
 constexpr auto kRegistrationKeepaliveInterval = std::chrono::milliseconds(250);
+constexpr auto kRegistrationHeartbeatCheckInterval =
+    std::chrono::milliseconds(125);
+constexpr auto kRegistrationHeartbeatFenceGrace =
+    std::chrono::milliseconds(200);
 constexpr auto kElectionStartupDelay = std::chrono::seconds(3);
 constexpr auto kElectionAuditInterval = std::chrono::minutes(1);
 constexpr auto kRebalanceInflightTimeout = std::chrono::minutes(10);
@@ -67,6 +74,11 @@ EtcdHelper::TxnCompare RegistrationCompare(const std::string& ns,
             term > 0 ? CvmCompare::kCreateRevisionEquals
                      : CvmCompare::kKeyNotExists,
             {}, term};
+}
+
+std::string RegistrationHeartbeatKey(const std::string& ns,
+                                     const std::string& master_id) {
+    return CvmNamespaceRoot(ns) + "registration_heartbeats/" + master_id;
 }
 
 // A replay gap remains relevant across ordinary owner changes. A cold reset
@@ -678,7 +690,9 @@ void CvmController::PartitionAssignmentWatchCallback(
         return;
     }
     if (leaf == "ready" || leaf == "reshard_intent") {
-        self.leader_inputs_generation_.fetch_add(1);
+        if (leaf == "reshard_intent") {
+            self.leader_inputs_generation_.fetch_add(1);
+        }
         if (self.IsLeader()) self.NotifyRebalanceControlChanged();
 #ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
         if (leaf == "ready" && TestFailPoint::Armed("cvm_test_trace_layout_watch")) {
@@ -923,15 +937,28 @@ PartitionAssignmentsView CvmController::BuildPartitionAssignmentsView() {
 
 void CvmController::KeepaliveLoop() {
     const auto lease = lease_id_.load();
+    const auto registration = registration_revision_.load();
+    const auto& ns = config_.cluster_namespace;
+    const auto key = RegistrationHeartbeatKey(ns, config_.master_id);
+    const auto window = RegistrationSafetyWindowMs();
+    const auto value =
+        std::to_string(registration) + "|" + std::to_string(window);
+    const auto registration_compare =
+        RegistrationCompare(ns, config_.master_id, registration);
     while (running_.load() && lease == lease_id_.load()) {
         const auto started = std::chrono::steady_clock::now();
         const auto sent = SteadyNowMs();
-        const int64_t window = RegistrationSafetyWindowMs();
         const int64_t timeout_ms = std::clamp<int64_t>(
             window / 2, 1, kRegistrationKeepaliveInterval.count());
         if (EtcdHelper::KeepAliveOnce(lease, static_cast<int>(timeout_ms)) ==
                 ErrorCode::OK &&
+            (!layout_.fixed_partitions() ||
+             EtcdHelper::TxnCompareAndPut(
+                 {registration_compare}, {{key, value, false, lease}}, {},
+                 static_cast<int>(timeout_ms)) == ErrorCode::OK) &&
             lease == lease_id_.load()) {
+            // Lease renewal alone must not extend a serving window that a
+            // peer can expire based on the published heartbeat revision.
             last_keepalive_ok_ms_.store(sent);
         }
         std::this_thread::sleep_until(started + std::min(
@@ -1151,7 +1178,6 @@ ErrorCode CvmController::ReportPartitionReady(
                   << " registration_rev=" << registration;
         reported_partition_ready_.insert_or_assign(
             partition_id, ReadyPublication{value, check_after});
-        leader_inputs_generation_.fetch_add(1);
         NotifyRebalanceControlChanged();
     }
     return err;
@@ -1248,7 +1274,6 @@ ErrorCode CvmController::ReportAdoptedPartitionsReady(
                   << " assignment_rev=" << a.mod_revision
                   << " registration_rev=" << registration;
     }
-    leader_inputs_generation_.fetch_add(1);
     NotifyRebalanceControlChanged();
     return ErrorCode::OK;
 }
@@ -1519,13 +1544,39 @@ bool CvmController::ReconcileAssignments(
     for (const auto& intent : leader_intents_) {
         reshard_partitions.insert(intent.partition_id);
     }
+    std::map<uint32_t, std::string> readiness_by_partition;
+    if (layout_.fixed_partitions()) {
+        std::vector<uint32_t> partition_ids;
+        std::vector<std::string> keys;
+        for (const auto& a : assignments) {
+            if (a.state == static_cast<int32_t>(PartitionState::kMigrating)) {
+                partition_ids.push_back(a.partition_id);
+                keys.push_back(PartitionReadyKey(ns, a.partition_id));
+            }
+        }
+        RecoveryValues values;
+        if (!keys.empty() &&
+            EtcdViewStore::LoadExactValues(keys, values) != ErrorCode::OK) {
+            return false;
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto found = values.find(keys[i]);
+            if (found != values.end()) {
+                readiness_by_partition.emplace(partition_ids[i],
+                                               std::move(found->second.value));
+            }
+        }
+    } else if (EtcdViewStore::LoadPartitionReadiness(ns, readiness_by_partition,
+                                                     false) != ErrorCode::OK) {
+        return false;
+    }
     const auto ready = [&](const PartitionAssign& a, const std::string& id) {
         const auto term = live.find(id);
         if (term == live.end()) {
             return PartitionReadiness::kPending;
         }
-        const auto report = leader_readiness_.find(a.partition_id);
-        if (report == leader_readiness_.end() || a.mod_revision <= 0) {
+        const auto report = readiness_by_partition.find(a.partition_id);
+        if (report == readiness_by_partition.end() || a.mod_revision <= 0) {
             return PartitionReadiness::kPending;
         }
         const auto readiness = ClassifyPartitionReadiness(
@@ -1540,13 +1591,15 @@ bool CvmController::ReconcileAssignments(
         return readiness;
     };
     const auto readiness_compare = [&](const PartitionAssign& assignment) {
-        const auto report = leader_readiness_.find(assignment.partition_id);
+        const auto report =
+            readiness_by_partition.find(assignment.partition_id);
         return EtcdHelper::TxnCompare{
             PartitionReadyKey(ns, assignment.partition_id,
                               layout_.fixed_partitions()),
-            report == leader_readiness_.end() ? CvmCompare::kKeyNotExists
+            report == readiness_by_partition.end() ? CvmCompare::kKeyNotExists
                                               : CvmCompare::kValueEquals,
-            report == leader_readiness_.end() ? std::string{} : report->second};
+            report == readiness_by_partition.end() ? std::string{}
+                                                   : report->second};
     };
     const auto record_takeover = [&](const PartitionAssign& next,
                                      const std::string& previous_owner,
@@ -1569,7 +1622,6 @@ bool CvmController::ReconcileAssignments(
                              : now - since->second)
                          .count();
         ++owner_load[next.primary_id];
-        leader_inputs_generation_.fetch_add(1);
         if (since != dead_primary_since_.end()) dead_primary_since_.erase(since);
         next_snapshot_check_[next.partition_id] = now;
     };
@@ -1579,7 +1631,8 @@ bool CvmController::ReconcileAssignments(
         using Update = EtcdViewStore::PartitionRecoveryUpdate;
         bool committed = false;
         const auto submit = [&](const auto& self, std::span<const Update> batch) -> void {
-            auto result = EtcdViewStore::CASPartitionRecoveryBatch(ns, batch, fence);
+            auto result =
+                EtcdViewStore::CASPartitionRecoveryBatch(ns, batch, fence, members);
             if (batch.size() > 1 &&
                 (result == ErrorCode::STALE_ROUTE ||
                  result == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED)) {
@@ -2252,7 +2305,7 @@ bool CvmController::ReconcileAssignments(
                                ? std::min<size_t>(standby_repairs.size(), 2)
                                : layout_.fixed_partitions()
                                ? std::min(standby_repairs.size(),
-                                          EtcdViewStore::kPartitionRecoveryBatchSize)
+                                          kStandbyRepairsPerTick)
                                : standby_repairs.size();
         // A standby-only repair burst must yield to incoming Ready reports.
         for (const auto& [assignment, backups] :
@@ -2416,7 +2469,6 @@ bool CvmController::RefreshLeaderInputs() {
     RebalanceControl control;
     std::string raw;
     std::vector<ReshardIntent> intents;
-    std::map<uint32_t, std::string> readiness;
     const auto control_err = EtcdViewStore::LoadRebalanceControl(
         ns, control, raw, layout_.fixed_partitions());
     auto err = control_err;
@@ -2425,11 +2477,6 @@ bool CvmController::RefreshLeaderInputs() {
         stage = "reshard_intents";
         err = EtcdViewStore::LoadAllReshardIntents(ns, intents, revision,
                                                    layout_.fixed_partitions());
-    }
-    if (err == ErrorCode::OK) {
-        stage = "partition_readiness";
-        err = EtcdViewStore::LoadPartitionReadiness(ns, readiness,
-                                                    layout_.fixed_partitions());
     }
     if (err != ErrorCode::OK) {
         ++leader_inputs_failures_;
@@ -2457,7 +2504,6 @@ bool CvmController::RefreshLeaderInputs() {
     leader_control_raw_ = std::move(raw);
     leader_control_absent_ = control_err == ErrorCode::ETCD_KEY_NOT_EXIST;
     leader_intents_ = std::move(intents);
-    leader_readiness_ = std::move(readiness);
     applied_leader_inputs_generation_ = generation;
     next_leader_inputs_refresh_ = now + config_.sync_interval;
     return true;
@@ -2492,9 +2538,79 @@ bool CvmController::CanServe() const {
     return running_.load() && !IsSelfFenced();
 }
 
+void CvmController::FenceExpiredRegistrations(
+    std::map<std::string, RegistrationHeartbeatObservation>& observed) {
+    std::vector<MasterRegistration> members;
+    if (!LoadOrderedMembers(members)) return;
+    const auto& ns = config_.cluster_namespace;
+    std::vector<std::string> keys;
+    for (const auto& member : members) {
+        keys.push_back(RegistrationHeartbeatKey(ns, member.master_id));
+    }
+    RecoveryValues heartbeats;
+    if (EtcdViewStore::LoadExactValues(keys, heartbeats) != ErrorCode::OK) {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto own_registration = registration_revision_.load();
+    std::map<std::string, RegistrationHeartbeatObservation> next;
+    for (size_t i = 0; i < members.size(); ++i) {
+        const auto& member = members[i];
+        if (member.master_id == config_.master_id) continue;
+        const auto heartbeat = heartbeats.find(keys[i]);
+        if (heartbeat == heartbeats.end()) continue;
+        const auto& [value, revision] = heartbeat->second;
+        const auto prefix = std::to_string(member.create_revision) + "|";
+        if (!value.starts_with(prefix)) continue;
+        int64_t window_ms = 0;
+        const auto* end = value.data() + value.size();
+        const auto parsed =
+            std::from_chars(value.data() + prefix.size(), end, window_ms);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || window_ms <= 0) {
+            continue;
+        }
+
+        const auto previous = observed.find(member.master_id);
+        const auto since =
+            previous != observed.end() && previous->second.revision == revision
+                ? previous->second.since
+                : now;
+        next.emplace(member.master_id,
+                     RegistrationHeartbeatObservation{revision, since});
+        const auto age =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - since);
+        if (age - kRegistrationHeartbeatFenceGrace <
+                std::chrono::milliseconds(window_ms) ||
+            !CanServe()) {
+            continue;
+        }
+        // Compare both the heartbeat and the registration. The owner could
+        // renew or re-register after the last observation. Managed admissions
+        // remain under watchdog control.
+        const auto result = EtcdHelper::TxnCompareAndPut(
+            {RegistrationCompare(ns, config_.master_id, own_registration),
+             RegistrationCompare(ns, member.master_id, member.create_revision),
+             {keys[i], CvmCompare::kModRevisionEquals, {}, revision},
+             {watchdog::AdmissionKey(ns, member.master_id),
+              CvmCompare::kKeyNotExists}},
+            {}, {MasterRegistrationKey(ns, member.master_id)},
+            static_cast<int>(kRegistrationHeartbeatCheckInterval.count()));
+        if (result == ErrorCode::OK) {
+            LOG(WARNING) << "event=submaster_registration_heartbeat_expired"
+                         << " namespace=" << ns << " master=" << member.master_id
+                         << " registration_revision=" << member.create_revision
+                         << " heartbeat_revision=" << revision;
+            next.erase(member.master_id);
+        }
+    }
+    observed.swap(next);
+}
+
 void CvmController::HealthLoop() {
     const auto key =
         MasterRegistrationKey(config_.cluster_namespace, config_.master_id);
+    std::map<std::string, RegistrationHeartbeatObservation> observed;
     while (running_.load()) {
         const bool etcd_down = GetMillisSinceLastKeepalive() >= RegistrationSafetyWindowMs() &&
                                !EtcdHelper::ProbeQuorum(key, 500);
@@ -2517,7 +2633,13 @@ void CvmController::HealthLoop() {
             : !registration_reconciled_.load() ? Readiness::kReconciling
             : Readiness::kReady;
         watchdog::HealthSocket::ReportCvmReadiness(readiness);
-        std::this_thread::sleep_for(kLeaderProbeInterval);
+        if (observe_registration_heartbeats_.load() && CanServe()) {
+            FenceExpiredRegistrations(observed);
+            std::this_thread::sleep_for(kRegistrationHeartbeatCheckInterval);
+        } else {
+            observed.clear();
+            std::this_thread::sleep_for(kLeaderProbeInterval);
+        }
     }
     watchdog::HealthSocket::ReportCvmReadiness(watchdog::CvmReadiness::kStarting);
 }
@@ -3499,8 +3621,10 @@ void CvmController::ScheduleSnapshots(
 void CvmController::PruneLoop() {
     using Clock = std::chrono::steady_clock;
     using Work = std::pair<Clock::time_point, uint32_t>;
-    constexpr auto kChunkInterval = std::chrono::milliseconds(200);
+    constexpr auto kRoundInterval = std::chrono::milliseconds(200);
+    constexpr auto kRoundWorkBudget = std::chrono::milliseconds(25);
     constexpr auto kIdleInterval = std::chrono::seconds(60);
+    constexpr size_t kPartitionsPerRound = 8;
     constexpr uint64_t kBatchesPerChunk = 10;
     const auto& ns = config_.cluster_namespace;
     std::array<uint64_t, kPartitionCount> backlog_by_partition{};
@@ -3594,11 +3718,6 @@ void CvmController::PruneLoop() {
     };
 
     std::priority_queue<Work, std::vector<Work>, std::greater<Work>> pending;
-    const auto now = Clock::now();
-    for (uint32_t partition_id = 0; partition_id < kPartitionCount;
-         ++partition_id) {
-        pending.emplace(now, partition_id);
-    }
     while (running_.load()) {
         const auto fence = WriteFence();
         const auto term = IsSelfFenced() ? 0 : fence.term;
@@ -3607,19 +3726,33 @@ void CvmController::PruneLoop() {
             backlog_by_partition.fill(0);
             backlog = 0;
             publish_backlog();
+            if (term > 0) {
+                // Discover work immediately on a new term, even if this
+                // controller previously marked these partitions idle.
+                pending = {};
+                const auto due = Clock::now();
+                for (uint32_t id = 0; id < kPartitionCount; ++id) {
+                    pending.emplace(due, id);
+                }
+            }
         }
-        if (term > 0 && !etcd_unavailable_.load() &&
-            pending.top().first <= Clock::now()) {
+        const auto started = Clock::now();
+        for (size_t i = 0;
+             i < kPartitionsPerRound && term > 0 && running_.load() &&
+             !IsSelfFenced() && !etcd_unavailable_.load() &&
+             pending.top().first <= Clock::now() &&
+             Clock::now() < started + kRoundWorkBudget;
+             ++i) {
             const auto partition_id = pending.top().second;
             pending.pop();
             const bool more = prune(partition_id, fence);
             pending.emplace(
-                Clock::now() + (more ? kChunkInterval : kIdleInterval),
+                Clock::now() + (more ? kRoundInterval : kIdleInterval),
                 partition_id);
         }
         std::unique_lock<std::mutex> lock(prune_mutex_);
-        prune_cv_.wait_for(lock, kChunkInterval,
-                           [this] { return !running_.load(); });
+        prune_cv_.wait_until(lock, started + kRoundInterval,
+                             [this] { return !running_.load(); });
     }
     backlog = 0;
     publish_backlog();
@@ -3747,7 +3880,11 @@ void CvmController::LeaderTick(
                                  std::chrono::seconds(5);
     }
     if (ReconcileAssignments(members)) {
-        leader_inputs_generation_.fetch_add(1);
+        if (!leader_intents_.empty()) {
+            // Assignment transitions may consume cached reshard intents.
+            // Ready and membership churn need no full intent scan.
+            leader_inputs_generation_.fetch_add(1);
+        }
         // Resolve the new migration budget before the next scheduling tick.
         leader_ring_refresh_pending_ = true;
         return;
@@ -3816,6 +3953,14 @@ void CvmController::LeaderLoop() {
                            value == CvmLeaderValue(m.master_id,
                                                    m.create_revision);
                 });
+            const auto successor =
+                std::find_if(members.begin(), members.end(), [&](const auto& m) {
+                    return elected == members.end() ||
+                           m.master_id != elected->master_id;
+                });
+            observe_registration_heartbeats_.store(
+                layout_.fixed_partitions() && elected != members.end() &&
+                (elected == self || successor == self) && self != members.end());
             if (elected != members.end()) {
                 if (RefreshLeadership(&*elected, key_revision)) {
                     (void)TestFailPoint::Wait("cvm_watchdog_control_loop");
@@ -3849,6 +3994,7 @@ void CvmController::LeaderLoop() {
                 }
             }
         } else {
+            observe_registration_heartbeats_.store(false);
             RefreshLeadership(nullptr, 0);
             replay_workers_.clear();
         }
@@ -3856,6 +4002,23 @@ void CvmController::LeaderLoop() {
         auto wake_at = std::chrono::steady_clock::now() +
                        (retry ? kLeaderProbeInterval : kElectionAuditInterval);
         if (leader) {
+            // Watches drive recovery. Poll briefly at a faster cadence if a
+            // new handoff is waiting for replay or Ready to become visible.
+            const bool recovering =
+                std::any_of(pending_handoffs_.begin(), pending_handoffs_.end(),
+                            [&](const auto& item) {
+                                return tick_started - item.second.since <
+                                       kFastRecoveryWindow;
+                            }) ||
+                std::any_of(dead_primary_since_.begin(),
+                            dead_primary_since_.end(), [&](const auto& item) {
+                                return tick_started - item.second <
+                                       kFastRecoveryWindow;
+                            });
+            if (recovering) {
+                wake_at = std::min(wake_at, std::chrono::steady_clock::now() +
+                                                kRecoveryProbeInterval);
+            }
             // A confirmation that became due during this pass also needs
             // another pass. Past deadlines for a lagging standby should not
             // keep the leader loop running continuously.

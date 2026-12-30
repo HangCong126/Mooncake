@@ -147,7 +147,8 @@ class EtcdHelper {
     static ErrorCode TxnCompareAndPut(const std::vector<TxnCompare>& compares,
                                       const std::vector<TxnPut>& puts,
                                       const std::vector<std::string>&
-                                          delete_keys = {});
+                                          delete_keys = {},
+                                      int timeout_ms = 5000);
 
     /*
      * @brief Grant a lease from the etcd.

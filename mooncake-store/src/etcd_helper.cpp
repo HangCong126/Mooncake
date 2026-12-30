@@ -336,8 +336,9 @@ ErrorCode EtcdHelper::BatchPutWithLease(const std::vector<std::string>& keys,
 
 ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
                                        const std::vector<TxnPut>& puts,
-                                       const std::vector<std::string>&
-                                           delete_keys) {
+                                       const std::vector<std::string>& delete_keys,
+                                       int timeout_ms) {
+    if (timeout_ms <= 0) return ErrorCode::INVALID_PARAMS;
     std::vector<char*> compare_keys;
     std::vector<int> compare_key_sizes;
     std::vector<int> compare_kinds;
@@ -399,7 +400,7 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
         put_keys.data(), put_key_sizes.data(), put_values.data(),
         put_value_sizes.data(), put_preserve_leases.data(), put_leases.data(),
         static_cast<int>(puts.size()), deletes.data(), delete_sizes.data(),
-        static_cast<int>(delete_keys.size()), &err_msg);
+        static_cast<int>(delete_keys.size()), timeout_ms, &err_msg);
     if (ret == -2) {
         if (err_msg != nullptr) {
             free(err_msg);
@@ -1009,11 +1010,12 @@ ErrorCode EtcdHelper::Create(const char* key, const size_t key_size,
 
 ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
                                        const std::vector<TxnPut>& puts,
-                                       const std::vector<std::string>&
-                                           delete_keys) {
+                                       const std::vector<std::string>& delete_keys,
+                                       int timeout_ms) {
     (void)compares;
     (void)puts;
     (void)delete_keys;
+    (void)timeout_ms;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }

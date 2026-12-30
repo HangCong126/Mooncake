@@ -1099,7 +1099,8 @@ ErrorCode StorePartitionRoutes(
     std::vector<EtcdHelper::TxnCompare> compares,
     std::vector<EtcdHelper::TxnPut> puts,
     const std::vector<std::string>& delete_keys, const CvmWriteFence& fence,
-    bool enforce_recovery_budget = false) {
+    bool enforce_recovery_budget = false,
+    std::span<const MasterRegistration> known_members = {}) {
     if (fence.master_id.empty() || fence.term <= 0) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -1115,7 +1116,8 @@ ErrorCode StorePartitionRoutes(
     auto err =
         EtcdHelper::GetRevisioned(key, false, raw, mod_revision, read_revision);
     RouteTable table;
-    std::vector<MasterRegistration> members;
+    std::vector<MasterRegistration> members(known_members.begin(),
+                                            known_members.end());
     if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
         if (fence.fixed_partitions) return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         PartitionLayout meta;
@@ -1189,7 +1191,8 @@ ErrorCode StorePartitionRoutes(
 ErrorCode AppendPartitionAssignment(const std::string& ns,
                                     const PartitionAssign& assignment,
                                     const CvmWriteFence& fence,
-                                    std::vector<EtcdHelper::TxnPut>& puts) {
+                                    std::vector<EtcdHelper::TxnPut>& puts,
+                                    bool write_oplog_fence = true) {
     std::string value;
     const auto err = EtcdViewStore::SerializePartitionAssign(
         assignment, value, fence.fixed_partitions);
@@ -1199,8 +1202,11 @@ ErrorCode AppendPartitionAssignment(const std::string& ns,
     puts.push_back(
         {AssignmentKey(ns, assignment.partition_id, fence.fixed_partitions),
          std::move(value)});
-    puts.push_back({PartitionOpLogFenceKey(ns, assignment.partition_id),
-                    PartitionOpLogFenceValue(assignment.primary_id, assignment.epoch)});
+    if (write_oplog_fence) {
+        puts.push_back({PartitionOpLogFenceKey(ns, assignment.partition_id),
+                        PartitionOpLogFenceValue(assignment.primary_id,
+                                                 assignment.epoch)});
+    }
     return ErrorCode::OK;
 }
 
@@ -1425,7 +1431,7 @@ ErrorCode EtcdViewStore::CASSwitchPartitionOwner(
 
 ErrorCode EtcdViewStore::CASPartitionRecoveryBatch(
     const std::string& ns, std::span<const PartitionRecoveryUpdate> updates,
-    const CvmWriteFence& fence) {
+    const CvmWriteFence& fence, std::span<const MasterRegistration> members) {
     if (updates.empty() || updates.size() > kPartitionRecoveryBatchSize) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -1456,17 +1462,30 @@ ErrorCode EtcdViewStore::CASPartitionRecoveryBatch(
         compares.push_back(
             {AssignmentKey(ns, id, fence.fixed_partitions),
              EtcdHelper::TxnCompareKind::kModRevisionEquals, {}, assignment.mod_revision});
-        const auto err = AppendPartitionAssignment(ns, assignment, fence, puts);
+        const bool stable = assignment.state ==
+                            static_cast<int32_t>(PartitionState::kStable);
+        if (stable) {
+            // Ready already refers to this owner and epoch. Check the current
+            // fence without rewriting it when publishing the stable route.
+            compares.push_back(
+                {PartitionOpLogFenceKey(ns, id), Compare::kValueEquals,
+                 PartitionOpLogFenceValue(assignment.primary_id, assignment.epoch)});
+            // A Ready from before adoption cannot match the new assignment
+            // revision. Consume the report when finalizing the handoff.
+            deletes.push_back(PartitionReadyKey(ns, id, fence.fixed_partitions));
+        }
+        const auto err =
+            AppendPartitionAssignment(ns, assignment, fence, puts, !stable);
         if (err != ErrorCode::OK) {
             return err;
         }
         routes.push_back({assignment, nullptr});
         deletes.push_back(ReshardIntentKey(ns, id));
-        deletes.push_back(PartitionReadyKey(ns, id, fence.fixed_partitions));
     }
     const auto err = StorePartitionRoutes(ns, routes, std::move(compares),
                                           std::move(puts), deletes, fence,
-                                          /*enforce_recovery_budget=*/true);
+                                          /*enforce_recovery_budget=*/true,
+                                          members);
     return err == ErrorCode::ETCD_TRANSACTION_FAIL ? ErrorCode::STALE_ROUTE : err;
 }
 

@@ -511,7 +511,7 @@ DEFINE_uint32(oplog_batch_max_entries, 1024,
               "Maximum entries in one persisted OpLog batch.");
 DEFINE_uint32(oplog_max_pending_entries, 0,
               "Waiting entry limit before sealing an OpLog batch. Zero uses "
-              "the batch entry limit.");
+              "256 in SubMaster mode and the batch entry limit otherwise.");
 DEFINE_uint32(batch_oplog_retry_timeout_sec, 180,
               "Maximum time to retry transient batch OpLog standby errors.");
 

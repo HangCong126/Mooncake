@@ -75,6 +75,7 @@
 #include "cvm/cvm_keys.h"
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
+#include "cvm/store_ub_health.h"
 #include "etcd_helper.h"
 #include "master_client.h"
 #include "submaster/submaster_test_base.h"
@@ -658,6 +659,82 @@ TEST_F(SubmasterStoreFaultSingleMasterTest,
     ASSERT_FALSE(healed.empty()) << "the segment still refuses writes";
     EXPECT_EQ(GetFrom(store->client, healed),
               std::optional<std::string>("healed"));
+}
+
+// ---------------------------------------------------------------------------
+// Inject port reports for a TCP Store to exercise CVM and allocation without
+// requiring a UB device. The Store keeps renewing its original lease.
+TEST_F(SubmasterStoreFaultSingleMasterTest,
+       LiveStoreIsIsolatedAndRecoveredByUbHealth) {
+    const auto store = StartStore();
+    ASSERT_TRUE(store.has_value()) << clientError();
+    ASSERT_TRUE(store->descriptor.store_lease_managed);
+    const auto& endpoint = store->descriptor.te_endpoint;
+    const auto& instance = store->descriptor.store_instance_id;
+    ASSERT_FALSE(instance.empty());
+    const auto registration_revision = RegistrationRevision(endpoint);
+    ASSERT_GT(registration_revision, 0);
+    ASSERT_TRUE(WaitRegistration(endpoint, instance, kLeaderScanTimeoutMs));
+
+    constexpr int kOwner = 0;
+    const auto key = KeyOwnedBy(kOwner);
+    ASSERT_FALSE(key.empty());
+    const auto partition_id = PartitionOf(key);
+    const auto before = LoadPartition(partition_id);
+    ASSERT_TRUE(before.has_value());
+    ASSERT_EQ(PutOn(store->client, key, "before-ub-fault"), ErrorCode::OK);
+    ASSERT_EQ(GetFrom(store->client, key),
+              std::optional<std::string>("before-ub-fault"));
+
+    const auto health_key = cvm::StoreUbHealthKey(cluster().ns(), endpoint);
+    const auto publish = [&](std::string_view first, uint64_t generation) {
+        cvm::StoreUbHealthReport report;
+        report.store_instance_id = instance;
+        report.ports_generation = generation;
+        report.ports = {{"00001", 0, std::string(first)},
+                        {"00001", 1, std::string(cvm::kUbPortStateDegraded)}};
+        report.ports_total = static_cast<uint32_t>(report.ports.size());
+        std::string value;
+        ASSERT_TRUE(cvm::SerializeStoreUbHealthReport(report, value));
+        ASSERT_EQ(EtcdHelper::Put(health_key.data(), health_key.size(),
+                                  value.data(), value.size()),
+                  ErrorCode::OK);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(publish(cvm::kUbPortStateDown, 1));
+    ASSERT_TRUE(WaitIsolatedById(store->descriptor.segment_id, true,
+                                 kLeaderScanTimeoutMs));
+    EXPECT_TRUE(WaitWriteRefused(store->client, kOwner, kConvergenceTimeoutMs));
+    EXPECT_EQ(RegistrationRevision(endpoint), registration_revision);
+    EXPECT_TRUE(cluster().MasterLogContains(kOwner, "reason=ub_all_ports_down"));
+
+    MasterClient reader(generate_uuid());
+    ASSERT_EQ(reader.Connect(MasterId(kOwner)), ErrorCode::OK);
+    EXPECT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            const auto replicas = reader.GetReplicaList(key);
+            return !replicas && replicas.error() == ErrorCode::REPLICA_IS_NOT_READY;
+        },
+        kConvergenceTimeoutMs));
+
+    ASSERT_NO_FATAL_FAILURE(publish(cvm::kUbPortStateUp, 2));
+    ASSERT_TRUE(WaitIsolatedById(store->descriptor.segment_id, false,
+                                 kLeaderScanTimeoutMs));
+    const auto fresh =
+        WaitWriteAccepted(store->client, kOwner, "after-ub-recovery",
+                          kConvergenceTimeoutMs);
+    ASSERT_FALSE(fresh.empty());
+    EXPECT_EQ(GetFrom(store->client, key),
+              std::optional<std::string>("before-ub-fault"));
+    EXPECT_EQ(GetFrom(store->client, fresh),
+              std::optional<std::string>("after-ub-recovery"));
+    EXPECT_EQ(RegistrationRevision(endpoint), registration_revision);
+    EXPECT_TRUE(cluster().MasterLogContains(kOwner, "reason=ub_healthy"));
+
+    const auto after = LoadPartition(partition_id);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->primary_id, before->primary_id);
+    EXPECT_EQ(after->epoch, before->epoch);
 }
 
 // ---------------------------------------------------------------------------

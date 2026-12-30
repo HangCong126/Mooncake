@@ -48,6 +48,13 @@ inline std::string PartitionOpLogSourceId(uint32_t partition_id) {
     return "p/" + std::to_string(partition_id);
 }
 
+// Keep notifications separate from the potentially large log records so
+// one watch per SubMaster can follow all partition commits cheaply.
+inline std::string PartitionOpLogNotificationPrefix(
+    const std::string& cluster_id) {
+    return "/oplog/" + cluster_id + "/notifications/";
+}
+
 // The submaster source identifies a partition independently of its owner.
 // An empty source keeps the single-master layout:
 //   /oplog/<cluster_id>/durable_prefix

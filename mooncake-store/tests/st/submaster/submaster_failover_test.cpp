@@ -25,9 +25,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iostream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,6 +72,16 @@ class SubmasterColdFailoverTest : public SubmasterFailoverTest {
         // Exercise the full cold-install grace within the test deadline.
         opts.masterFlags["put_start_discard_timeout_sec"] = "2";
         opts.masterFlags["put_start_release_timeout_sec"] = "5";
+    }
+};
+
+class SubmasterColdStartOptOutTest : public SubmasterFailoverTest {
+   protected:
+    void ConfigureCluster(SubmasterClusterOptions& opts) override {
+        opts.masterEnvs.assign(opts.numMasters,
+                               {{"MC_STANDBY_MUTUAL_PAIRING", "0"},
+                                {"MOONCAKE_SUBMASTER_ALLOW_COLD_START", ""}});
+        opts.masterFlags["enable_oplog_snapshot"] = "false";
     }
 };
 
@@ -243,6 +255,79 @@ TEST_F(SubmasterFailoverTest, WarmTakeoverPreservesData) {
     EXPECT_TRUE(WaitGetEquals(next_key, "after-takeover"));
     EXPECT_TRUE(WaitGetEquals(key, value));
 }
+
+class SubmasterWarmWriteRecoveryTest
+    : public SubmasterFailoverTest,
+      public testing::WithParamInterface<bool> {};
+
+TEST_P(SubmasterWarmWriteRecoveryTest, WritesResumeWithinThreeSeconds) {
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    const int leader = FindCvmLeader(cluster());
+    ASSERT_GE(leader, 0);
+    const auto layout = LoadPartitions();
+    const auto partition = std::find_if(
+        layout.rbegin(), layout.rend(), [&](const auto& assignment) {
+            const auto primary = MasterIndexOf(assignment.primary_id);
+            return primary >= 0 && (primary == leader) == GetParam() &&
+                   assignment.state == kStable &&
+                   assignment.standby_ids.size() == 1;
+        });
+    ASSERT_NE(partition, layout.rend());
+    const auto id = partition->partition_id;
+    const auto& standby = partition->standby_ids.front();
+    const auto store = AddWriteStore("default", standby);
+    ASSERT_TRUE(store.has_value()) << clientError();
+    const auto before = NewKeyOnPartition(id);
+    ASSERT_FALSE(before.empty());
+    ASSERT_EQ(Put(before, "before-crash"), ErrorCode::OK);
+    ASSERT_TRUE(WaitStandbyCaughtUp(id));
+
+    // Generate distinct keys before the fault so each attempt is a fresh Put.
+    std::vector<std::string> keys;
+    for (int i = 0; i < 160; ++i) {
+        keys.push_back(NewKeyOnPartition(id));
+        ASSERT_FALSE(keys.back().empty());
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto killed_at = Clock::now();
+    cluster().KillMaster(MasterIndexOf(partition->primary_id));
+    std::optional<Clock::time_point> detected_at;
+    ErrorCode result = ErrorCode::RPC_FAIL;
+    size_t attempt = 0;
+    do {
+        result = PutOnSegment(keys[attempt++], "after-crash", store->segment);
+        if (result == ErrorCode::OK) break;
+        if (!detected_at) detected_at = Clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    } while (attempt < keys.size() &&
+             Clock::now() < *detected_at + std::chrono::seconds(3));
+    const auto finished_at = Clock::now();
+    ASSERT_TRUE(detected_at.has_value());
+    const auto recovery_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(finished_at -
+                                                              *detected_at);
+    const auto fault_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        finished_at - killed_at);
+    std::cout << "partition=" << id << " attempts=" << attempt
+              << " detection_to_write_ms=" << recovery_ms.count()
+              << " kill_to_write_ms=" << fault_ms.count() << std::endl;
+    ASSERT_EQ(result, ErrorCode::OK) << DescribePartition(id);
+    EXPECT_LT(recovery_ms, std::chrono::seconds(3));
+    const auto after = LoadPartition(id);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->primary_id, standby);
+    EXPECT_EQ(after->epoch, partition->epoch + 1);
+    EXPECT_EQ(after->cold_epoch, partition->cold_epoch);
+    EXPECT_EQ(after->state, kStable);
+    EXPECT_TRUE(WaitGetEquals(keys[attempt - 1], "after-crash"));
+    EXPECT_TRUE(WaitGetEquals(before, "before-crash"));
+}
+
+INSTANTIATE_TEST_SUITE_P(FailedOwner, SubmasterWarmWriteRecoveryTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "CvmLeader" : "CvmFollower";
+                         });
 
 TEST_P(SubmasterLaggingStandbyTest, TakeoverUsesStandbyReplayState) {
     ASSERT_TRUE(EnsureClient()) << clientError();
@@ -1215,9 +1300,8 @@ INSTANTIATE_TEST_SUITE_P(
         return info.param ? "AfterTransaction" : "BeforeTransaction";
     });
 
-// TC-D07. Hold a physically packed transaction with both partitions, switch
-// only one fence, and let the writer split out the stale entry and retry.
-TEST_F(SubmasterOpLogFailpointTest, MixedBatchDropsOnlyTheOldPartitionFence) {
+// Keep the old owner's transaction blocked while a disjoint stream commits.
+TEST_F(SubmasterOpLogFailpointTest, StalledPartitionDoesNotBlockHealthyStream) {
 #ifndef MOONCAKE_ENABLE_TEST_FAILPOINTS
     GTEST_SKIP() << "requires MOONCAKE_ENABLE_TEST_FAILPOINTS";
 #else
@@ -1236,9 +1320,7 @@ TEST_F(SubmasterOpLogFailpointTest, MixedBatchDropsOnlyTheOldPartitionFence) {
         });
     ASSERT_NE(peer, assignments.end());
     const auto healthy = NewKeyOnPartition(peer->partition_id);
-    const auto blocker = NewKeyOnPartition(peer->partition_id);
     ASSERT_FALSE(healthy.empty());
-    ASSERT_FALSE(blocker.empty());
     ASSERT_EQ(Put(old, "must-survive"), ErrorCode::OK);
     ASSERT_EQ(Put(healthy, "must-be-removed"), ErrorCode::OK);
     ASSERT_TRUE(WaitStandbyCaughtUp(partition));
@@ -1249,22 +1331,29 @@ TEST_F(SubmasterOpLogFailpointTest, MixedBatchDropsOnlyTheOldPartitionFence) {
     ASSERT_TRUE(healthy_batch);
     const int owner = MasterIndexOf(before->primary_id);
     ASSERT_GE(owner, 0);
-    TestFailpoint head(FailpointDirectory(owner), "batch_before_txn");
-    TestFailpoint mixed(FailpointDirectory(owner), "partition_oplog_mixed_before_txn");
-    ASSERT_TRUE(head.Arm());
-    ASSERT_EQ(Put(blocker, "head-of-writer-queue"), ErrorCode::OK);
-    ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return head.Hit(); },
-                                                kDefaultWaitMs));
+    TestFailpoint blocked(FailpointDirectory(owner),
+                          "partition_oplog_before_txn_" + std::to_string(partition));
+    ASSERT_TRUE(blocked.Arm());
     MasterClient rpc(generate_uuid());
     ST_ASSERT_OK(rpc.Connect(before->primary_id));
-    const auto results = rpc.BatchRemove({old, healthy}, true);
-    ASSERT_EQ(results.size(), 2u);
-    ASSERT_TRUE(results[0]);
-    ASSERT_TRUE(results[1]);
-    ASSERT_TRUE(mixed.Arm());
-    ASSERT_TRUE(head.Release());
-    ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return mixed.Hit(); },
+    const auto old_result = rpc.BatchRemove({old}, true);
+    ASSERT_EQ(old_result.size(), 1u);
+    ASSERT_TRUE(old_result[0]);
+    ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return blocked.Hit(); },
                                                 kDefaultWaitMs));
+    TestFailpoint drop_response(FailpointDirectory(owner),
+                               "partition_oplog_drop_txn_response_" +
+                                   std::to_string(peer->partition_id));
+    ASSERT_TRUE(drop_response.Arm());
+    const auto healthy_result = rpc.BatchRemove({healthy}, true);
+    ASSERT_EQ(healthy_result.size(), 1u);
+    ASSERT_TRUE(healthy_result[0]);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return drop_response.Hit(); }, kDefaultWaitMs));
+    EXPECT_EQ(DurableBatchId(peer->partition_id), *healthy_batch + 1);
+    ASSERT_TRUE(drop_response.Release());
+    ASSERT_TRUE(WaitStandbyCaughtUp(peer->partition_id));
+    EXPECT_EQ(DurableBatchId(partition), original_batch);
 
     const auto members = LoadMasters();
     const int leader = FindCvmLeader(cluster());
@@ -1283,27 +1372,96 @@ TEST_F(SubmasterOpLogFailpointTest, MixedBatchDropsOnlyTheOldPartitionFence) {
         cluster().ns(), *before, target, cvm::PartitionState::kMigrating,
         {}, switched, &new_standbys, fence, before->primary_id));
     ASSERT_EQ(switched.epoch, before->epoch + 1);
-    ASSERT_TRUE(mixed.Release());
+    ASSERT_TRUE(blocked.Release());
 
     ASSERT_TRUE(WaitPrimaryIs(partition, target));
-    ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] {
-            return DurableBatchId(peer->partition_id).value_or(0) >=
-                   *healthy_batch + 2;
-        }, kDefaultWaitMs));
     EXPECT_EQ(DurableBatchId(partition), original_batch);
     EXPECT_TRUE(WaitGetEquals(old, "must-survive"));
     EXPECT_EQ(Exists(healthy), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_TRUE(WaitGetEquals(blocker, "head-of-writer-queue"));
+    EXPECT_EQ(DurableBatchId(peer->partition_id), *healthy_batch + 1);
     OpLogBatchRecord batch;
     ASSERT_TRUE(DecodeOpLogBatchRecord(
-        EtcdGet(BuildBatchRecordKey(cluster().ns(), *healthy_batch + 2,
+        EtcdGet(BuildBatchRecordKey(cluster().ns(), *healthy_batch + 1,
                                      PartitionOpLogSourceId(peer->partition_id))),
         &batch));
     EXPECT_TRUE(std::any_of(batch.entries.begin(), batch.entries.end(),
         [&](const auto& entry) {
             return entry.op_type == OpType::REMOVE && entry.object_key == healthy;
         }));
+#endif
+}
+
+TEST_F(SubmasterOpLogFailpointTest, StalledReplayDoesNotDelayAnotherAdoption) {
+#ifndef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    GTEST_SKIP() << "requires MOONCAKE_ENABLE_TEST_FAILPOINTS";
+#else
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    const auto layout = LoadPartitions();
+    const auto target = std::find_if(layout.begin(), layout.end(),
+                                    [](const auto& assignment) {
+                                        return assignment.standby_ids.size() == 1;
+                                    });
+    ASSERT_NE(target, layout.end());
+    const auto& successor = target->standby_ids.front();
+    const auto other = std::find_if(layout.begin(), layout.end(),
+                                   [&](const auto& assignment) {
+                                       return assignment.primary_id == successor &&
+                                              assignment.state == kStable;
+                                   });
+    ASSERT_NE(other, layout.end());
+    const int victim = MasterIndexOf(target->primary_id);
+    const int survivor = MasterIndexOf(successor);
+    ASSERT_GE(victim, 0);
+    ASSERT_GE(survivor, 0);
+    ASSERT_NE(victim, survivor);
+    const auto key = NewKeyOnPartition(target->partition_id);
+    const auto write_key = NewKeyOnPartition(target->partition_id);
+    const auto blocker = NewKeyOnPartition(other->partition_id);
+    ASSERT_FALSE(key.empty());
+    ASSERT_FALSE(write_key.empty());
+    ASSERT_FALSE(blocker.empty());
+    const auto store = AddWriteStore("default", successor);
+    ASSERT_TRUE(store.has_value()) << clientError();
+    const auto prior_key = NewKeyOnPartition(target->partition_id);
+    ASSERT_FALSE(prior_key.empty());
+    ASSERT_EQ(Put(prior_key, "warm-first-write"), ErrorCode::OK);
+    ASSERT_TRUE(WaitStandbyCaughtUp(target->partition_id));
+    const auto notification_key = PartitionOpLogNotificationPrefix(cluster().ns()) +
+                                  std::to_string(target->partition_id);
+    const auto notification = EtcdGet(notification_key);
+    ASSERT_FALSE(notification.empty());
+    const auto prior_batch = DurableBatchId(target->partition_id);
+    ASSERT_TRUE(prior_batch);
+    {
+        TestFailpoint drop_notification(FailpointDirectory(victim),
+                                       "partition_oplog_drop_notification_" +
+                                           std::to_string(target->partition_id));
+        ASSERT_TRUE(drop_notification.Arm());
+        ASSERT_EQ(Put(key, "warm-baseline"), ErrorCode::OK);
+        ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
+            return DurableBatchId(target->partition_id).value_or(0) > *prior_batch;
+        }, kDefaultWaitMs));
+        ASSERT_TRUE(WaitStandbyCaughtUp(target->partition_id));
+        EXPECT_EQ(EtcdGet(notification_key), notification);
+    }
+
+    TestFailpoint pause(FailpointDirectory(survivor),
+                        "partition_replay_before_poll_" +
+                            std::to_string(other->partition_id));
+    ASSERT_TRUE(pause.Arm());
+    ASSERT_EQ(Put(blocker, "stall-replay"), ErrorCode::OK);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return pause.Hit(); }, kDefaultWaitMs));
+    cluster().KillMaster(victim);
+    ASSERT_TRUE(WaitPrimaryIs(target->partition_id, successor, 3000))
+        << DescribePartition(target->partition_id);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return PutOnSegment(write_key, "warm-after-adoption", store->segment)
+                     == ErrorCode::OK; },
+        3000));
+    EXPECT_TRUE(WaitGetEquals(key, "warm-baseline"));
+    EXPECT_TRUE(WaitGetEquals(write_key, "warm-after-adoption"));
+    ASSERT_TRUE(pause.Release());
 #endif
 }
 
@@ -1462,6 +1620,100 @@ TEST_F(SubmasterColdFailoverTest, MissingHistoryResetsThePartition) {
     ASSERT_FALSE(fresh.empty()) << "no key found for partition " << partition_id;
     ASSERT_EQ(Put(fresh, "fresh"), ErrorCode::OK);
     EXPECT_TRUE(WaitGetEquals(fresh, "fresh"));
+}
+
+TEST_F(SubmasterColdStartOptOutTest, MissingHistoryRemainsFencedWithoutOptIn) {
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    const auto key = NewKey("cold-start-disabled");
+    ASSERT_EQ(Put(key, "durable-before-crash"), ErrorCode::OK);
+    const auto partition = PartitionOf(key);
+    const auto before = LoadPartition(partition);
+    ASSERT_TRUE(before.has_value());
+    ASSERT_TRUE(before->standby_ids.empty());
+    const int victim = MasterIndexOf(before->primary_id);
+    ASSERT_GE(victim, 0);
+
+    const auto layout = LoadPartitions();
+    const auto healthy_partition = std::find_if(
+        layout.begin(), layout.end(), [&](const auto& assignment) {
+            return assignment.primary_id != before->primary_id &&
+                   assignment.state == kStable;
+        });
+    ASSERT_NE(healthy_partition, layout.end());
+
+    const auto& ns = cluster().ns();
+    const auto source = PartitionOpLogSourceId(partition);
+    const auto durable_key = BuildDurablePrefixKey(ns, source);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return DurableBatchId(partition).value_or(0) > 0; },
+        kDefaultWaitMs));
+    const auto durable = DurableBatchId(partition);
+    ASSERT_TRUE(durable.has_value());
+    const auto cursor = EtcdGet(durable_key);
+    ASSERT_FALSE(cursor.empty());
+    const auto floor_key =
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(ns, source);
+    const auto batch_key = BuildBatchRecordKey(ns, *durable, source);
+    ASSERT_EQ(EtcdHelper::TxnCompareAndPut(
+                  {{durable_key, EtcdHelper::TxnCompareKind::kValueEquals, cursor}},
+                  {{floor_key, std::to_string(*durable)}}, {batch_key}),
+              ErrorCode::OK);
+
+    cluster().KillMaster(victim);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            const auto current = LoadPartition(partition);
+            if (!current || current->primary_id == before->primary_id) {
+                return false;
+            }
+            const std::string blocked =
+                "Partition cold start blocked, partition_id=" +
+                std::to_string(partition) + ", owner=" + current->primary_id +
+                ", epoch=" + std::to_string(current->epoch) +
+                ", step=cold start authorization";
+            for (uint32_t i = 0; i < cluster().MasterCount(); ++i) {
+                if (cluster().MasterLogContains(i, blocked)) return true;
+            }
+            return false;
+        },
+        kDefaultWaitMs))
+        << DescribePartition(partition);
+
+    const auto after = LoadPartition(partition);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_NE(after->primary_id, before->primary_id);
+    EXPECT_EQ(after->epoch, before->epoch + 1);
+    EXPECT_EQ(after->cold_epoch, before->cold_epoch);
+    EXPECT_EQ(after->state, static_cast<int32_t>(cvm::PartitionState::kMigrating));
+    EXPECT_TRUE(ReadyValue(partition).ends_with("|cold"));
+    EXPECT_EQ(EtcdGet(durable_key), cursor);
+    EXPECT_EQ(EtcdGet(floor_key), std::to_string(*durable));
+    bool has_cold_marker = false;
+    (void)EtcdGet(BuildPartitionColdStartKey(ns, partition), &has_cold_marker);
+    EXPECT_FALSE(has_cold_marker);
+    EXPECT_EQ(FenceValue(partition),
+              after->primary_id + "|" + std::to_string(after->epoch));
+
+    MasterClient recovering_owner(generate_uuid());
+    ASSERT_EQ(recovering_owner.Connect(after->primary_id), ErrorCode::OK);
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            const auto replicas = recovering_owner.GetReplicaList(key);
+            return !replicas && replicas.error() == ErrorCode::PARTITION_MIGRATING;
+        },
+        kDefaultWaitMs));
+    const auto healthy_store =
+        AddWriteStore("default", healthy_partition->primary_id);
+    ASSERT_TRUE(healthy_store.has_value()) << clientError();
+    const auto healthy_key = NewKeyOnPartition(healthy_partition->partition_id);
+    ASSERT_FALSE(healthy_key.empty());
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            return PutOnSegment(healthy_key, "still-serving",
+                                healthy_store->segment) == ErrorCode::OK;
+        },
+        kDefaultWaitMs));
+    EXPECT_TRUE(WaitGetEquals(healthy_key, "still-serving"));
 }
 
 TEST_F(SubmasterColdFailoverTest, NoStandbyReplaysIntactOpLog) {

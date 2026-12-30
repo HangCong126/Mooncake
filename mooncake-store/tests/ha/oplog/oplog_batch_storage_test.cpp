@@ -27,6 +27,7 @@
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/partition_oplog_replica.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 
 namespace mooncake::test {
 namespace {
@@ -413,7 +414,9 @@ TEST(PartitionOpLogReplicaTest,
 TEST(PartitionOpLogReplicaTest, BackendFailureDoesNotReportHistoryLost) {
     FakeHaKvBackend backend;
     PartitionOpLogReplica replica("clusterA", 7, backend, nullptr);
-    backend.FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    backend.FailNextGetForKey(
+        BuildDurablePrefixKey("clusterA", PartitionOpLogSourceId(7)),
+        ErrorCode::ETCD_OPERATION_ERROR);
     EXPECT_EQ(replica.Restore("standby"), ErrorCode::ETCD_OPERATION_ERROR);
     EXPECT_FALSE(replica.history_lost());
     EXPECT_FALSE(replica.caught_up());
@@ -609,6 +612,35 @@ TEST(PartitionOpLogReplicaTest, RestoreRejectsColdCursorBelowCompactionFloor) {
     EXPECT_FALSE(replica.caught_up());
 }
 
+TEST(PartitionOpLogReplicaTest, SnapshotReadFailureUsesAuthorizedColdBaseline) {
+    FakeHaKvBackend backend;
+    constexpr uint32_t partition = 7;
+    const auto source = PartitionOpLogSourceId(partition);
+    const std::string cluster = "cold-fallback-" + std::to_string(getpid());
+    const auto latest = ha::BuildBatchOpLogSnapshotLatestKey(cluster, source);
+    const auto cursor = EncodeDurablePrefix({4, 9});
+    ASSERT_EQ(backend.Put(BuildDurablePrefixKey(cluster, source), cursor),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster,
+                                                                        source),
+                          "4"),
+              ErrorCode::OK);
+    LocalFileSnapshotObjectStore store(std::filesystem::temp_directory_path());
+    PartitionOpLogReplica replica(cluster, partition, backend, &store);
+    backend.FailNextGetForKey(latest, ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(replica.Restore("standby"), ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_FALSE(replica.history_lost());
+
+    ASSERT_EQ(
+        backend.Put(BuildPartitionColdStartKey(cluster, partition), cursor),
+        ErrorCode::OK);
+    backend.FailNextGetForKey(latest, ErrorCode::ETCD_OPERATION_ERROR);
+    ASSERT_EQ(replica.Restore("standby"), ErrorCode::OK);
+    ASSERT_EQ(replica.Poll(), ErrorCode::OK);
+    EXPECT_TRUE(replica.caught_up());
+    EXPECT_EQ(replica.cursor(), (DurablePrefix{4, 9}));
+}
+
 TEST(PartitionOpLogReplicaTest, FailedRestoreClearsPreviouslyReadyReplica) {
     FakeHaKvBackend backend;
     PartitionOpLogReplica replica("clusterA", 7, backend, nullptr);
@@ -616,7 +648,9 @@ TEST(PartitionOpLogReplicaTest, FailedRestoreClearsPreviouslyReadyReplica) {
     ASSERT_EQ(replica.Poll(), ErrorCode::OK);
     ASSERT_TRUE(replica.caught_up());
 
-    backend.FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    backend.FailNextGetForKey(
+        BuildDurablePrefixKey("clusterA", PartitionOpLogSourceId(7)),
+        ErrorCode::ETCD_OPERATION_ERROR);
     EXPECT_EQ(replica.Restore("standby"), ErrorCode::ETCD_OPERATION_ERROR);
     EXPECT_FALSE(replica.caught_up());
     EXPECT_FALSE(replica.history_lost());

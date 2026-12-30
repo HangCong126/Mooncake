@@ -652,6 +652,14 @@ template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
     Args&&... args) {
+    return invoke_rpc_with_timeout<ServiceMethod, ReturnType>(
+        client_pool, std::nullopt, std::forward<Args>(args)...);
+}
+
+template <auto ServiceMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_timeout(
+    const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
+    std::optional<std::chrono::milliseconds> timeout, Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok() || !client_pool) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -668,6 +676,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
                     return client.send_request<ServiceMethod>(
+                        coro_rpc::request_config_t{timeout},
                         std::forward<Args>(args)...);
                 });
             if (!ret.has_value()) {
@@ -744,6 +753,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc_
         return std::vector<tl::expected<ResultType, ErrorCode>>(
             input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
+    bool cvm_routed = false;
     if (!address.empty()) {
         RoutedTarget target{pool, 0, {}, 0};
         {
@@ -754,12 +764,18 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc_
                 target.routing_generation = routing_config_generation_;
             }
         }
+        cvm_routed = !target.address.empty();
         const auto version = CheckRoutedTargetVersion(target);
         if (version != ErrorCode::OK) {
+            if (cvm_routed && (version == ErrorCode::RPC_FAIL ||
+                               version == ErrorCode::RPC_TIMEOUT)) {
+                NoteRoutedTransportFailure();
+            }
             return std::vector<tl::expected<ResultType, ErrorCode>>(
                 input_size, tl::make_unexpected(version));
         }
     }
+    const auto timeout = cvm_routed ? RoutedRecoveryTimeout() : std::nullopt;
     const auto pool_end = breakdown_log
                               ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
@@ -787,6 +803,11 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc_
             auto ret = co_await pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
+                    if (timeout.has_value()) {
+                        return client.send_request<ServiceMethod>(
+                            coro_rpc::request_config_t{timeout},
+                            std::forward<Args>(args)...);
+                    }
                     if (breakdown_log) {
                         return MeasureRpcClientSubmit<ServiceMethod>(
                             client, pool_timing, std::forward<Args>(args)...);
@@ -858,6 +879,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc_
             }
             co_return std::move(response);
         }());
+    if (cvm_routed && !rpc_transport_ok) NoteRoutedTransportFailure();
     if (breakdown_log) {
         MC_LOG(INFO) << "master_rpc_client_breakdown method="
                      << RpcNameTraits<ServiceMethod>::value
@@ -903,8 +925,10 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         const auto compatibility = CheckRoutedTargetVersion(target);
         if (compatibility != ErrorCode::OK)
             return tl::make_unexpected(compatibility);
-        return invoke_rpc_with_client_pool<ServiceMethod, ReturnType>(
-            target.pool, args...);
+        return invoke_rpc_with_timeout<ServiceMethod, ReturnType>(
+            target.pool,
+            target.address.empty() ? std::nullopt : RoutedRecoveryTimeout(),
+            args...);
     };
     auto result = invoke_target(initial);
     if (pt_rpc) {
@@ -922,6 +946,9 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         method == "ProbeKey" || method == "GetReplicaList";
     const bool transport_failure = !result &&
         (result.error() == ErrorCode::RPC_FAIL || result.error() == ErrorCode::RPC_TIMEOUT);
+    if (transport_failure && !initial.address.empty()) {
+        NoteRoutedTransportFailure();
+    }
     if (!result && (result.error() == ErrorCode::PARTITION_NOT_OWNED ||
                     result.error() == ErrorCode::STALE_ROUTE ||
                     (safe_transport_retry && transport_failure &&
@@ -999,8 +1026,15 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         pt_backoff.Start();
         constexpr int kMaxRetries = 3;
         const auto t_backoff = std::chrono::steady_clock::now();
+        auto observed_revision = initial.revision;
         for (int i = 0; i < kMaxRetries; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20 << i));
+            {
+                std::unique_lock lock(routing_config_mutex_);
+                routing_changed_.wait_for(
+                    lock, std::chrono::milliseconds(20 << i),
+                    [&] { return route_revision_ > observed_revision; });
+                observed_revision = route_revision_;
+            }
             auto attempt = invoke_target(initial);
             if (timing) {
                 ++timing->backoff_count;
@@ -1033,7 +1067,7 @@ template <typename ResultType, typename SendGroupFn>
 bool MasterClient::RetryBatchOnStaleRoute(
     const std::string& tenant_id, const std::vector<std::string>& keys,
     std::vector<tl::expected<ResultType, ErrorCode>>& results,
-    SendGroupFn send_group) {
+    EtcdRevisionId initial_revision, SendGroupFn send_group) {
     // 与 InvokeRoutedWithSlotRetry 同源的路由自愈，粒度从单 key 扩展为
     // 失败子集：批量分组 RPC 的逐 key 结果由服务端逐 key 判定，路由瞬态
     // （迁移窗口/成员切换/auto-plan 尚未收敛）只会命中批内一部分 key。
@@ -1072,7 +1106,10 @@ bool MasterClient::RetryBatchOnStaleRoute(
     // 迁移窗口轻量退避（仅含 MIGRATING 时）：给 slot import/OpLog replay
     // 一个就绪窗口再重发，避免立即重发必然再次 MIGRATING。
     if (has_migrating) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::unique_lock lock(routing_config_mutex_);
+        routing_changed_.wait_for(
+            lock, std::chrono::milliseconds(60),
+            [&] { return route_revision_ > initial_revision; });
     }
 
     // 节流告警：与单 key 路径同款（首条立即、其后 60s 一条 + 窗口累计），
@@ -1103,12 +1140,12 @@ bool MasterClient::RetryBatchOnStaleRoute(
     SpDiag::PerfPoint pt_retry(PerfKey::CVM_ROUTE_STALE_RETRY,
                                SpDiag::PerfLevel::KEY_MODULE);
     pt_retry.Start();
-    if (RefreshSubmasterRouting(RouteRevision()) != ErrorCode::OK) {
+    if (RefreshSubmasterRouting(initial_revision) != ErrorCode::OK) {
         // Keep the original errors while the route watch recovers.
         pt_retry.End(-1);
         return true;
     }
-    auto groups = GroupKeysBySubmaster(failed_keys, tenant_id);
+    auto groups = GroupKeysBySubmaster(failed_keys, tenant_id).first;
     bool all_ok = true;
     for (auto& [submaster, local_indices] : groups) {
         if (submaster.empty()) {
@@ -1296,8 +1333,14 @@ ErrorCode MasterClient::LoadRoutingFromEtcd(
         if (routing_cluster_namespace_.empty()) {
             // A routed client can use the next route revision on its next RPC.
             // Do not strand its caller retrying the failed destination's pool.
-            const auto config = detail::MakeMasterRpcClientPoolConfig(true);
+            auto config = detail::MakeMasterRpcClientPoolConfig(true);
             client_accessor_.SetConfig(config);
+            if (!RpcTimeoutConfig::FromEnvironment().connect_timeout) {
+                // Keep a stale owner from consuming the remaining handoff
+                // budget while a new route is being installed.
+                config.client_config.connect_timeout_duration =
+                    std::chrono::milliseconds(150);
+            }
             targeted_accessor_.SetConfig(config);
             enable_cvm_policy = true;
         }
@@ -1595,9 +1638,10 @@ ErrorCode MasterClient::CheckRoutedTargetVersion(const RoutedTarget& target) {
         return check->result;
     }
 
+    const auto configured = RpcTimeoutConfig::FromEnvironment().request_timeout;
     const auto server =
-        invoke_rpc_with_client_pool<&WrappedMasterService::ServiceReady,
-                                    std::string>(target.pool);
+        invoke_rpc_with_timeout<&WrappedMasterService::ServiceReady, std::string>(
+            target.pool, configured.value_or(std::chrono::milliseconds(250)));
     auto result = server ? ErrorCode::OK : server.error();
     if (server && server.value() != GetMooncakeStoreVersion()) {
         result = ErrorCode::INVALID_VERSION;
@@ -1617,6 +1661,21 @@ ErrorCode MasterClient::CheckRoutedTargetVersion(const RoutedTarget& target) {
                               ? std::chrono::milliseconds(30000)
                               : std::chrono::milliseconds(500));
     return result;
+}
+
+void MasterClient::NoteRoutedTransportFailure() {
+    routed_recovery_until_.store(std::chrono::steady_clock::now() +
+                                std::chrono::seconds(3));
+}
+
+std::optional<std::chrono::milliseconds> MasterClient::RoutedRecoveryTimeout() const {
+    if (std::chrono::steady_clock::now() >= routed_recovery_until_.load() ||
+        RpcTimeoutConfig::FromEnvironment().request_timeout.has_value()) {
+        return std::nullopt;
+    }
+    // Limit time spent on obsolete routes after a transport failure. Timed-out
+    // writes keep their existing ambiguous-result behavior.
+    return std::chrono::milliseconds(500);
 }
 
 tl::expected<std::string, ErrorCode> MasterClient::ResolveVSegmentSubmaster(
@@ -1658,8 +1717,9 @@ tl::expected<std::string, ErrorCode> MasterClient::ResolveVSegmentSubmaster(
     return *target;
 }
 
-std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
-    const std::vector<std::string>& keys, const std::string& tenant_id) {
+std::pair<std::map<std::string, std::vector<size_t>>, EtcdRevisionId>
+MasterClient::GroupKeysBySubmaster(const std::vector<std::string>& keys,
+                                    const std::string& tenant_id) {
     // 巨尾归因（残差段）：BatchQuery 总时长减去 RouteRefresh/RpcSend/ResultGet
     // 的残差主要由本函数承担（slot→owner 分组 + 描述日志构建）。
     // status: 0=全部命中 / 2=存在无 owner 的 key（与 RouteSwitch miss=2
@@ -1669,11 +1729,17 @@ std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
     pt_group.Start();
     std::map<std::string, std::vector<size_t>> groups;
     const TenantId tenant(tenant_id);
+    EtcdRevisionId revision;
     bool has_miss = false;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        auto submaster = partition_router_.Route(tenant, keys[i]);
-        if (!submaster) has_miss = true;
-        groups[submaster.value_or("")].push_back(i);
+    {
+        // Route installation and the revision must be observed together.
+        std::lock_guard lock(routing_config_mutex_);
+        revision = route_revision_;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto submaster = partition_router_.Route(tenant, keys[i]);
+            if (!submaster) has_miss = true;
+            groups[submaster.value_or("")].push_back(i);
+        }
     }
 
     // 每批一条的分组描述日志会随 QPS 刷屏且拖慢热路径（含在 RouteGroup
@@ -1694,7 +1760,7 @@ std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
                    << " groups=" << groups.size() << " [" << group_desc << "]";
     }
     pt_group.End(has_miss ? 2 : 0);
-    return groups;
+    return {std::move(groups), revision};
 }
 
 tl::expected<bool, ErrorCode> MasterClient::ExistKey(
@@ -1734,7 +1800,8 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
         object_keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
-    auto groups = GroupKeysBySubmaster(object_keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(object_keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchExistKey: " << indices.size()
@@ -1758,7 +1825,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<bool>(
-        tenant_id_.value(), object_keys, results,
+        tenant_id_.value(), object_keys, results, initial_revision,
         [this, &results, tid = tenant_id_.value()](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
@@ -1805,7 +1872,8 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
         return invoke_batch_rpc<&WrappedMasterService::BatchProbeKey, bool>(
             object_keys.size(), policy, object_keys, tenant_id_.value());
     }
-    const auto groups = GroupKeysBySubmaster(object_keys, tenant_id_.value());
+    const auto groups =
+        GroupKeysBySubmaster(object_keys, tenant_id_.value()).first;
     if (groups.size() > 1 && policy.lease_mode != ProbeLeaseMode::None) {
         // LastHitOnly is one ordered decision across the entire request.
         return std::vector<tl::expected<bool, ErrorCode>>(
@@ -2075,7 +2143,8 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     const auto t_group = std::chrono::steady_clock::now();
-    auto groups = GroupKeysBySubmaster(object_keys, tenant_id);
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(object_keys, tenant_id);
     route_us += us_since(t_group);
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
@@ -2104,7 +2173,7 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     const auto t_retry = std::chrono::steady_clock::now();
     const bool retried = RetryBatchOnStaleRoute<GetReplicaListResponse>(
-        tenant_id, object_keys, results,
+        tenant_id, object_keys, results, initial_revision,
         [this, &results, tenant_id, trace_id](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
@@ -2232,7 +2301,8 @@ MasterClient::BatchPutStart(
         keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchPutStart: " << indices.size()
@@ -2264,7 +2334,7 @@ MasterClient::BatchPutStart(
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误
     // （Client::StartBatchPut 收到后走 SetTerminalError，不再有下一轮）。
     RetryBatchOnStaleRoute<PutStartResult>(
-        tenant_id_.value(), keys, results,
+        tenant_id_.value(), keys, results, initial_revision,
         [this, &results, &config, &total_slice_lengths, trace_id](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
@@ -2344,7 +2414,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
         keys.push_back(meta.key);
     }
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchPutEnd: " << indices.size()
@@ -2369,7 +2440,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
-        tenant_id_.value(), keys, results,
+        tenant_id_.value(), keys, results, initial_revision,
         [this, &results, &object_metas, replica_type, trace_id](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
@@ -2437,7 +2508,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
         keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchPutRevoke: " << indices.size()
@@ -2462,7 +2534,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
-        tenant_id_.value(), keys, results,
+        tenant_id_.value(), keys, results, initial_revision,
         [this, &results, replica_type](const std::string& submaster,
                                        std::vector<std::string> group_keys,
                                        const std::vector<size_t>& group_orig) {
@@ -2560,7 +2632,8 @@ MasterClient::BatchUpsertStart(
         keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchUpsertStart: " << indices.size()
@@ -2589,7 +2662,7 @@ MasterClient::BatchUpsertStart(
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<PutStartResult>(
-        tenant_id_.value(), keys, results,
+        tenant_id_.value(), keys, results, initial_revision,
         [this, &results, &total_slice_lengths, &config](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
@@ -2666,7 +2739,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
         keys.push_back(meta.key);
     }
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchUpsertEnd: " << indices.size()
@@ -2691,7 +2765,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
-        tenant_id_.value(), keys, results,
+        tenant_id_.value(), keys, results, initial_revision,
         [this, &results, &object_metas](const std::string& submaster,
                                         std::vector<std::string> group_keys,
                                         const std::vector<size_t>& group_orig) {
@@ -2760,7 +2834,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
         keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchUpsertRevoke: " << indices.size()
@@ -2784,7 +2859,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
-        tenant_id_.value(), keys, results,
+        tenant_id_.value(), keys, results, initial_revision,
         [this, &results](const std::string& submaster,
                          std::vector<std::string> group_keys,
                          const std::vector<size_t>& group_orig) {
@@ -2867,7 +2942,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
         keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
+    auto [groups, initial_revision] =
+        GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchRemove: " << indices.size()
@@ -2891,7 +2967,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
-        tenant_id_.value(), keys, results,
+        tenant_id_.value(), keys, results, initial_revision,
         [this, &results, force](const std::string& submaster,
                                 std::vector<std::string> group_keys,
                                 const std::vector<size_t>& group_orig) {
@@ -3788,7 +3864,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
         keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
-    auto groups = GroupKeysBySubmaster(keys, tenant_id);
+    auto [groups, initial_revision] = GroupKeysBySubmaster(keys, tenant_id);
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchEvictDiskReplica: " << indices.size()
@@ -3816,7 +3892,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
     // tenant_id 为显式入参（调用方按 task 携带 tenant 定向），捕获引用
     // 在同步执行窗口内有效。
     RetryBatchOnStaleRoute<void>(
-        tenant_id, keys, results,
+        tenant_id, keys, results, initial_revision,
         [this, &results, &tenant_id, replica_type](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {

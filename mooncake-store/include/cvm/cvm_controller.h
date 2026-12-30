@@ -199,6 +199,7 @@ class CvmController {
 
     std::atomic<EtcdLeaseId> lease_id_{0};
     std::atomic<bool> running_{false};
+    std::atomic<bool> observe_registration_heartbeats_{false};
 
     // 当前角色（随名额协调动态变化）；初始为启动配置的 role。
     std::atomic<MasterRole> current_role_{MasterRole::kPrimary};
@@ -291,7 +292,6 @@ class CvmController {
     std::chrono::steady_clock::time_point last_leader_inputs_success_{};
     uint64_t leader_inputs_failures_{0};
     std::vector<ReshardIntent> leader_intents_;
-    std::map<uint32_t, std::string> leader_readiness_;
     RebalanceControl leader_control_;
     std::string leader_control_raw_;
     bool leader_control_absent_{true};
@@ -356,6 +356,12 @@ class CvmController {
     void LeaderLoop();
     void PruneLoop();
     void HealthLoop();
+    struct RegistrationHeartbeatObservation {
+        EtcdRevisionId revision;
+        std::chrono::steady_clock::time_point since;
+    };
+    void FenceExpiredRegistrations(
+        std::map<std::string, RegistrationHeartbeatObservation>& observed);
     bool HasValidRegistration() const;
     int64_t RegistrationSafetyWindowMs() const;
     bool RefreshLeadership(const MasterRegistration* leader,

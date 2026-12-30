@@ -1102,6 +1102,11 @@ class MasterClient {
         const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
         Args&&... args);
 
+    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_with_timeout(
+        const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
+        std::optional<std::chrono::milliseconds> timeout, Args&&... args);
+
     /**
      * @brief 定向 RPC：向指定 submaster 发请求，使用独立的 targeted_accessor_
      * 缓存 per-address pool，不切换 client_accessor_ 的"当前地址"。供后台心跳
@@ -1141,6 +1146,9 @@ class MasterClient {
     [[nodiscard]] tl::expected<RoutedTarget, ErrorCode>
     ResolveRoutedTarget(const std::string& tenant_id, const std::string& key);
     ErrorCode CheckRoutedTargetVersion(const RoutedTarget& target);
+    void NoteRoutedTransportFailure();
+    std::optional<std::chrono::milliseconds> RoutedRecoveryTimeout() const;
+    std::atomic<std::chrono::steady_clock::time_point> routed_recovery_until_{};
 
     struct RoutedVersionCheck {
         std::mutex mutex;
@@ -1194,14 +1202,15 @@ class MasterClient {
     bool RetryBatchOnStaleRoute(
         const std::string& tenant_id, const std::vector<std::string>& keys,
         std::vector<tl::expected<ResultType, ErrorCode>>& results,
-        SendGroupFn send_group);
+        EtcdRevisionId initial_revision, SendGroupFn send_group);
 
     /**
      * @brief Groups key indices by their owning submaster. Keys without a
      * resolved submaster are grouped under an empty string ("").
-     * @return Map from submaster address to original key indices.
+     * @return The groups and the revision of the route used to form them.
      */
-    [[nodiscard]] std::map<std::string, std::vector<size_t>>
+    [[nodiscard]]
+    std::pair<std::map<std::string, std::vector<size_t>>, EtcdRevisionId>
     GroupKeysBySubmaster(const std::vector<std::string>& keys,
                          const std::string& tenant_id);
 

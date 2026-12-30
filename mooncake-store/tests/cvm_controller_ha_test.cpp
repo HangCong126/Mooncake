@@ -626,6 +626,39 @@ TEST(CvmControllerHaTest, RecoveryBatchKeepsAssignmentsFencesAndRoutesAtomic) {
     for (const auto& update : updates) {
         ASSERT_NO_FATAL_FAILURE(check_persisted(update.assignment));
     }
+
+    const auto first_fence =
+        cvm::PartitionOpLogFenceKey(harness->ns, first.partition_id);
+    const auto second_fence =
+        cvm::PartitionOpLogFenceKey(harness->ns, second.partition_id);
+    ASSERT_EQ(EtcdViewStore::LoadExactValues(
+                  std::vector{first_key, second_key, first_fence, second_fence},
+                  read),
+              ErrorCode::OK);
+    const auto fence_revision = read.at(first_fence).revision;
+    const auto second_fence_value = read.at(second_fence).value;
+    for (auto& update : updates) {
+        auto& a = update.assignment;
+        a.mod_revision = read.at(cvm::AssignmentKey(harness->ns, a.partition_id))
+                             .revision;
+        a.state = static_cast<int32_t>(PartitionState::kStable);
+        a.recovery_source_id.clear();
+    }
+    ASSERT_EQ(EtcdHelper::TxnCompareAndPut({}, {{second_fence, "stale"}}),
+              ErrorCode::OK);
+    EXPECT_EQ(EtcdViewStore::CASPartitionRecoveryBatch(harness->ns, updates, fence),
+              ErrorCode::STALE_ROUTE);
+    ASSERT_EQ(EtcdHelper::TxnCompareAndPut(
+                  {}, {{second_fence, second_fence_value}}),
+              ErrorCode::OK);
+    ASSERT_EQ(EtcdViewStore::CASPartitionRecoveryBatch(harness->ns, updates, fence),
+              ErrorCode::OK);
+    for (const auto& update : updates) {
+        ASSERT_NO_FATAL_FAILURE(check_persisted(update.assignment));
+    }
+    ASSERT_EQ(EtcdViewStore::LoadExactValues(std::vector{first_fence}, read),
+              ErrorCode::OK);
+    EXPECT_EQ(read.at(first_fence).revision, fence_revision);
 }
 
 TEST(CvmControllerHaTest, StoreLeaseExpiryIsolatesAndRenewalRecovers) {
@@ -1148,6 +1181,46 @@ PartitionAssign MakeControllerAssignment(uint32_t partition, const std::string& 
 }
 
 }  // namespace
+
+TEST(CvmControllerHaTest, StaleRegistrationHeartbeatCanFenceBeforeLeaseExpiry) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    ScopedControllerNamespace cluster("stale_registration_heartbeat");
+    CvmController controller(cluster.Config("observer"));
+    ASSERT_EQ(controller.Start(), ErrorCode::OK);
+    ASSERT_TRUE(WaitFor([&] { return controller.IsLeader(); }, 10000,
+                        "observer elected"));
+
+    struct ScopedLease {
+        EtcdLeaseId id = 0;
+        ~ScopedLease() {
+            if (id != 0) (void)EtcdHelper::RevokeLease(id);
+        }
+    } lease;
+    ASSERT_EQ(EtcdHelper::GrantLease(10, lease.id), ErrorCode::OK);
+    cvm::MasterRegistration member;
+    member.master_id = "unresponsive";
+    member.address = "127.0.0.2:5080";
+    EtcdRevisionId registration = 0;
+    ASSERT_EQ(EtcdViewStore::RegisterMaster(cluster.ns, member, lease.id,
+                                            &registration),
+              ErrorCode::OK);
+    const auto key = cvm::MasterRegistrationKey(cluster.ns, member.master_id);
+    const auto heartbeat =
+        cvm::CvmNamespaceRoot(cluster.ns) + "registration_heartbeats/" +
+        member.master_id;
+    ASSERT_EQ(EtcdHelper::TxnCompareAndPut(
+                  {}, {{heartbeat, std::to_string(registration) + "|1000",
+                        false, lease.id}}),
+              ErrorCode::OK);
+    std::string value;
+    EXPECT_EQ(cluster.Get(key, value), ErrorCode::OK);
+    ASSERT_TRUE(WaitFor(
+        [&] { return cluster.Get(key, value) == ErrorCode::ETCD_KEY_NOT_EXIST; },
+        4000, "stale heartbeat fenced the registration"));
+    // The etcd lease is still valid. Its eventual expiry was not responsible
+    // for removing the registration.
+    EXPECT_EQ(EtcdHelper::KeepAliveOnce(lease.id, 500), ErrorCode::OK);
+}
 
 TEST(CvmControllerHaTest, AdoptedReadyBatchIsAllOrNothingAndRegistrationScoped) {
     if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;

@@ -17571,6 +17571,7 @@ MasterService::FindRejectedOpLogEntries(const OpLogBatchRecord& batch) {
     if (!rejected.empty()) {
         // No control-plane reads are needed to remove a quarantined stream.
         // Pending values for the surviving groups will be rebuilt on retry.
+        std::lock_guard lock(partition_oplog_pending_mutex_);
         for (const auto& entry : batch.entries) {
             partition_oplog_pending_.erase(entry.cvm_partition_id);
         }
@@ -17607,10 +17608,13 @@ MasterService::FindRejectedOpLogEntries(const OpLogBatchRecord& batch) {
                 << " local_batch=" << batch.batch_id;
         }
     }
-    // Rebuild the retry from authoritative cursors, including streams whose
-    // prepared records change when an atomic group is removed.
-    for (const auto& entry : batch.entries) {
-        partition_oplog_pending_.erase(entry.cvm_partition_id);
+    if (!rejected.empty()) {
+        // A fenced stream makes another attempt of the original transaction
+        // impossible. Rebuild the surviving groups from their current cursors.
+        std::lock_guard lock(partition_oplog_pending_mutex_);
+        for (const auto& entry : batch.entries) {
+            partition_oplog_pending_.erase(entry.cvm_partition_id);
+        }
     }
     return rejected;
 }
@@ -17626,6 +17630,7 @@ ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
     struct StreamBatch {
         uint64_t epoch{0};
         std::vector<OpLogEntry> entries;
+        PartitionOpLogPending* pending{nullptr};
     };
     std::map<uint32_t, StreamBatch> streams;
     for (const auto& entry : batch.entries) {
@@ -17649,6 +17654,12 @@ ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
          cvm_controller_->RegistrationRevision()}};
     std::vector<EtcdHelper::TxnPut> puts;
     constexpr uint64_t kSnapshotByteThreshold = 64ULL * 1024 * 1024;
+    {
+        std::lock_guard lock(partition_oplog_pending_mutex_);
+        for (auto& [partition_id, stream] : streams) {
+            stream.pending = &partition_oplog_pending_[partition_id];
+        }
+    }
     for (const auto& [partition_id, stream] : streams) {
         // Only segment audit events can reach the per-master stream.
         const std::string source = partition_id == UINT32_MAX
@@ -17665,7 +17676,7 @@ ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
                                           partition_snapshot_store_ &&
                                           UsesFixedPartitionLayout();
         const auto prefix_key = BuildDurablePrefixKey(cluster_id_, source);
-        auto& pending = partition_oplog_pending_[partition_id];
+        auto& pending = *stream.pending;
         if (pending.local_batch_id != batch.batch_id ||
             pending.owner_epoch != stream.epoch) {
             bool decoded = true;
@@ -17739,6 +17750,19 @@ ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
         compares.push_back({pending.batch_key, Compare::kKeyNotExists});
         puts.push_back({pending.batch_key, pending.batch_value});
         puts.push_back({prefix_key, pending.next_prefix_value});
+        bool notify_replay = partition_id != UINT32_MAX &&
+                             UsesFixedPartitionLayout();
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+        notify_replay = notify_replay &&
+                        !TestFailPoint::Armed(
+                            "partition_oplog_drop_notification_" +
+                            std::to_string(partition_id));
+#endif
+        if (notify_replay) {
+            puts.push_back({PartitionOpLogNotificationPrefix(cluster_id_) +
+                                std::to_string(partition_id),
+                            std::to_string(pending.next_prefix.batch_id)});
+        }
         if (pending.request_snapshot) {
             puts.push_back({cvm::PartitionSnapshotByteTriggerKey(cluster_id_,
                                                                 partition_id),
@@ -17749,30 +17773,55 @@ ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
     if (streams.size() > 1) {
         TestFailPoint::Wait("partition_oplog_mixed_before_txn");
     }
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    if (streams.size() == 1) {
+        TestFailPoint::Wait("partition_oplog_before_txn_" +
+                            std::to_string(streams.begin()->first));
+    }
+#endif
     auto err = EtcdHelper::TxnCompareAndPut(compares, puts);
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    if (err == ErrorCode::OK && streams.size() == 1) {
+        const auto drop_response = "partition_oplog_drop_txn_response_" +
+                                   std::to_string(streams.begin()->first);
+        if (TestFailPoint::Armed(drop_response)) {
+            TestFailPoint::Wait(drop_response);
+            err = ErrorCode::ETCD_OPERATION_ERROR;
+        }
+    }
+#endif
     if (err == ErrorCode::ETCD_OPERATION_ERROR ||
         err == ErrorCode::ETCD_TRANSACTION_FAIL) {
         // A timeout may have committed the whole transaction. Batch keys are
         // immutable and retain the exact records built for this retry.
         bool all_match = true;
+        bool any_match = false;
         for (const auto& [partition_id, stream] : streams) {
-            const auto& pending = partition_oplog_pending_.at(partition_id);
+            const auto& pending = *stream.pending;
             std::string value;
             const auto read = backend.Get(pending.batch_key, value);
             if (read != ErrorCode::OK &&
                 read != ErrorCode::ETCD_KEY_NOT_EXIST) {
                 return read;
             }
-            all_match = all_match && read == ErrorCode::OK &&
-                        value == pending.batch_value;
+            const bool matches = read == ErrorCode::OK &&
+                                 value == pending.batch_value;
+            all_match = all_match && matches;
+            any_match = any_match || matches;
         }
         if (all_match) {
             err = ErrorCode::OK;
+        } else if (any_match) {
+            // A transaction cannot commit only some streams. For example,
+            // pruning may have removed one of the original records before
+            // verification. Keep the exact payload and never resequence a
+            // surviving stream on this ambiguous evidence.
+            err = ErrorCode::ETCD_OPERATION_ERROR;
         }
     }
     if (err == ErrorCode::OK) {
         for (const auto& [partition_id, stream] : streams) {
-            auto& pending = partition_oplog_pending_.at(partition_id);
+            auto& pending = *stream.pending;
             pending.prefix = pending.next_prefix;
             pending.previous_value = std::move(pending.next_prefix_value);
             pending.bytes_since_snapshot_trigger =
@@ -17781,7 +17830,7 @@ ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
         }
     } else if (!streams.empty()) {
         const auto& [partition_id, stream] = *streams.begin();
-        const auto& pending = partition_oplog_pending_.at(partition_id);
+        const auto& pending = *stream.pending;
         LOG_EVERY_N(WARNING, 100)
             << "event=partition_oplog_commit_failed namespace=" << cluster_id_
             << " producer=" << master_id_
@@ -17817,6 +17866,10 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
         // atomicity. Each source receives independently resequenced records.
         writer_config.max_entries_per_batch =
             std::min<size_t>(writer_config.max_entries_per_batch, 24);
+        if (writer_config.max_pending_entries == 0) {
+            writer_config.max_pending_entries = 256;
+        }
+        writer_config.partition_write_workers = 4;
         writer_config.max_batch_bytes = 1024 * 1024;
         writer_config.max_buffered_bytes = 256ULL * 1024 * 1024;
         writer_config.buffer_during_retry = true;

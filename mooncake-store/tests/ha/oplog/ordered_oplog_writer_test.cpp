@@ -176,6 +176,209 @@ bool WaitForMetric(const std::function<bool()>& predicate) {
 
 }  // namespace
 
+TEST(OrderedOpLogWriterBudgetTest, PendingCapacityIsIndependentOfBatchSize) {
+    constexpr size_t kBatchSize = 24;
+    for (const size_t configured_pending : {size_t{0}, size_t{256}}) {
+        SCOPED_TRACE(configured_pending);
+        const size_t capacity =
+            configured_pending ? configured_pending : kBatchSize;
+        FakeBatchWriter storage;
+        OrderedOpLogWriterConfig config;
+        config.max_entries_per_batch = kBatchSize;
+        config.max_pending_entries = configured_pending;
+        config.buffer_during_retry = true;
+        OrderedOpLogWriter writer(config,
+                                  [&](const auto& batch, const auto& prefix) {
+                                      return storage.Write(batch, prefix);
+                                  });
+        struct UnblockOnExit {
+            FakeBatchWriter& storage;
+            ~UnblockOnExit() { storage.UnblockWrites(); }
+        } unblock{storage};
+        storage.BlockWrites();
+        writer.Start();
+        const auto submit = [&]() {
+            auto reservation = writer.Reserve();
+            if (!reservation) {
+                return tl::expected<OrderedOpLogWriter::PendingHandle,
+                                    ErrorCode>(
+                    tl::make_unexpected(reservation.error()));
+            }
+            return writer.Commit(std::move(*reservation), MakeEntry(), {});
+        };
+        const auto first = submit();
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(storage.WaitForBlockedWrite());
+        for (size_t i = 0; i < capacity; ++i) {
+            ASSERT_TRUE(submit()) << i;
+        }
+        EXPECT_FALSE(writer.IsAccepting());
+        const auto overflow = submit();
+        ASSERT_FALSE(overflow);
+        EXPECT_EQ(overflow.error(), ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        auto durable = writer.AwaitDurable(first->sequence_id() + capacity);
+        storage.UnblockWrites();
+        EXPECT_EQ(std::move(durable).get(), ErrorCode::OK);
+        for (const auto& batch : storage.Batches()) {
+            EXPECT_LE(batch.entries.size(), kBatchSize);
+        }
+        EXPECT_TRUE(writer.IsAccepting());
+        EXPECT_TRUE(submit());
+    }
+}
+
+TEST(OrderedOpLogWriterPartitionTest, StalledStreamLeavesAdmissionForAnother) {
+    using namespace std::chrono_literals;
+    const auto make = [](uint32_t partition) {
+        auto entry = MakeEntry("key", "payload");
+        entry.cvm_partition_id = partition;
+        entry.cvm_owner_epoch = 1;
+        return entry;
+    };
+    const auto sample = make(1);
+    const size_t bytes = sizeof(sample) + sample.tenant_id.size() +
+                         sample.object_key.size() + sample.payload.size();
+    for (const bool limit_bytes : {false, true}) {
+        SCOPED_TRACE(limit_bytes);
+        OrderedOpLogWriterConfig config;
+        config.partition_write_workers = 2;
+        config.max_entries_per_batch = 2;
+        config.max_pending_entries = limit_bytes ? 12 : 8;
+        config.max_batch_bytes = 2 * bytes;
+        config.max_buffered_bytes = limit_bytes ? 6 * bytes : 0;
+        std::promise<void> blocked;
+        auto started = blocked.get_future();
+        std::promise<void> release;
+        auto released = release.get_future();
+        OrderedOpLogWriter writer(config, [&](const auto& batch, const auto&) {
+            if (batch.first_seq == 1) {
+                blocked.set_value();
+                released.wait();
+            }
+            return ErrorCode::OK;
+        });
+        struct UnblockOnExit {
+            std::promise<void>& release;
+            ~UnblockOnExit() { release.set_value(); }
+        } unblock{release};
+        writer.Start();
+        const auto submit = [&](uint32_t partition) {
+            auto slot = writer.Reserve();
+            if (!slot) {
+                return tl::expected<OrderedOpLogWriter::PendingHandle, ErrorCode>(
+                    tl::make_unexpected(slot.error()));
+            }
+            return writer.Commit(std::move(*slot), make(partition), {});
+        };
+        ASSERT_TRUE(submit(1));
+        ASSERT_EQ(started.wait_for(1s), std::future_status::ready);
+        const size_t stream_limit = limit_bytes ? 4 : 6;
+        for (size_t i = 1; i < stream_limit; ++i) {
+            ASSERT_TRUE(submit(1)) << i;
+        }
+        const auto full = submit(1);
+        ASSERT_FALSE(full);
+        EXPECT_EQ(full.error(), ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        const auto healthy = submit(2);
+        ASSERT_TRUE(healthy);
+        EXPECT_EQ(writer.WaitDurable(healthy->sequence_id(), 1s), ErrorCode::OK);
+    }
+}
+
+TEST(OrderedOpLogWriterPartitionTest, RetryAllowsOnlyDisjointStreamsToPass) {
+    using namespace std::chrono_literals;
+    FakeBatchWriter storage;
+    std::atomic<bool> allow_first{false};
+    std::promise<void> first_attempt;
+    auto started = first_attempt.get_future();
+    std::promise<void> extended_retry;
+    auto still_retrying = extended_retry.get_future();
+    std::chrono::steady_clock::time_point retry_started;
+    std::once_flag notify_extended_retry;
+    OrderedOpLogWriterConfig config;
+    config.partition_write_workers = 2;
+    config.buffer_during_retry = true;
+    OrderedOpLogWriter writer(config, [&](const auto& batch, const auto& prefix) {
+        if (batch.first_seq == 1 && !allow_first.load()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (retry_started == std::chrono::steady_clock::time_point{}) {
+                retry_started = now;
+                first_attempt.set_value();
+            }
+            if (now - retry_started >= 1s) {
+                std::call_once(notify_extended_retry,
+                               [&] { extended_retry.set_value(); });
+            }
+            return ErrorCode::ETCD_OPERATION_ERROR;
+        }
+        return storage.Write(batch, prefix);
+    });
+    writer.Start();
+    const auto make = [](uint32_t partition) {
+        auto entry = MakeEntry(std::to_string(partition));
+        entry.cvm_partition_id = partition;
+        entry.cvm_owner_epoch = 1;
+        return entry;
+    };
+    const auto submit = [&](uint32_t partition) {
+        auto slot = writer.Reserve();
+        EXPECT_TRUE(slot);
+        if (!slot) {
+            return tl::expected<OrderedOpLogWriter::PendingHandle, ErrorCode>(
+                tl::make_unexpected(slot.error()));
+        }
+        return writer.Commit(std::move(*slot), make(partition), {});
+    };
+    const auto blocked = submit(1);
+    ASSERT_TRUE(blocked);
+    ASSERT_EQ(started.wait_for(1s), std::future_status::ready);
+    auto slots = writer.ReserveBatch(2);
+    ASSERT_TRUE(slots);
+    const auto group =
+        writer.CommitBatch(std::move(*slots), {make(1), make(2)}, {});
+    ASSERT_TRUE(group);
+    const auto dependent = submit(2);
+    ASSERT_TRUE(dependent);
+    const auto independent = submit(3);
+    ASSERT_TRUE(independent);
+
+    auto completed = writer.AwaitDurable(independent->sequence_id());
+    for (const auto deadline = std::chrono::steady_clock::now() + 1s;
+         !completed.hasResult() && std::chrono::steady_clock::now() < deadline;) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(completed.hasResult());
+    EXPECT_EQ(std::move(completed).get(), ErrorCode::OK);
+    EXPECT_FALSE(writer.AwaitDurable(dependent->sequence_id()).hasResult());
+    EXPECT_FALSE(writer.IsPartitionDrained(1));
+    EXPECT_FALSE(writer.IsPartitionDrained(2));
+
+    ASSERT_EQ(still_retrying.wait_for(3s), std::future_status::ready);
+    const auto paused = submit(1);
+    ASSERT_FALSE(paused);
+    EXPECT_EQ(paused.error(), ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    auto paused_group_slots = writer.ReserveBatch(2);
+    ASSERT_TRUE(paused_group_slots);
+    const auto paused_group = writer.CommitBatch(
+        std::move(*paused_group_slots), {make(3), make(1)}, {});
+    ASSERT_FALSE(paused_group);
+    EXPECT_EQ(paused_group.error(), ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    EXPECT_TRUE(writer.IsAccepting());
+
+    allow_first.store(true);
+    ASSERT_TRUE(storage.WaitForWrites(4, 3s));
+    EXPECT_EQ(writer.WaitDurable(dependent->sequence_id(), 100ms), ErrorCode::OK);
+    const auto batches = storage.Batches();
+    ASSERT_EQ(batches.size(), 4u);
+    EXPECT_EQ(batches[0].first_seq, independent->sequence_id());
+    EXPECT_EQ(batches[1].first_seq, blocked->sequence_id());
+    EXPECT_EQ(batches[2].first_seq, group->front().sequence_id());
+    EXPECT_EQ(batches[2].last_seq, group->back().sequence_id());
+    EXPECT_EQ(batches[2].entries.size(), 2u);
+    EXPECT_EQ(batches[3].first_seq, dependent->sequence_id());
+    EXPECT_TRUE(submit(1));
+}
+
 // TC-D04 exercises the same byte admission boundary with a small queue.
 TEST(OrderedOpLogWriterBudgetTest, InFlightBytesCountUntilCallbackDrain) {
     FakeBatchWriter storage;

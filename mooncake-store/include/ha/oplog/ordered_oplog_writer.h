@@ -43,6 +43,10 @@ struct OrderedOpLogWriterConfig {
     // Reserved and committed slots waiting to be sealed. Zero uses the batch
     // entry limit, preserving the historical behavior.
     size_t max_pending_entries{0};
+    // For backends with independently resequenced partition streams. Writes
+    // may run concurrently only when their stream sets are disjoint. Tokens
+    // and callbacks complete in order within each stream.
+    size_t partition_write_workers{1};
 };
 
 enum class OrderedOpLogWriterTerminalReason {

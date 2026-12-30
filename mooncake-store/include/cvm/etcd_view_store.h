@@ -180,14 +180,17 @@ class EtcdViewStore {
         std::vector<EtcdHelper::TxnCompare> compares;
     };
 
-    // Four writes per partition plus one route-table write fit in a bounded txn.
-    static constexpr size_t kPartitionRecoveryBatchSize = 28;
+    // Three mutations per partition plus the route table fit in the default
+    // etcd transaction budget. The actual compare and byte limits are checked
+    // separately before submitting a batch.
+    static constexpr size_t kPartitionRecoveryBatchSize = 40;
     // Changes recovery state, OpLog fences and the corresponding route entries
     // in one term-fenced transaction.
     static ErrorCode CASPartitionRecoveryBatch(
         const std::string& cluster_namespace,
         std::span<const PartitionRecoveryUpdate> updates,
-        const CvmWriteFence& fence);
+        const CvmWriteFence& fence,
+        std::span<const MasterRegistration> members = {});
 
     // ---- Partition 路由（§5.2 vsegment 预留接口，仅存 owner + epoch）----
     // 注意：ETCD 只保存路由（owner + epoch），不保存 free extents / 完整 view。

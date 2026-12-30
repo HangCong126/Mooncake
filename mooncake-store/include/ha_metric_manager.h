@@ -152,6 +152,7 @@ class HAMetricManager {
         uint64_t retry_count{0};
         uint64_t retry_delay_ms{0};
         uint64_t waiting_slots{0};
+        uint64_t buffered_bytes{0};
         uint64_t committed_queue_depth{0};
         uint64_t callback_queue_depth{0};
         uint64_t durable_batch_id{0};

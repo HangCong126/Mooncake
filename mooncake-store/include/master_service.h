@@ -3240,7 +3240,9 @@ class MasterService {
         uint64_t next_snapshot_bytes{0};
         bool request_snapshot{false};
     };
-    // Owned by the ordered writer thread while the service is active.
+    // OrderedOpLogWriter owns each stream exclusively through commit and
+    // retry. The mutex protects the map, not the contents of a claimed stream.
+    std::mutex partition_oplog_pending_mutex_;
     std::map<uint32_t, PartitionOpLogPending> partition_oplog_pending_;
     // A damaged history remains read-only for this owner epoch. Reassignment
     // or a cold reset can establish a new recovery epoch.

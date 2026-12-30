@@ -17,9 +17,8 @@
 // ST cases of the CVM HTTP API surface that the other submaster suites do
 // not reach: GET /health and GET /segment_view against the etcd view, the
 // rebalance request sequence, the request validation of /reshard,
-// /reshard/batch and /partition/:pid/pin, and the dry-run body of a planned
-// move. Only the last case changes the cluster; the others are read-only or
-// leave the rebalance control record untouched.
+// /reshard/batch and partition pin, versioned unpin, and the dry-run
+// body of a planned move.
 
 #include <algorithm>
 #include <cstdint>
@@ -269,6 +268,52 @@ TEST_F(SubmasterCvmHttpApiTest, PlacementRequestsRejectMalformedInput) {
     bool has_control = false;
     EXPECT_EQ(EtcdGet(control_key, &has_control), before);
     EXPECT_EQ(has_control, had_control);
+}
+
+TEST_F(SubmasterCvmHttpApiTest, UnpinRequiresCurrentRequestSequenceAndTarget) {
+    constexpr uint32_t kPartition = 0;
+    const auto initial = LoadPartition(kPartition);
+    ASSERT_TRUE(initial.has_value());
+    const auto path = "/partition/" + std::to_string(kPartition);
+    const auto initial_control = LoadRebalanceControl();
+    const auto initial_seq = initial_control ? initial_control->request_seq : 0;
+    const auto pin =
+        cluster().CvmPost(0, path + "/pin?target=" + initial->primary_id);
+    ASSERT_EQ(pin.status, 200) << pin.error << " " << pin.body;
+
+    const auto pinned = LoadRebalanceControl();
+    ASSERT_TRUE(pinned.has_value());
+    EXPECT_EQ(pinned->request_seq, initial_seq + 1);
+    ASSERT_EQ(pinned->pinned.size(), 1u);
+    EXPECT_EQ(pinned->pinned.front().partition_id, kPartition);
+    EXPECT_EQ(pinned->pinned.front().target_id, initial->primary_id);
+    EXPECT_TRUE(pinned->manual_queue.empty());
+    const auto control_key = cvm::RebalanceControlKey(cluster().ns());
+    const auto pinned_raw = EtcdGet(control_key);
+    ASSERT_FALSE(pinned_raw.empty());
+
+    const auto unpin = path + "/unpin?target=";
+    const auto seq = "&request_seq=" + std::to_string(pinned->request_seq);
+    const auto stale = cluster().CvmPost(
+        0, unpin + initial->primary_id + "&request_seq=" +
+               std::to_string(initial_seq));
+    EXPECT_EQ(stale.status, 409) << stale.error << " " << stale.body;
+    const auto wrong = cluster().CvmPost(0, unpin + "different-target" + seq);
+    EXPECT_EQ(wrong.status, 404) << wrong.error << " " << wrong.body;
+    EXPECT_EQ(EtcdGet(control_key), pinned_raw);
+
+    const auto current = cluster().CvmPost(0, unpin + initial->primary_id + seq);
+    ASSERT_EQ(current.status, 200) << current.error << " " << current.body;
+    const auto cleared = LoadRebalanceControl();
+    ASSERT_TRUE(cleared.has_value());
+    EXPECT_TRUE(cleared->pinned.empty());
+    EXPECT_TRUE(cleared->manual_queue.empty());
+    EXPECT_EQ(cleared->request_seq, pinned->request_seq + 1);
+    const auto after = LoadPartition(kPartition);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->primary_id, initial->primary_id);
+    EXPECT_EQ(after->epoch, initial->epoch);
+    EXPECT_EQ(after->mod_revision, initial->mod_revision);
 }
 
 // A member that joins after the bootstrap becomes the receiver of the
